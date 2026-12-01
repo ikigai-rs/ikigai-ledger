@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.0
+
+- Moved to ikigai-core 0.5.7.
+
 ## 0.26.4
 
 - ⚠ **`wait` and `offers` are now reserved ledger names.** An existing ledger named `wait` or `offers` becomes unreachable on upgrade (`urn:iki:ledger:wait:item:5` is now item 5's queue in the default ledger), as with `stalled` and `lapse`. Rename such a ledger before upgrading.
