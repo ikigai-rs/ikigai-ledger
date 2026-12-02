@@ -145,8 +145,5 @@ ikigai-vocab = "0.5.7"
 # `urn:shacl:validate` for `tests/write_shapes.rs` (ledger #3724): the write-shape hook issues
 # it through the kernel and links nothing of it. Default features off: the subset validator,
 # with no rudof and no network stack, which is all a `sh:minCount` shape needs.
-# 0.7.0 shares core 0.4.0 (the cascade).
-ikigai-shacl = { version = "0.7.0", default-features = false }
-
-# ikigai-shacl still uses core 0.4; the write_shapes bridge waits for its core 0.5 release.
-ikigai-core-04 = { package = "ikigai-core", version = "0.4.3" }
+# 0.8.0 shares core 0.5.
+ikigai-shacl = { version = "0.8.0", default-features = false }
