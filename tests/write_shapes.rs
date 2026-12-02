@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use futures::executor::block_on;
 use ikigai_core::{
-    ArgRef, AsyncFnEndpoint, Capability, Description, EndpointSpace, Error, Exact, Fallback,
-    FnEndpoint, Iri, Kernel, ReprType, Representation, Request, Space, TraceEvent, Tracer, Verb,
+    ArgRef, Capability, Description, EndpointSpace, Error, Exact, Fallback, FnEndpoint, Iri,
+    Kernel, ReprType, Representation, Request, Space, TraceEvent, Tracer, Verb,
 };
 use ikigai_ledger::shapes::{UNLOADED_NOTE, WARN_NOTE};
 use ikigai_ledger::{ShapeOutcome, SpaceConfig, WriteKind};
@@ -50,46 +50,16 @@ fn turtle(text: &'static str) -> FnEndpoint {
     .with_description(Description::new("shape").verb(Verb::Source))
 }
 
-// ikigai-shacl still uses core 0.4. Pass only serialized arguments and report bytes
-// between kernels until ikigai-shacl publishes a core 0.5 release.
-fn validator_bridge() -> AsyncFnEndpoint {
-    AsyncFnEndpoint::new("shacl bridge", |inv| {
-        Box::pin(async move {
-            use ikigai_core_04 as old;
-            let kernel = old::Kernel::new(Arc::new(ikigai_shacl::space()));
-            let request = ["data", "shapes", "as"].into_iter().try_fold(
-                old::Request::new(
-                    old::Verb::Source,
-                    old::Iri::parse("urn:shacl:validate").unwrap(),
-                ),
-                |request, name| {
-                    Ok::<_, Error>(
-                        request.with_arg(name, old::ArgRef::Inline(inv.inline_arg(name)?.to_vec())),
-                    )
-                },
-            )?;
-            let result = kernel
-                .issue(request, &old::Capability::root())
-                .await
-                .map_err(|error| Error::Endpoint(error.to_string()))?;
-            Ok(Representation::new(
-                ReprType::new("application/json"),
-                result.bytes,
-            ))
-        })
-    })
-}
-
 /// A kernel with the store, the validator, the two shapes as resources, and the ledger.
 fn kernel_with(config: SpaceConfig) -> Kernel {
     let shapes = EndpointSpace::new()
         .bind(Exact::new(SHAPE), turtle(CLOSE_TTL))
-        .bind(Exact::new(HANDBACK_SHAPE), turtle(HANDBACK_TTL))
-        .bind(Exact::new("urn:shacl:validate"), validator_bridge());
+        .bind(Exact::new(HANDBACK_SHAPE), turtle(HANDBACK_TTL));
     let space = Fallback::new(vec![
         Arc::new(ikigai_store::space(
             DurableStore::in_memory().expect("an in-memory store"),
         )) as Arc<dyn Space>,
+        Arc::new(ikigai_shacl::space()) as Arc<dyn Space>,
         Arc::new(shapes) as Arc<dyn Space>,
         Arc::new(ikigai_ledger::space_with(config)) as Arc<dyn Space>,
     ]);
