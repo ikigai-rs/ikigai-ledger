@@ -138,7 +138,14 @@ fn a_timestamp_sorted_page_is_the_whole_sort_page() {
         for key in ["created", "-created", "modified", "-modified"] {
             let whole = format!("{key},-number");
             for labels in [None, Some("hot")] {
-                for (offset, limit) in [("0", "1"), ("0", "5"), ("3", "4"), ("17", "10"), ("0", "0"), ("58", "5")] {
+                for (offset, limit) in [
+                    ("0", "1"),
+                    ("0", "5"),
+                    ("3", "4"),
+                    ("17", "10"),
+                    ("0", "0"),
+                    ("58", "5"),
+                ] {
                     let mut args = vec![("offset", offset), ("limit", limit)];
                     if let Some(labels) = labels {
                         args.push(("labels", labels));
@@ -173,15 +180,24 @@ fn the_plain_total_is_unchanged() {
         let new = source(
             &kernel,
             "urn:iki:ledger:items",
-            &[("status", "all"), ("sort", key), ("limit", "2"), ("offset", "1")],
+            &[
+                ("status", "all"),
+                ("sort", key),
+                ("limit", "2"),
+                ("offset", "1"),
+            ],
         );
         let whole = format!("{key},-number");
         let old = source(
             &kernel,
             "urn:iki:ledger:items",
-            &[("status", "all"), ("sort", &whole), ("limit", "2"), ("offset", "1")],
+            &[
+                ("status", "all"),
+                ("sort", &whole),
+                ("limit", "2"),
+                ("offset", "1"),
+            ],
         );
         assert_eq!(new, old, "sort={key}");
     }
 }
-

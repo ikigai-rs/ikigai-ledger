@@ -2035,6 +2035,12 @@ fn canonical_number(var: &str) -> String {
 /// `modified` for [`TimestampKey::Created`], the latest `modified` or else the earliest
 /// `created` for [`TimestampKey::Modified`]; ties by number descending, then IRI, as
 /// [`items_from_rows`] and the shared listing sort break them.
+///
+/// ⚠ **The key is filtered OUTSIDE the grouping select, not in a `HAVING`.** The store does
+/// not see a projected aggregate alias in `HAVING`: `HAVING(BOUND(?key))` dropped every
+/// group, so the first draft's candidates were only the items with a doubtful value and its
+/// pages were wrong. An item with no timestamp at all has no key and is not listed anyway;
+/// left in, it would sort first ascending and take a place on the page from a listed one.
 fn timestamp_candidates_pattern(
     client: &StoreClient<'_, '_>,
     filter: &Filter,
@@ -2044,7 +2050,9 @@ fn timestamp_candidates_pattern(
     let dt = v::ext::XSD_DATETIME;
     let expression = match key {
         TimestampKey::Created => format!("COALESCE(MIN(<{dt}>(?created)), MAX(<{dt}>(?modified)))"),
-        TimestampKey::Modified => format!("COALESCE(MAX(<{dt}>(?modified)), MIN(<{dt}>(?created)))"),
+        TimestampKey::Modified => {
+            format!("COALESCE(MAX(<{dt}>(?modified)), MIN(<{dt}>(?created)))")
+        }
     };
     let direction = if descending { "DESC" } else { "ASC" };
     let listed = filtered(filter, &listed_pattern())?;
@@ -2067,9 +2075,10 @@ fn timestamp_candidates_pattern(
     let unranked = client.in_graph(&format!("{listed}{{ {doubtful} }}\n"));
     Ok(format!(
         "{{ SELECT DISTINCT ?item WHERE {{ \
-         {{ SELECT ?item ({expression} AS ?key) (MAX(?number) AS ?n) WHERE {{ {ranked} }} \
-         GROUP BY ?item HAVING (BOUND(?key)) ORDER BY {direction}(?key) DESC(?n) ?item \
-         LIMIT {limit} }} \
+         {{ SELECT ?item WHERE {{ \
+         {{ SELECT ?item ({expression} AS ?sortKey) (MAX(?number) AS ?n) WHERE {{ {ranked} }} \
+         GROUP BY ?item }} FILTER(BOUND(?sortKey)) }} \
+         ORDER BY {direction}(?sortKey) DESC(?n) ?item LIMIT {limit} }} \
          UNION {{ SELECT DISTINCT ?item WHERE {{ {unranked} }} }} }} }}",
         limit = page_limit(filter),
     ))
@@ -2194,13 +2203,21 @@ async fn load_counted(
     } else {
         (String::new(), "", "")
     };
+    // ★ No `ORDER BY` over a timestamp sort's candidates (ledger #4722): [`items_from_rows`]
+    // orders the items in Rust anyway, and the candidates are where every timestamp the
+    // store cannot order lands (an offset, no zone, an invalid date). Over such a mix the
+    // store's sort is not a total order, and its evaluator panicked on it.
+    let order = if matches!(selection, ItemSelection::Timestamp(..)) {
+        String::new()
+    } else {
+        format!(" ORDER BY DESC({RECENCY}) DESC(?number)")
+    };
     let query = |values: &str| {
         format!(
         "SELECT ?item ?kind ?number ?title ?body ?status ?reason ?priority ?deferred ?author \
          ?revision ?raised ?key ?holder ?purpose ?created ?modified ?state ?claimKind ?lease ?expires \
          ?principal ?epoch ?awaiting ?authorSource ?committer ?committedAt ?createdSource \
-         ?modifiedSource ?claimedModified{listed} WHERE {{ {count}{start}{}{end} }} \
-         ORDER BY DESC({RECENCY}) DESC(?number)",
+         ?modifiedSource ?claimedModified{listed} WHERE {{ {count}{start}{}{end} }}{order}",
         client.in_graph(&format!(
             "{page}{values}{lead}?item <{type_}> <{item_class}> ;\n  <{number}> ?number ;\n  <{title}> ?title ;\n  \
              <{status}> ?status .\n\

@@ -45,10 +45,6 @@ impl Sort {
         Ok(Self(keys))
     }
 
-    pub(super) fn is_default(&self) -> bool {
-        self.0 == [(Key::Modified, true)]
-    }
-
     /// The one timestamp this sort orders by, and whether descending, when it is exactly
     /// one of `created`, `-created`, `modified` or `-modified` (ledger #4722): a listing
     /// sorted so reads the candidates for its page, not the whole match.

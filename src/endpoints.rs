@@ -1997,19 +1997,19 @@ impl Endpoint for ItemsEndpoint {
         } else {
             None
         };
+        // ★ A sort by one timestamp, the default `-modified` included, reads the candidates
+        // for the first offset + limit items of each graph, and they are sorted and cut below
+        // like a union's (ledger #4722). Until 0.27.2 `-modified` read its page in the store's
+        // order, which is not the reader's on a timestamp the store casts otherwise (an
+        // offset, no zone, past millisecond precision), and every other timestamp sort read
+        // and sorted the whole match.
+        let top = if relevance { None } else { sort.timestamp() };
         let mut entries = Vec::new();
         let mut total = 0usize;
         let mut broken = Vec::new();
         for (index, ledger) in ledgers.iter().enumerate() {
             let client = StoreClient::new(inv, ledger.clone());
             let mut local = listing_filter(inv, &client).await?;
-            // A sort by one timestamp reads the candidates for the first offset + limit
-            // items, sorted and cut below like a union's (ledger #4722).
-            let top = if relevance || sort.is_default() {
-                None
-            } else {
-                sort.timestamp()
-            };
             local.limit = if union || top.is_some() {
                 filter.offset.saturating_add(limit)
             } else {
@@ -2024,12 +2024,9 @@ impl Endpoint for ItemsEndpoint {
             // apart, an append landing between the two reads answered a total no page of
             // this answer could reach.
             let client_ref = &client;
-            let page = sort.is_default() && !relevance;
             let (mut matching, counted) =
                 text_index::narrowed(&client, local, |local| async move {
-                    if page {
-                        model::load_page(client_ref, &local).await
-                    } else if let Some((key, descending)) = top {
+                    if let Some((key, descending)) = top {
                         model::load_timestamp_candidates(client_ref, &local, key, descending).await
                     } else {
                         model::load_matching_items(client_ref, &local).await
@@ -2061,32 +2058,21 @@ impl Endpoint for ItemsEndpoint {
                 }
             }
         }
-        if relevance || !sort.is_default() {
-            sort.apply(&mut entries, &ledgers)?;
-        } else if union {
-            // Each graph contributes its first offset + limit items. No later item can
-            // reach this page. Resolve ties by ledger name, then IRI, independently of
-            // the order and duplication of names in the argument.
-            entries.sort_by(|(ai, a), (bi, b)| {
-                b.modified
-                    .cmp(&a.modified)
-                    .then(b.number.cmp(&a.number))
-                    .then(ledgers[*ai].name().cmp(ledgers[*bi].name()))
-                    .then(a.iri.cmp(&b.iri))
-            });
-        }
+        // Every graph contributed the whole match or, sorted by one timestamp, its first
+        // offset + limit candidates: no later item can reach this page. Ties break by number,
+        // then ledger name, then IRI, independently of the order and duplication of names in
+        // the argument.
+        sort.apply(&mut entries, &ledgers)?;
         if let Some(scores) = &scores {
             entries.sort_by(|(ai, a), (bi, b)| {
                 text_index::score(scores, *bi, b).total_cmp(&text_index::score(scores, *ai, a))
             });
         }
-        if union || relevance || !sort.is_default() {
-            entries = entries
-                .into_iter()
-                .skip(filter.offset)
-                .take(limit)
-                .collect();
-        }
+        entries = entries
+            .into_iter()
+            .skip(filter.offset)
+            .take(limit)
+            .collect();
         let (sources, mut items): (Vec<usize>, Vec<Item>) = entries.into_iter().unzip();
         // Where each row matched a search of bodies or comments, for the plain face's
         // `matched in` lines (ledger #3803), through each row's own graph client. A title is
