@@ -118,7 +118,7 @@
 //! cannot be built outside this crate — which is what lets schema 1 gain a field in a patch
 //! release without breaking anyone who uses them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ikigai_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -137,8 +137,23 @@ pub const SCHEMA: u32 = 1;
 
 /// A reference to an item: its number, its display form and its IRI.
 ///
-/// `number` and `display` are `null` only for a link whose target is not a live item in
-/// this ledger (an edge written out of band, or one that raced a delete).
+/// `number` and `display` are `null` only for a link whose target is not a live item, or
+/// whose target is in another ledger the caller may not read (an edge written out of band, one
+/// that raced a delete, or one into a ledger the caller has no `urn:cap:ledger:read:{name}`
+/// and graph read grant for).
+///
+/// A link whose target is a live item in ANOTHER ledger the caller may read also carries that
+/// ledger's `ledger` name, and its `display` is `<ledger>#N` always, including `default#N` (a bare
+/// `#N` would read as the subject's own ledger). Added in 0.27.1 (ledger #4723):
+///
+/// ```json
+/// {"type": "related", "target": {"number": 4, "display": "acme#4", "ledger": "acme",
+///   "iri": "urn:iki:ledger:acme:item:01abc"}}
+/// ```
+///
+/// `ledger` is absent (not `null`) for a same-ledger target, whose reference is unchanged: `#N`
+/// in the default ledger, `name#N` elsewhere. The numbers of a ledger's targets come in one
+/// batched query per target ledger, however many links point there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ItemRef {
@@ -146,6 +161,10 @@ pub struct ItemRef {
     pub number: Option<i64>,
     /// `#12` in the default ledger, `acme#12` elsewhere.
     pub display: Option<String>,
+    /// The target's ledger, only for a live item in another ledger the caller may read.
+    /// Absent otherwise. Added in 0.27.1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger: Option<String>,
     /// The item's IRI — the identity.
     pub iri: String,
 }
@@ -1193,6 +1212,7 @@ pub(crate) fn item_ref(ledger: &Ledger, number: i64, iri: &str) -> ItemRef {
     ItemRef {
         number: Some(number),
         display: Some(ledger.number(number)),
+        ledger: None,
         iri: iri.to_string(),
     }
 }
@@ -1258,16 +1278,26 @@ pub const APPROXIMATE: &str = "approximate";
 pub(crate) fn item(
     item: &model::Item,
     numbers: &BTreeMap<String, i64>,
+    foreign: &BTreeMap<String, (String, i64)>,
     comments: &[model::Comment],
     shape: Shape,
     more: bool,
     matches: Vec<model::Hit>,
 ) -> Item {
     let ledger = Ledger::of_subject(&item.iri).unwrap_or_default();
-    let target = |iri: &String| ItemRef {
-        number: numbers.get(iri).copied(),
-        display: numbers.get(iri).map(|n| ledger.number(*n)),
-        iri: iri.clone(),
+    let target = |iri: &String| match foreign.get(iri) {
+        Some((name, n)) => ItemRef {
+            number: Some(*n),
+            display: Some(format!("{name}#{n}")),
+            ledger: Some(name.clone()),
+            iri: iri.clone(),
+        },
+        None => ItemRef {
+            number: numbers.get(iri).copied(),
+            display: numbers.get(iri).map(|n| ledger.number(*n)),
+            ledger: None,
+            iri: iri.clone(),
+        },
     };
     let links = [
         ("blocks", &item.blocks),
@@ -1386,6 +1416,38 @@ pub(crate) fn item(
     }
 }
 
+/// The ledger and number of each of `iris` that is a live item in another ledger the caller may
+/// read (`urn:cap:ledger:read:{name}` and that graph's store read grant, as the listing checks
+/// them). One query per target ledger, whatever the number of links; a target in a ledger the
+/// caller may not read is absent, so its reference stays `null`.
+async fn foreign_numbers(
+    client: &sparql::StoreClient<'_, '_>,
+    iris: &BTreeSet<String>,
+) -> Result<BTreeMap<String, (String, i64)>> {
+    let mut by_ledger: BTreeMap<Ledger, BTreeSet<String>> = BTreeMap::new();
+    for iri in iris {
+        if let Some(ledger) = Ledger::of_subject(iri) {
+            by_ledger.entry(ledger).or_default().insert(iri.clone());
+        }
+    }
+    let inv = client.invocation();
+    let mut found = BTreeMap::new();
+    for (ledger, group) in by_ledger {
+        if !(inv.capability.allows(&ledger.cap_read())
+            && inv
+                .capability
+                .allows(&ikigai_store::cap_read_graph(&ledger.graph())))
+        {
+            continue;
+        }
+        let other = sparql::StoreClient::new(inv, ledger.clone());
+        for (iri, n) in model::numbers_of(&other, &group).await? {
+            found.insert(iri, (ledger.name().to_string(), n));
+        }
+    }
+    Ok(found)
+}
+
 /// Items as this face carries them, with their link targets' numbers and their comments —
 /// two queries for the whole set, whatever its size, shaped by `shape`.
 ///
@@ -1400,7 +1462,7 @@ pub(crate) async fn items(
     shape: Shape,
     filter: &model::Filter,
 ) -> Result<Vec<Item>> {
-    let targets = items
+    let targets: Vec<String> = items
         .iter()
         .flat_map(|i| {
             i.blocks
@@ -1412,7 +1474,11 @@ pub(crate) async fn items(
         })
         .cloned()
         .collect();
-    let numbers = model::numbers_of(client, &targets).await?;
+    let (near, far): (BTreeSet<String>, BTreeSet<String>) = targets
+        .into_iter()
+        .partition(|iri| Ledger::of_subject(iri).is_none_or(|l| l == *client.ledger()));
+    let numbers = model::numbers_of(client, &near).await?;
+    let foreign = foreign_numbers(client, &far).await?;
     let iris: Vec<String> = items.iter().map(|i| i.iri.clone()).collect();
     // Each item's comments to carry, and whether it had more than those.
     let mut comments: BTreeMap<String, (Vec<model::Comment>, bool)> = match shape.comments {
@@ -1435,7 +1501,7 @@ pub(crate) async fn items(
             let (carried, more) = comments.remove(&i.iri).unwrap_or_default();
             let more = more || shape.comments == Comments::None;
             let hits = matches.remove(&i.iri).unwrap_or_default();
-            item(i, &numbers, &carried, shape, more, hits)
+            item(i, &numbers, &foreign, &carried, shape, more, hits)
         })
         .collect())
 }
