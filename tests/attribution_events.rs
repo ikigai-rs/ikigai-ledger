@@ -869,15 +869,17 @@ fn no_event_property_infers_an_item() {
 }
 
 /// `ns-drift` compares the published vocabulary's `owl:versionInfo` with this repository's,
-/// so pin the independently versioned vocabulary document.
+/// so the line must name this crate's version. ⚠ Not a literal: a pinned literal let 0.27.2's
+/// version bump leave the vocabulary at 0.27.1 with this test green, and only the release
+/// preflight caught it (ledger #4722).
 #[test]
-fn the_vocabulary_names_its_version_for_ns_drift() {
-    let line = "    owl:versionInfo \"0.27.1\" .";
+fn the_vocabulary_names_this_version_for_ns_drift() {
+    let line = format!("    owl:versionInfo \"{}\" .", env!("CARGO_PKG_VERSION"));
     let found: Vec<&str> = ikigai_ledger::VOCABULARY_TTL
         .lines()
         .filter(|l| l.trim_start().starts_with("owl:versionInfo"))
         .collect();
-    assert_eq!(found, [line]);
+    assert_eq!(found, [line.as_str()]);
 }
 
 // ------------------------------------------------------------ concurrent claims
