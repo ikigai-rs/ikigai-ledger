@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.2
+
+- A listing sorted by one timestamp (`created`, `-created`, `modified`, or the default `-modified`) reads the candidates for its page, not every matching item's record (ledger #4722). The store selects the first `offset + limit` items whose numbers and timestamps it orders exactly as the reader does, plus every matching item with a value it may order otherwise (a zone offset, no zone, more than millisecond precision, an invalid date, a doubled number), and the listing sorts and cuts those with its own sort. The page, its order, its ties and `total` are what sorting the whole match gives (`tests/timestamp_page.rs`). This also fixes `-modified` on a hand-edited ledger, which used to order its page by the store's reading of such a value rather than the reader's. Multi-key sorts, `priority`, `number`, `landing` and `relevance` read as before.
+
 ## 0.27.1
 
 - A link to a live item in another ledger the caller may read carries the target's `ledger`, its `number` and a `display` of `<ledger>#N` (always with the name, so `default#N`), in the item document and in listing rows (ledger #4723). The numbers come in one batched query per target ledger. A target in a ledger the caller may not read, or not a live item, keeps `null`; `ledger` is absent for a same-ledger target, whose reference is unchanged byte for byte.
