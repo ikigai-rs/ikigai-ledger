@@ -2003,12 +2003,23 @@ impl Endpoint for ItemsEndpoint {
         for (index, ledger) in ledgers.iter().enumerate() {
             let client = StoreClient::new(inv, ledger.clone());
             let mut local = listing_filter(inv, &client).await?;
-            local.limit = if union {
+            // A sort by one timestamp reads the candidates for the first offset + limit
+            // items, sorted and cut below like a union's (ledger #4722).
+            let top = if relevance || sort.is_default() {
+                None
+            } else {
+                sort.timestamp()
+            };
+            local.limit = if union || top.is_some() {
                 filter.offset.saturating_add(limit)
             } else {
                 filter.limit
             };
-            local.offset = if union { 0 } else { filter.offset };
+            local.offset = if union || top.is_some() {
+                0
+            } else {
+                filter.offset
+            };
             // ★ The rows and the total come from ONE store query (ledger #1741): counted
             // apart, an append landing between the two reads answered a total no page of
             // this answer could reach.
@@ -2018,6 +2029,8 @@ impl Endpoint for ItemsEndpoint {
                 text_index::narrowed(&client, local, |local| async move {
                     if page {
                         model::load_page(client_ref, &local).await
+                    } else if let Some((key, descending)) = top {
+                        model::load_timestamp_candidates(client_ref, &local, key, descending).await
                     } else {
                         model::load_matching_items(client_ref, &local).await
                     }
