@@ -723,6 +723,7 @@ pub(super) async fn link(
         answer.target = Some(json::ItemRef {
             number,
             display: number.map(|n| there.number(n)),
+            ledger: None,
             iri: target.clone(),
         });
         return Ok(json_repr(json::render(&answer)?));

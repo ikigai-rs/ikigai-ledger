@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.1
+
+- A link to a live item in another ledger the caller may read carries the target's `ledger`, its `number` and a `display` of `<ledger>#N` (always with the name, so `default#N`), in the item document and in listing rows (ledger #4723). The numbers come in one batched query per target ledger. A target in a ledger the caller may not read, or not a live item, keeps `null`; `ledger` is absent for a same-ledger target, whose reference is unchanged byte for byte.
+
 ## 0.27.0
 
 - Moved to ikigai-core 0.5.7.
