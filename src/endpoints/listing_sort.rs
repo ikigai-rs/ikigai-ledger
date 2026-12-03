@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ikigai_core::{Error, Result};
 
-use crate::{ledger::Ledger, model::Item};
+use crate::{
+    ledger::Ledger,
+    model::{Item, TimestampKey},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
@@ -42,8 +45,15 @@ impl Sort {
         Ok(Self(keys))
     }
 
-    pub(super) fn is_default(&self) -> bool {
-        self.0 == [(Key::Modified, true)]
+    /// The one timestamp this sort orders by, and whether descending, when it is exactly
+    /// one of `created`, `-created`, `modified` or `-modified` (ledger #4722): a listing
+    /// sorted so reads the candidates for its page, not the whole match.
+    pub(super) fn timestamp(&self) -> Option<(TimestampKey, bool)> {
+        match self.0.as_slice() {
+            [(Key::Created, descending)] => Some((TimestampKey::Created, *descending)),
+            [(Key::Modified, descending)] => Some((TimestampKey::Modified, *descending)),
+            _ => None,
+        }
     }
 
     pub(super) fn has_landing(&self) -> bool {

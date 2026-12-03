@@ -236,3 +236,58 @@ fn what_omit_saves_on_a_listing() {
         println!("{label:<36} {bytes:>9} {}", ms(time));
     }
 }
+
+/// ★ What a sorted listing at `limit=1` costs as the ledger grows (ledger #4722): the "anything
+/// new?" check, `status=all sort=-modified limit=1`, and the other timestamp sorts, over the
+/// whole ledger and over a label matching about 60% of it, uncached, at about 400, 1,000,
+/// 4,000 and 8,500 items. `created,-number` is the same order read the old way, the whole
+/// match sorted in the listing, for a before figure in the same build.
+#[test]
+#[ignore = "a measurement: run by hand with --ignored --nocapture"]
+fn timestamp_page_scaling() {
+    let kernel = uncached_kernel();
+    let runs = 5;
+    let mut filed = 0;
+    let sorts = [
+        "-modified",
+        "-created",
+        "created",
+        "modified",
+        "created,-number",
+    ];
+    println!(
+        "\n(median of {runs} cold reads, ms; status=all limit=1 omit=body,comments,attribution)"
+    );
+    print!("{:>6} {:>6}", "items", "label");
+    for sort in sorts {
+        print!(" {sort:>16}");
+    }
+    println!();
+    for n in [400, 1000, 4000, 8500] {
+        while filed < n {
+            let labels = if filed % 5 < 3 { "hot" } else { "cold" };
+            append(&kernel, &format!("item {filed}"), &[("labels", labels)]);
+            filed += 1;
+        }
+        for label in [None, Some("hot")] {
+            print!("{n:>6} {:>6}", label.unwrap_or("-"));
+            for sort in sorts {
+                let mut args = vec![
+                    ("status", "all"),
+                    ("sort", sort),
+                    ("limit", "1"),
+                    ("omit", "body,comments,attribution"),
+                    ("as", "application/json"),
+                ];
+                if let Some(label) = label {
+                    args.push(("labels", label));
+                }
+                let took = median(runs, || {
+                    source(&kernel, "urn:iki:ledger:items", &args);
+                });
+                print!(" {:>16}", ms(took));
+            }
+            println!();
+        }
+    }
+}

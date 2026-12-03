@@ -1979,6 +1979,111 @@ fn page_pattern(client: &StoreClient<'_, '_>, filter: &Filter) -> Result<String>
     ))
 }
 
+/// The candidates for the first `filter.limit` items (from the start; `filter.offset` is
+/// ignored) of a listing sorted by one timestamp, and the [`count_items`] of the filter, from
+/// ONE query (ledger #4722), as [`load_page`] reads them for the default sort.
+///
+/// ★ **A superset of the page, never a guess at it.** The store orders by its own
+/// `xsd:dateTime` cast, and [`Item`] by [`millis`]; on a value in the canonical form the
+/// ledger writes (`YYYY-MM-DDThh:mm:ss[.fff]Z`, from 1970, a valid date) the two agree to the
+/// millisecond, and elsewhere they may not. So the candidates are the first `limit` items
+/// whose number and timestamps are all canonical, in the order the reader would put them,
+/// and EVERY matching item with a value that is not. The caller sorts the candidates with
+/// the listing's own sort and cuts the page: the items it returns, and their order, are what
+/// sorting the whole match would give, and only the page's records are read.
+pub(crate) async fn load_timestamp_candidates(
+    client: &StoreClient<'_, '_>,
+    filter: &Filter,
+    key: TimestampKey,
+    descending: bool,
+) -> Result<(Vec<Item>, usize)> {
+    load_counted(
+        client,
+        filter,
+        ItemSelection::Timestamp(key, descending),
+        true,
+    )
+    .await
+}
+
+/// A `FILTER` expression true when `var` is a timestamp on which the store's cast and
+/// [`millis`] agree: canonical form, UTC, at most three fraction digits, from 1970, and a
+/// date the cast accepts.
+fn canonical_timestamp(var: &str) -> String {
+    format!(
+        "(isLiteral({var}) && REGEX(STR({var}), \"^(19[7-9][0-9]|[2-9][0-9][0-9][0-9])-[0-9][0-9]-[0-9][0-9]T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\\\.[0-9]{{1,3}})?Z$\") \
+         && COALESCE(isLiteral(<{dt}>(STR({var}))), false))",
+        dt = v::ext::XSD_DATETIME,
+    )
+}
+
+/// A `FILTER` expression true when `var` is an item number [`Binding::as_i64`] reads and the
+/// store orders numerically, the same way.
+///
+/// [`Binding::as_i64`]: sparql::Binding::as_i64
+fn canonical_number(var: &str) -> String {
+    format!(
+        "(isLiteral({var}) && DATATYPE({var}) = <{int}> && REGEX(STR({var}), \"^(0|[1-9][0-9]{{0,17}})$\"))",
+        int = v::ext::XSD_INTEGER,
+    )
+}
+
+/// The sub-select [`load_timestamp_candidates`] joins its records to: `?item` for each
+/// candidate.
+///
+/// The key is [`Item`]'s rule in SPARQL: the earliest `created` or else the latest
+/// `modified` for [`TimestampKey::Created`], the latest `modified` or else the earliest
+/// `created` for [`TimestampKey::Modified`]; ties by number descending, then IRI, as
+/// [`items_from_rows`] and the shared listing sort break them.
+///
+/// ⚠ **The key is filtered OUTSIDE the grouping select, not in a `HAVING`.** The store does
+/// not see a projected aggregate alias in `HAVING`: `HAVING(BOUND(?key))` dropped every
+/// group, so the first draft's candidates were only the items with a doubtful value and its
+/// pages were wrong. An item with no timestamp at all has no key and is not listed anyway;
+/// left in, it would sort first ascending and take a place on the page from a listed one.
+fn timestamp_candidates_pattern(
+    client: &StoreClient<'_, '_>,
+    filter: &Filter,
+    key: TimestampKey,
+    descending: bool,
+) -> Result<String> {
+    let dt = v::ext::XSD_DATETIME;
+    let expression = match key {
+        TimestampKey::Created => format!("COALESCE(MIN(<{dt}>(?created)), MAX(<{dt}>(?modified)))"),
+        TimestampKey::Modified => {
+            format!("COALESCE(MAX(<{dt}>(?modified)), MIN(<{dt}>(?created)))")
+        }
+    };
+    let direction = if descending { "DESC" } else { "ASC" };
+    let listed = filtered(filter, &listed_pattern())?;
+    let created = v::ext::CREATED;
+    let modified = v::ext::MODIFIED;
+    let number = v::NUMBER;
+    let doubtful = format!(
+        "{{ ?item <{created}>|<{modified}> ?doubt . FILTER(!{ok}) }} UNION \
+         {{ ?item <{number}> ?doubt . FILTER(!{number_ok} || ?doubt != ?number) }}",
+        ok = canonical_timestamp("?doubt"),
+        number_ok = canonical_number("?doubt"),
+    );
+    let ranked = client.in_graph(&format!(
+        "{listed}FILTER({number_ok})\n\
+         FILTER NOT EXISTS {{ {doubtful} }}\n\
+         OPTIONAL {{ ?item <{created}> ?created }}\n\
+         OPTIONAL {{ ?item <{modified}> ?modified }}\n",
+        number_ok = canonical_number("?number"),
+    ));
+    let unranked = client.in_graph(&format!("{listed}{{ {doubtful} }}\n"));
+    Ok(format!(
+        "{{ SELECT DISTINCT ?item WHERE {{ \
+         {{ SELECT ?item WHERE {{ \
+         {{ SELECT ?item ({expression} AS ?sortKey) (MAX(?number) AS ?n) WHERE {{ {ranked} }} \
+         GROUP BY ?item }} FILTER(BOUND(?sortKey)) }} \
+         ORDER BY {direction}(?sortKey) DESC(?n) ?item LIMIT {limit} }} \
+         UNION {{ SELECT DISTINCT ?item WHERE {{ {unranked} }} }} }} }}",
+        limit = page_limit(filter),
+    ))
+}
+
 /// **Every** open item in the ledger, unfiltered and unbounded — the pool a computation
 /// over the whole `blocks` graph needs (readiness, cycles, leverage), because each of
 /// those is a property of the ledger and not of a page of it.
@@ -2030,6 +2135,25 @@ enum ItemSelection<'a> {
     All,
     Iris(&'a [String]),
     Page,
+    /// The candidates for the first `filter.limit` items of a sort by one timestamp
+    /// ([`load_timestamp_candidates`]).
+    Timestamp(TimestampKey, bool),
+}
+
+impl ItemSelection<'_> {
+    /// Whether a sub-select inside the query chose the subjects whose records it reads.
+    fn is_paged(self) -> bool {
+        matches!(self, Self::Page | Self::Timestamp(..))
+    }
+}
+
+/// The timestamp a listing sorts by, when it sorts by exactly one (ledger #4722).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TimestampKey {
+    /// [`Item::created`].
+    Created,
+    /// [`Item::modified`].
+    Modified,
 }
 
 /// [`load`], and with `counted` the [`count_items`] of the filter from the same query: a
@@ -2044,7 +2168,7 @@ async fn load_counted(
     // ★ A page's records are read for the items its page sub-select chose, which applied the
     // whole filter; a text search is not run again over them (ledger #3803). `text=` over the
     // title alone stays, as it always was: it is a `FILTER` on the `?title` read here anyway.
-    let (lead, filters) = if matches!(selection, ItemSelection::Page) && !filter.is_title_text() {
+    let (lead, filters) = if selection.is_paged() && !filter.is_title_text() {
         let mut records = filter.clone();
         records.text = None;
         records.search = Search::default();
@@ -2068,18 +2192,32 @@ async fn load_counted(
     // group, the records are read for the page's items alone, and the query is 0.25 s, the
     // count and the page's own sort. The sub-select names its own graph, so it reads what
     // it read before.
-    let (page, start, end) = if matches!(selection, ItemSelection::Page) {
+    let (page, start, end) = if let ItemSelection::Timestamp(key, descending) = selection {
+        (
+            timestamp_candidates_pattern(client, filter, key, descending)?,
+            "OPTIONAL {",
+            "}",
+        )
+    } else if matches!(selection, ItemSelection::Page) {
         (page_pattern(client, filter)?, "OPTIONAL {", "}")
     } else {
         (String::new(), "", "")
+    };
+    // ★ No `ORDER BY` over a timestamp sort's candidates (ledger #4722): [`items_from_rows`]
+    // orders the items in Rust anyway, and the candidates are where every timestamp the
+    // store cannot order lands (an offset, no zone, an invalid date). Over such a mix the
+    // store's sort is not a total order, and its evaluator panicked on it.
+    let order = if matches!(selection, ItemSelection::Timestamp(..)) {
+        String::new()
+    } else {
+        format!(" ORDER BY DESC({RECENCY}) DESC(?number)")
     };
     let query = |values: &str| {
         format!(
         "SELECT ?item ?kind ?number ?title ?body ?status ?reason ?priority ?deferred ?author \
          ?revision ?raised ?key ?holder ?purpose ?created ?modified ?state ?claimKind ?lease ?expires \
          ?principal ?epoch ?awaiting ?authorSource ?committer ?committedAt ?createdSource \
-         ?modifiedSource ?claimedModified{listed} WHERE {{ {count}{start}{}{end} }} \
-         ORDER BY DESC({RECENCY}) DESC(?number)",
+         ?modifiedSource ?claimedModified{listed} WHERE {{ {count}{start}{}{end} }}{order}",
         client.in_graph(&format!(
             "{page}{values}{lead}?item <{type_}> <{item_class}> ;\n  <{number}> ?number ;\n  <{title}> ?title ;\n  \
              <{status}> ?status .\n\
@@ -2156,14 +2294,16 @@ async fn load_counted(
             }
             rows
         }
-        ItemSelection::All | ItemSelection::Page => client.select(&query("")).await?,
+        ItemSelection::All | ItemSelection::Page | ItemSelection::Timestamp(..) => {
+            client.select(&query("")).await?
+        }
     };
     let total = listed_total(&rows);
     let mut items = items_from_rows(&rows);
     // ★ An unbounded load fills by scanning each predicate once (ledger #3257): a `VALUES`
     // list of every item joined with the pattern is superlinear in the store.
     match selection {
-        ItemSelection::Iris(_) | ItemSelection::Page => {
+        ItemSelection::Iris(_) | ItemSelection::Page | ItemSelection::Timestamp(..) => {
             fill_multivalued(client, &mut items).await?
         }
         ItemSelection::All => fill_by_scan(client, &mut items, MULTIVALUED).await?,
