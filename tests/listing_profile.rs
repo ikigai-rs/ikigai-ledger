@@ -460,3 +460,185 @@ fn parts_of_the_fused_query_by_store_size() {
         }
     }
 }
+
+// ------------------------------------------------------------------ a stored sort key
+//
+// Ledger #4734. What a precomputed sort key saves on the selection, and whether it stops the
+// selection growing with the ledger. The fill step (and only it: the ledger does not write
+// these) gives each item two literals in the ledger's graph, `ledger:sortKey` for the default
+// sort and `ledger:sortKeyCreated` for `sort=created`: a fixed-width string whose ascending
+// order is that sort's order. They are written from the current selection's own order, so
+// `ORDER BY ?key` picks exactly what the current selection picks (checked below). Run by hand:
+//
+// ```text
+// PROFILE_DIR=/tmp/keyed cargo test --release --test listing_profile keyed -- --ignored --nocapture
+// ```
+//
+// `PROFILE_ITEMS` [5000] and `PROFILE_OTHER` [`0,3000000`]; `PROFILE_REUSE=1` as above.
+// COLD and WARM as above.
+//
+// The store has no way to read a predicate's values in order without visiting every subject:
+// its `ORDER BY` collects every row and sorts them (spareval 0.2.9, `src/eval.rs`,
+// `GraphPattern::OrderBy`: `.collect::<Vec<_>>()` then `sort_unstable_by`, with no top-k for a
+// following `LIMIT`), and `Store::quads_for_pattern` (oxigraph 0.5.13, `src/store.rs`) takes
+// exact terms only, no range. So the keyed queries still read every candidate item.
+
+const SORT_KEY: &str = "https://ikigai-rs.dev/ns/ledger#sortKey";
+const SORT_KEY_CREATED: &str = "https://ikigai-rs.dev/ns/ledger#sortKeyCreated";
+
+fn key_predicate(sort: Option<&str>) -> &'static str {
+    match sort {
+        None => SORT_KEY,
+        Some(_) => SORT_KEY_CREATED,
+    }
+}
+
+/// Every `urn:iki:ledger:` id in a select answer, in answer order.
+fn all_items(answer: &str) -> Vec<String> {
+    answer
+        .match_indices("urn:iki:ledger:")
+        .map(|(at, _)| {
+            answer[at..]
+                .split(|c: char| c == '"' || c == '>' || c.is_whitespace())
+                .next()
+                .unwrap()
+                .to_string()
+        })
+        .filter(|id| !id.starts_with(G))
+        .collect()
+}
+
+/// The current selection's full order for `sort`, as ids.
+fn current_order(kernel: &Kernel, sort: Option<&str>, items: usize) -> Vec<String> {
+    let (expression, direction) = match sort {
+        None => (
+            format!("COALESCE(MAX(<{DT}>(?modified)), MIN(<{DT}>(?created)))"),
+            "DESC",
+        ),
+        Some(_) => (
+            format!("COALESCE(MIN(<{DT}>(?created)), MAX(<{DT}>(?modified)))"),
+            "ASC",
+        ),
+    };
+    let query = format!(
+        "SELECT ?item WHERE {{ {{ SELECT ?item ({expression} AS ?sortKey) (MAX(?number) AS ?n) \
+         WHERE {{ GRAPH <{G}> {{ {}OPTIONAL {{ ?item <{DCT}created> ?created }}\n\
+         OPTIONAL {{ ?item <{DCT}modified> ?modified }} }} }} GROUP BY ?item }} }} \
+         ORDER BY {direction}(?sortKey) DESC(?n) ?item",
+        listed()
+    );
+    let order = all_items(&select(kernel, &query));
+    assert_eq!(order.len(), items, "every item ranked once");
+    order
+}
+
+/// Write each item's key for `sort`: its rank in the current order, zero-padded.
+fn write_keys(kernel: &Kernel, sort: Option<&str>, items: usize) {
+    let order = current_order(kernel, sort, items);
+    let p = key_predicate(sort);
+    let ranked: Vec<(usize, &String)> = order.iter().enumerate().collect();
+    for chunk in ranked.chunks(2_000) {
+        let body: String = chunk
+            .iter()
+            .map(|(rank, id)| format!("<{id}> <{p}> \"{rank:020}\" .\n"))
+            .collect();
+        sink(
+            kernel,
+            "urn:iki:store:update",
+            &[(
+                "content",
+                &format!("INSERT DATA {{ GRAPH <{G}> {{ {body} }} }}"),
+            )],
+        );
+    }
+}
+
+/// The keyed selection: the same graph and listed patterns, the key instead of the
+/// computed order, `status` open when `open` (the default filter), from `offset`.
+fn keyed_query(sort: Option<&str>, open: bool, offset: usize) -> String {
+    let status = if open {
+        format!("?item <{NS}status> <{NS}open> .\n")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT ?item WHERE {{ GRAPH <{G}> {{ {}{status}?item <{}> ?key . }} }} \
+         ORDER BY ?key LIMIT 1 OFFSET {offset}",
+        listed(),
+        key_predicate(sort)
+    )
+}
+
+/// The current selection (PR 166's selection-only query), `status` open when `open`, from
+/// `offset`: the same rows as `keyed_query`.
+fn current_query(sort: Option<&str>, open: bool, offset: usize) -> String {
+    let mut inner = selection_part(sort, 1);
+    if open {
+        let filtered = format!("{}?item <{NS}status> <{NS}open> .\n", listed());
+        inner = inner.replace(&listed(), &filtered);
+    }
+    if offset > 0 {
+        inner = inner.replacen(" LIMIT 1 ", &format!(" LIMIT 1 OFFSET {offset} "), 1);
+    }
+    format!("SELECT ?item WHERE {{ GRAPH <{G}> {{ {inner} }} }}")
+}
+
+#[test]
+#[ignore = "a measurement: run by hand with --ignored --nocapture"]
+fn keyed_selection_by_store_size() {
+    let dir = std::env::var("PROFILE_DIR").expect("PROFILE_DIR names the persistent store");
+    let items = param("PROFILE_ITEMS", 5000);
+    let sizes: Vec<usize> = std::env::var("PROFILE_OTHER")
+        .unwrap_or_else(|_| "0,3000000".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let mut other = 0;
+    if std::env::var("PROFILE_REUSE").is_ok() {
+        other = sizes.iter().copied().max().unwrap_or(0);
+    } else {
+        let kernel = reopen(&dir);
+        let started = Instant::now();
+        fill(&kernel, items);
+        for sort in [None, Some("created")] {
+            write_keys(&kernel, sort, items);
+        }
+        println!(
+            "\nfilled {items} items and their keys in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    println!("\n{items} items in the listed ledger; cold / warm median of 5, ms");
+    println!(
+        "{:>9} {:<36} {:>9} {:>9}",
+        "other", "selection", "cold", "warm"
+    );
+    for want in sizes {
+        {
+            let kernel = reopen(&dir);
+            add_other(&kernel, &mut other, want);
+        }
+        let mut rows: Vec<(String, String)> = Vec::new();
+        for (name, sort) in [("default", None), ("created", Some("created"))] {
+            for (status, open) in [("all", false), ("open", true)] {
+                for offset in [0, 50, 2500] {
+                    let current = current_query(sort, open, offset);
+                    let keyed = keyed_query(sort, open, offset);
+                    // The key picks what the current selection picks.
+                    let kernel = reopen(&dir);
+                    let want_id = first_item(&select(&kernel, &current));
+                    let got_id = first_item(&select(&kernel, &keyed));
+                    assert_eq!(got_id, want_id, "{name} status={status} offset={offset}");
+                    drop(kernel);
+                    let tag = format!("{name} status={status} offset={offset}");
+                    rows.push((format!("current {tag}"), current));
+                    rows.push((format!("keyed   {tag}"), keyed));
+                }
+            }
+        }
+        for (name, query) in rows {
+            let (cold, warm) = cold_warm(&dir, &query);
+            println!("{want:>9} {name:<36} {cold:>9.1} {warm:>9.1}");
+        }
+    }
+}
