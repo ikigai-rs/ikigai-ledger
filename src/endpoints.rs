@@ -2517,6 +2517,18 @@ fn filter_inputs(desc: Description) -> Description {
             .default_value("include")
             .optional(),
     )
+    .input(
+        ArgSpec::new("modified_since")
+            .summary("Items modified at or after this xsd:dateTime.")
+            .class(v::ext::XSD_DATETIME)
+            .optional(),
+    )
+    .input(
+        ArgSpec::new("created_since")
+            .summary("Items created at or after this xsd:dateTime.")
+            .class(v::ext::XSD_DATETIME)
+            .optional(),
+    )
     .input(text_arg()))
 }
 
@@ -2551,6 +2563,8 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
     inv.optional_str("parent")?;
     Ok(Filter {
         parent: None,
+        modified_since: since_arg(inv, "modified_since")?,
+        created_since: since_arg(inv, "created_since")?,
         status: match inv.optional_str("status")?.unwrap_or("open") {
             "closed" => Status::Closed,
             "all" => Status::All,
@@ -2592,6 +2606,20 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
         limit: 0,
         offset: 0,
     })
+}
+
+fn since_arg(inv: &Invocation<'_>, name: &str) -> Result<Option<String>> {
+    inv.optional_str(name)?
+        .map(|value| {
+            if value.parse::<oxsdatatypes::DateTime>().is_err() {
+                return Err(Error::InvalidArgument {
+                    name: name.to_string(),
+                    detail: "supply an xsd:dateTime, such as 2026-11-01T18:30:00Z".to_string(),
+                });
+            }
+            Ok(value.to_string())
+        })
+        .transpose()
 }
 
 /// `match=`, `search=`, `search_mode=` and `whole_word=` (ledger #3803), shared by `items`,
