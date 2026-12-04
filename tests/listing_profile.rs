@@ -46,10 +46,13 @@ impl CachePolicy for NoCache {
 
 fn uncached_kernel() -> Kernel {
     // `PROFILE_DIR=/some/dir` measures the persistent (on-disk) store, as a server runs it.
-    let store = match std::env::var("PROFILE_DIR") {
-        Ok(dir) => DurableStore::open(std::path::Path::new(&dir)).expect("open the store"),
-        Err(_) => DurableStore::in_memory().expect("an in-memory store"),
-    };
+    match std::env::var("PROFILE_DIR") {
+        Ok(dir) => kernel_over(DurableStore::open(std::path::Path::new(&dir)).expect("open")),
+        Err(_) => kernel_over(DurableStore::in_memory().expect("an in-memory store")),
+    }
+}
+
+fn kernel_over(store: DurableStore) -> Kernel {
     let space = Fallback::new(vec![
         Arc::new(ikigai_store::space(store)) as Arc<dyn Space>,
         Arc::new(ikigai_ledger::space()) as Arc<dyn Space>,
@@ -207,5 +210,253 @@ fn cold_listing_by_store_size() {
             ms(cells[0]),
             ms(cells[1])
         );
+    }
+}
+
+// ------------------------------------------------------------------ the parts of the fused query
+//
+// Ledger #4732. The cold `limit=1 status=all` listing is ONE store query: the count, the
+// candidate selection and the records, fused. These are hand-written copies of that query as
+// the store sees it (the text the listing sends, captured and cut into its parts), each with
+// one part kept. Run by hand, on a persistent store, in release:
+//
+// ```text
+// PROFILE_DIR=/tmp/parts cargo test --release --test listing_profile parts -- --ignored --nocapture
+// ```
+//
+// `PROFILE_ITEMS` [5000] and `PROFILE_OTHER` [`0,1000000,3000000`] set the shapes as above.
+// COLD is a store freshly reopened from its directory (the previous handle dropped, so the
+// store's own block cache is empty) and the first query of that handle, median of 5 reopens.
+// The operating system's file cache is NOT dropped (that needs privileges), so cold here is
+// the store's cold, not the disk's. WARM is the same query repeated on one handle, median of
+// 5 after one unmeasured run.
+
+const G: &str = "urn:iki:ledger:graph:default";
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const NS: &str = "https://ikigai-rs.dev/ns/ledger#";
+const DCT: &str = "http://purl.org/dc/terms/";
+const DT: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
+const XSD_INT: &str = "http://www.w3.org/2001/XMLSchema#integer";
+
+/// The patterns every listed item matches (`status=all` adds no clause).
+fn listed() -> String {
+    format!(
+        "?item <{RDF_TYPE}> <{NS}Item> ;\n  <{NS}number> ?number ;\n  <{DCT}title> ?title ;\n  \
+         <{NS}status> ?status .\n"
+    )
+}
+
+fn canonical_ts(var: &str) -> String {
+    format!(
+        "(isLiteral({var}) && REGEX(STR({var}), \"^(19[7-9][0-9]|[2-9][0-9][0-9][0-9])-[0-9][0-9]-[0-9][0-9]T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\\\.[0-9]{{1,3}})?Z$\") \
+         && COALESCE(isLiteral(<{DT}>(STR({var}))), false))"
+    )
+}
+
+fn canonical_num(var: &str) -> String {
+    format!(
+        "(isLiteral({var}) && DATATYPE({var}) = <{XSD_INT}> && REGEX(STR({var}), \"^(0|[1-9][0-9]{{0,17}})$\"))"
+    )
+}
+
+/// The count subquery.
+fn count_part() -> String {
+    format!(
+        "{{ SELECT (COUNT(DISTINCT ?item) AS ?listed) WHERE {{ GRAPH <{G}> {{ {} }} }} }}",
+        listed()
+    )
+}
+
+/// The ordered candidate ids, `LIMIT limit`, for `sort` (`None` the default: latest
+/// modified; `Some("created")`: earliest created).
+fn selection_part(sort: Option<&str>, limit: usize) -> String {
+    let (expression, direction) = match sort {
+        None => (
+            format!("COALESCE(MAX(<{DT}>(?modified)), MIN(<{DT}>(?created)))"),
+            "DESC",
+        ),
+        Some(_) => (
+            format!("COALESCE(MIN(<{DT}>(?created)), MAX(<{DT}>(?modified)))"),
+            "ASC",
+        ),
+    };
+    let doubtful = format!(
+        "{{ ?item <{DCT}created>|<{DCT}modified> ?doubt . FILTER(!{}) }} UNION \
+         {{ ?item <{NS}number> ?doubt . FILTER(!{} || ?doubt != ?number) }}",
+        canonical_ts("?doubt"),
+        canonical_num("?doubt"),
+    );
+    let ranked = format!(
+        "GRAPH <{G}> {{ {}FILTER({})\nFILTER NOT EXISTS {{ {doubtful} }}\n\
+         OPTIONAL {{ ?item <{DCT}created> ?created }}\nOPTIONAL {{ ?item <{DCT}modified> ?modified }}\n }}",
+        listed(),
+        canonical_num("?number"),
+    );
+    let unranked = format!("GRAPH <{G}> {{ {}{{ {doubtful} }}\n }}", listed());
+    format!(
+        "{{ SELECT DISTINCT ?item WHERE {{ \
+         {{ SELECT ?item WHERE {{ \
+         {{ SELECT ?item ({expression} AS ?sortKey) (MAX(?number) AS ?n) WHERE {{ {ranked} }} \
+         GROUP BY ?item }} FILTER(BOUND(?sortKey)) }} \
+         ORDER BY {direction}(?sortKey) DESC(?n) ?item LIMIT {limit} }} \
+         UNION {{ SELECT DISTINCT ?item WHERE {{ {unranked} }} }} }} }}"
+    )
+}
+
+const COLUMNS: &str = "?item ?kind ?number ?title ?body ?status ?reason ?priority ?deferred \
+     ?author ?revision ?raised ?key ?holder ?purpose ?created ?modified ?state ?claimKind ?lease \
+     ?expires ?principal ?epoch ?awaiting ?authorSource ?committer ?committedAt ?createdSource \
+     ?modifiedSource ?claimedModified";
+
+/// The records patterns, after whatever bound `?item`.
+fn records_patterns() -> String {
+    let optional = |p: &str, v: &str| format!("OPTIONAL {{ ?item <{p}> ?{v} }}\n");
+    let mut out = format!(
+        "{}OPTIONAL {{ ?item <{DCT}created> ?created }}\nOPTIONAL {{ ?item <{DCT}modified> ?modified }}\n\
+         OPTIONAL {{ ?item <{RDF_TYPE}> ?kind . FILTER(?kind != <{NS}Item>) }}\n",
+        listed()
+    );
+    for (p, v) in [
+        ("body", "body"),
+        ("closedReason", "reason"),
+        ("priority", "priority"),
+        ("deferred", "deferred"),
+        ("author", "author"),
+        ("revision", "revision"),
+        ("raised", "raised"),
+        ("key", "key"),
+        ("claimedBy", "holder"),
+        ("purpose", "purpose"),
+        ("state", "state"),
+        ("claimKind", "claimKind"),
+        ("lease", "lease"),
+        ("leaseExpires", "expires"),
+        ("claimPrincipal", "principal"),
+        ("claimEpoch", "epoch"),
+        ("awaiting", "awaiting"),
+        ("authorSource", "authorSource"),
+        ("committer", "committer"),
+        ("committedAt", "committedAt"),
+        ("createdSource", "createdSource"),
+        ("modifiedSource", "modifiedSource"),
+        ("claimedModified", "claimedModified"),
+    ] {
+        out.push_str(&optional(&format!("{NS}{p}"), v));
+    }
+    out
+}
+
+/// Count, then candidates and records in the OPTIONAL: the listing's own query.
+fn fused_query(sort: Option<&str>) -> String {
+    format!(
+        "SELECT {COLUMNS} ?listed WHERE {{ {}OPTIONAL {{ GRAPH <{G}> {{ {}{} }} }} }}",
+        count_part(),
+        selection_part(sort, 1),
+        records_patterns()
+    )
+}
+
+fn count_query() -> String {
+    format!("SELECT ?listed WHERE {{ {} }}", count_part())
+}
+
+fn selection_query(sort: Option<&str>) -> String {
+    format!(
+        "SELECT ?item WHERE {{ GRAPH <{G}> {{ {} }} }}",
+        selection_part(sort, 1)
+    )
+}
+
+fn records_query(id: &str) -> String {
+    format!(
+        "SELECT {COLUMNS} WHERE {{ GRAPH <{G}> {{ BIND(<{id}> AS ?item)\n{} }} }}",
+        records_patterns()
+    )
+}
+
+fn reopen(dir: &str) -> Kernel {
+    kernel_over(DurableStore::open(std::path::Path::new(dir)).expect("reopen the store"))
+}
+
+/// The ids in a `urn:iki:store:select` answer's `?item` column (the SPARQL JSON of the door).
+fn first_item(answer: &str) -> String {
+    let at = answer.find("urn:iki:ledger:").expect("a selected item");
+    answer[at..]
+        .split(|c: char| c == '"' || c == '>' || c.is_whitespace())
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// (cold, warm) medians in ms of one query on the persistent store at `dir`.
+fn cold_warm(dir: &str, query: &str) -> (f64, f64) {
+    let mut cold = Vec::new();
+    for _ in 0..5 {
+        let kernel = reopen(dir);
+        let start = Instant::now();
+        select(&kernel, query);
+        cold.push(start.elapsed());
+        drop(kernel);
+    }
+    cold.sort();
+    let kernel = reopen(dir);
+    select(&kernel, query);
+    let warm = median(5, || {
+        select(&kernel, query);
+    });
+    (ms(cold[2]), ms(warm))
+}
+
+#[test]
+#[ignore = "a measurement: run by hand with --ignored --nocapture"]
+fn parts_of_the_fused_query_by_store_size() {
+    let dir = std::env::var("PROFILE_DIR").expect("PROFILE_DIR names the persistent store");
+    let items = param("PROFILE_ITEMS", 5000);
+    let sizes: Vec<usize> = std::env::var("PROFILE_OTHER")
+        .unwrap_or_else(|_| "0,1000000,3000000".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let mut other = 0;
+    // `PROFILE_REUSE=1` measures a store an earlier run filled (same items, other quads at
+    // the largest size), without filling again.
+    let reuse = std::env::var("PROFILE_REUSE").is_ok();
+    if reuse {
+        other = sizes.iter().copied().max().unwrap_or(0);
+    } else {
+        let kernel = reopen(&dir);
+        fill(&kernel, items);
+    }
+    println!("\n{items} items in the listed ledger; cold / warm median of 5, ms");
+    println!("{:>9} {:<28} {:>9} {:>9}", "other", "part", "cold", "warm");
+    for want in sizes {
+        {
+            let kernel = reopen(&dir);
+            add_other(&kernel, &mut other, want);
+        }
+        let sorts = [("default", None), ("created", Some("created"))];
+        // The records query takes the id the selection chose.
+        let kernel = reopen(&dir);
+        let ids: Vec<String> = sorts
+            .iter()
+            .map(|(_, sort)| first_item(&select(&kernel, &selection_query(*sort))))
+            .collect();
+        drop(kernel);
+        let mut rows: Vec<(String, String)> = vec![
+            (
+                "floor (SELECT ?s LIMIT 1)".into(),
+                "SELECT ?s WHERE { ?s ?p ?o } LIMIT 1".into(),
+            ),
+            ("count only".into(), count_query()),
+        ];
+        for ((name, sort), id) in sorts.iter().zip(&ids) {
+            rows.push((format!("selection only, {name}"), selection_query(*sort)));
+            rows.push((format!("records only, {name}"), records_query(id)));
+            rows.push((format!("fused, {name}"), fused_query(*sort)));
+        }
+        for (name, query) in rows {
+            let (cold, warm) = cold_warm(&dir, &query);
+            println!("{want:>9} {name:<28} {cold:>9.1} {warm:>9.1}");
+        }
     }
 }
