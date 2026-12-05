@@ -993,9 +993,8 @@ repeats at the boundary so writes in the same millisecond are not lost. The two
 arguments can be combined with each other, all other listing filters, and
 `ledgers=`. Filtering happens before sorting and paging; `count` answers the
 same filtered total. An item without a comparable timestamp for a requested
-field does not match. Use a timezone to compare reliably with timezone-bearing
-ledger timestamps; a timezone-less value may be incomparable. Invalid dates are
-refused.
+field does not match. Each boundary must include a time zone, such as `Z` or
+`+02:00`; values without a time zone and invalid dates are refused.
 
 ```text
 source urn:iki:ledger:items status=all modified_since=2026-11-01T18:30:00Z

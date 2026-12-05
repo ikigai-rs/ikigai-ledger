@@ -2611,12 +2611,7 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
 fn since_arg(inv: &Invocation<'_>, name: &str) -> Result<Option<String>> {
     inv.optional_str(name)?
         .map(|value| {
-            if value.parse::<oxsdatatypes::DateTime>().is_err() {
-                return Err(Error::InvalidArgument {
-                    name: name.to_string(),
-                    detail: "supply an xsd:dateTime, such as 2026-11-01T18:30:00Z".to_string(),
-                });
-            }
+            model::validate_since(name, value)?;
             Ok(value.to_string())
         })
         .transpose()

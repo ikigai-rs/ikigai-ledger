@@ -157,3 +157,35 @@ fn both_boundaries_compose_and_metadata_declares_them() {
         );
     }
 }
+
+#[test]
+fn timezone_is_required_for_both_boundaries() {
+    use ikigai_core::{Error, Verb};
+    let k = kernel();
+    append(&k, "existing", &[]);
+    for endpoint in ["urn:iki:ledger:items", "urn:iki:ledger:count"] {
+        for name in ["created_since", "modified_since"] {
+            let result = try_verb(&k, Verb::Source, endpoint, &[(name, "2026-11-01T18:30:00")]);
+            assert!(
+                matches!(result, Err(Error::InvalidArgument { name: n, detail }) if n == name && detail.contains("zone")),
+                "{endpoint} {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn offset_boundary_matches_utc_boundary() {
+    let k = kernel();
+    append(&k, "existing", &[]);
+    for endpoint in ["urn:iki:ledger:items", "urn:iki:ledger:count"] {
+        for name in ["created_since", "modified_since"] {
+            let utc = json(&k, endpoint, &[(name, "2026-09-15T00:00:00Z")]);
+            let offset = json(&k, endpoint, &[(name, "2026-09-15T02:00:00+02:00")]);
+            assert_eq!(utc["total"], 1);
+            assert_eq!(offset["total"], utc["total"], "{endpoint} {name}");
+            let later = json(&k, endpoint, &[(name, "2026-09-15T02:01:00+02:00")]);
+            assert_eq!(later["total"], 0, "{endpoint} {name}");
+        }
+    }
+}
