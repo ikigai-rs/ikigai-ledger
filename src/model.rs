@@ -2350,7 +2350,7 @@ pub async fn load_open_for_readiness(client: &StoreClient<'_, '_>) -> Result<Vec
             state = v::STATE,
             expires = v::LEASE_EXPIRES,
             awaiting = v::AWAITING,
-            filters = format!("FILTER EXISTS {{ ?item <{}> <{}> }}", v::STATUS, v::OPEN),
+            filters = format_args!("FILTER EXISTS {{ ?item <{}> <{}> }}", v::STATUS, v::OPEN),
         ))
     );
     let rows = client.select(&query).await?;
