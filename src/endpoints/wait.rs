@@ -863,7 +863,8 @@ impl WaitEndpoint {
         client: &StoreClient<'_, '_>,
     ) -> Result<Representation> {
         let want = wanted_face(inv, &WAIT_FACES)?;
-        let now = now_ms(inv)?;
+        let clock = ReadClock::read(inv)?;
+        let now = clock.now;
         let item = require_item(client, flight::part_id(inv)?).await?;
         // As the claim guard decides it: the one rule for an ended offer.
         let queue = read(client, &item, now).await?.settled_view(&item, now);
@@ -899,10 +900,7 @@ impl WaitEndpoint {
             .chain(queue.offer.as_ref().map(|o| o.ends))
             .filter(|t| *t > now)
             .min();
-        let repr = match deadline {
-            None => repr.cacheable(),
-            Some(deadline) => repr.cacheable_until(ikigai_core::Time::from_millis(deadline)),
-        };
+        let repr = clock.until(repr, deadline);
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)
