@@ -190,3 +190,92 @@ fn inside_a_pinned_corridor_next_is_computed_at_the_instant_and_stays_cached() {
     // Outside the corridor the same request is answered at the kernel's clock.
     assert!(source(&kernel, "urn:iki:ledger:next", &[]).contains("lease expired: claimed by loop"));
 }
+
+const SECOND: u64 = 1_000;
+
+fn join(kernel: &Kernel, holder: &str, ttl: &str) {
+    sink(
+        kernel,
+        "urn:iki:ledger:wait:item:1",
+        &[("content", holder), ("ttl", ttl)],
+    );
+}
+
+/// ★ An offer stops being honored when its place lapses, which can be before the offer ends
+/// (offering does not extend `waitExpires`). B joins with a 30 s place at 10 s, A releases at
+/// 20 s (an offer to B until 80 s), and B's place lapses at 40 s: a cached `next` must not keep
+/// hiding the item as offered past 40 s.
+#[test]
+fn next_recomputes_when_an_offered_waiters_place_lapses_before_the_offer_ends() {
+    let (kernel, clock) = hand_kernel();
+    let root = Capability::root();
+    append(&kernel, "Ship it", &[]);
+    sink(
+        &kernel,
+        "urn:iki:ledger:claim",
+        &[("item", "1"), ("content", "lane-a"), ("lease", "30m")],
+    );
+    clock.advance(10 * SECOND);
+    join(&kernel, "lane-b", "30s");
+    clock.advance(10 * SECOND);
+    delete(
+        &kernel,
+        "urn:iki:ledger:claim",
+        &[("item", "1"), ("from", "lane-a")],
+    );
+    let next = read("urn:iki:ledger:next");
+    let first = source(&kernel, "urn:iki:ledger:next", &[]);
+    assert!(first.contains("offered to lane-b"), "{first}");
+    assert!(kernel.is_cached(&next, &root));
+
+    // The place lapses at 40 s; a millisecond before, still a hit.
+    clock.advance(20 * SECOND - 1);
+    assert!(
+        kernel.is_cached(&next, &root),
+        "a hit just before the lapse"
+    );
+    assert_eq!(source(&kernel, "urn:iki:ledger:next", &[]), first);
+
+    clock.advance(1);
+    assert!(
+        !kernel.is_cached(&next, &root),
+        "the lapse expires the cached answer"
+    );
+    let after = source(&kernel, "urn:iki:ledger:next", &[]);
+    assert!(!after.contains("offered to"), "{after}");
+    assert!(after.contains("Ship it"), "the item is ready: {after}");
+}
+
+/// ★ An offer nobody recorded (the recorded one ended unclaimed and no sweep ran, so the next
+/// waiter is offered the item "now") shows an end that moves with the read, so neither `next`
+/// nor the wait list keeps it.
+#[test]
+fn an_offer_made_up_at_the_read_is_not_kept() {
+    let (kernel, clock) = hand_kernel();
+    let root = Capability::root();
+    append(&kernel, "Ship it", &[]);
+    sink(
+        &kernel,
+        "urn:iki:ledger:claim",
+        &[("item", "1"), ("content", "lane-a"), ("lease", "30m")],
+    );
+    join(&kernel, "lane-b", "10m");
+    join(&kernel, "lane-c", "10m");
+    delete(
+        &kernel,
+        "urn:iki:ledger:claim",
+        &[("item", "1"), ("from", "lane-a")],
+    );
+    // B's recorded offer ended at 60 s; nobody swept, so C is offered the item as of the read.
+    clock.advance(100 * SECOND);
+    let next = read("urn:iki:ledger:next");
+    let shown = source(&kernel, "urn:iki:ledger:next", &[]);
+    assert!(shown.contains("offered to lane-c"), "{shown}");
+    assert!(
+        !kernel.is_cached(&next, &root),
+        "an end that moves with the read is not cached"
+    );
+    let queue = read("urn:iki:ledger:wait:item:1");
+    source(&kernel, "urn:iki:ledger:wait:item:1", &[]);
+    assert!(!kernel.is_cached(&queue, &root));
+}

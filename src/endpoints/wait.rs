@@ -463,6 +463,9 @@ pub(crate) struct Offer {
     pub(crate) place: Place,
     pub(crate) ends: u64,
     pub(crate) after_epoch: u64,
+    /// Not recorded: [`Queue::effective`] made it up at the read's `now`, so its `ends` moves
+    /// with every read and no cached answer showing it can stay true.
+    pub(crate) synthesized: bool,
 }
 
 /// An item's queue at one instant: its live places in order, the offer that stands, and
@@ -514,6 +517,7 @@ impl Queue {
             place: head.clone(),
             ends: now + offer_bound(poll),
             after_epoch: item.claim_epoch.unwrap_or(0),
+            synthesized: true,
         })
     }
 
@@ -630,6 +634,7 @@ pub(crate) async fn read(client: &StoreClient<'_, '_>, item: &Item, now: u64) ->
             place,
             ends,
             after_epoch: after,
+            synthesized: false,
         })
     });
     let places = every.into_iter().filter(|p| p.expires > now).collect();
@@ -900,6 +905,13 @@ impl WaitEndpoint {
             .chain(queue.offer.as_ref().map(|o| o.ends))
             .filter(|t| *t > now)
             .min();
+        // ★ An offer made up at this read ends `now` plus a bound: a fresh read would put it
+        // later, so the answer is not kept past the instant it was computed.
+        let deadline = if queue.offer.as_ref().is_some_and(|o| o.synthesized) {
+            Some(now)
+        } else {
+            deadline
+        };
         let repr = clock.until(repr, deadline);
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
@@ -1470,6 +1482,10 @@ pub(crate) struct Standing {
     waiter: String,
     principal: Option<String>,
     ends: u64,
+    /// When the offered place lapses: the offer stops being honored then, even if it has not
+    /// ended (`read` keeps only live places).
+    lapses: u64,
+    synthesized: bool,
 }
 
 /// Every effective offer in this ledger at `now` ([`Queue::effective`]): the same rule the
@@ -1513,6 +1529,8 @@ pub(crate) async fn standing_offers(
                 waiter: offer.place.waiter,
                 principal: offer.place.principal,
                 ends: offer.ends,
+                lapses: offer.place.expires,
+                synthesized: offer.synthesized,
             });
         }
     }
@@ -1520,18 +1538,22 @@ pub(crate) async fn standing_offers(
 }
 
 /// Move every ready item offered to another waiter than `waiter` (as `principal`) out of
-/// `set`, excluded as offered. The earliest end among the offers, which is when the answer
-/// stops being true.
+/// `set`, excluded as offered. The earliest instant among the offers at which time alone
+/// changes the answer: an offer's end or its place's lapse, whichever comes first, which is
+/// when the answer stops being true. An offer made up at `now` (not recorded) shows an end that
+/// moves, so when one is shown the answer holds no longer than `now`.
 pub(crate) fn exclude_offered(
     set: &mut crate::select::ReadySet,
     offers: &[Standing],
     waiter: Option<&str>,
     principal: Option<&str>,
+    now: u64,
 ) -> Option<u64> {
     if offers.is_empty() {
         return None;
     }
     let ready = std::mem::take(&mut set.ready);
+    let mut shown_moving = false;
     for item in ready {
         match offers.iter().find(|o| o.item == item.iri) {
             Some(o)
@@ -1541,6 +1563,7 @@ pub(crate) fn exclude_offered(
                     Some(p) => format!("{} (as {p})", o.waiter),
                     None => o.waiter.clone(),
                 };
+                shown_moving |= o.synthesized;
                 set.excluded.push((
                     item,
                     crate::select::Excluded::Offered {
@@ -1552,7 +1575,20 @@ pub(crate) fn exclude_offered(
             _ => set.ready.push(item),
         }
     }
-    offers.iter().map(|o| o.ends).min()
+    if shown_moving {
+        return Some(now);
+    }
+    // A made-up offer that is not shown is not bounded by its moving end, only by its place.
+    offers
+        .iter()
+        .map(|o| {
+            if o.synthesized {
+                o.lapses
+            } else {
+                o.ends.min(o.lapses)
+            }
+        })
+        .min()
 }
 
 #[cfg(test)]

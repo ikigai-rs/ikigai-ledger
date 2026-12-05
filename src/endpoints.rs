@@ -8365,7 +8365,7 @@ impl Endpoint for NextEndpoint {
         // ranked as usual for that waiter: `waiter=` names it, with this capability's principal.
         let offers = wait::standing_offers(&client, now).await?;
         let offer_ends =
-            wait::exclude_offered(&mut set, &offers, waiter, inv.capability.principal());
+            wait::exclude_offered(&mut set, &offers, waiter, inv.capability.principal(), now);
         // ★ After the ready set, like `labels=`: blocked, the cycle check and leverage have been
         // computed over the whole ledger, so these only choose which items are being asked about.
         // Before the horizons below, because an item this leaves out cannot change this answer.
