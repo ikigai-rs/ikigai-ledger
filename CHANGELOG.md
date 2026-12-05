@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.3
+
+- `items` and `count` accept inclusive `modified_since` and `created_since` date filters, including on a `ledgers=` union (ledger #4738). Filters apply before paging and combine with existing filters. The README explains closes, deletes and back-dated imports.
+
 ## 0.27.2
 
 - A listing sorted by one timestamp (`created`, `-created`, `modified`, or the default `-modified`) reads the candidates for its page, not every matching item's record (ledger #4722). The store selects the first `offset + limit` items whose numbers and timestamps it orders exactly as the reader does, plus every matching item with a value it may order otherwise (a zone offset, no zone, more than millisecond precision, an invalid date, a doubled number), and the listing sorts and cuts those with its own sort. The page, its order, its ties and `total` are what sorting the whole match gives (`tests/timestamp_page.rs`). This also fixes `-modified` on a hand-edited ledger, which used to order its page by the store's reading of such a value rather than the reader's. Multi-key sorts, `priority`, `number`, `landing` and `relevance` read as before.

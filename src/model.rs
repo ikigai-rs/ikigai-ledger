@@ -21,6 +21,10 @@ use crate::vocabulary as v;
 pub struct Filter {
     /// `open`, `closed`, or `all`.
     pub status: Status,
+    /// Inclusive lower bound on the item modification timestamp.
+    pub modified_since: Option<String>,
+    /// Inclusive lower bound on the item creation timestamp.
+    pub created_since: Option<String>,
     /// A specific item class — the LEVEL. `None` means every level, which is what
     /// asserting the base class on every item buys: "everything in the ledger" is one
     /// triple pattern, and scoping to a level is one more.
@@ -1184,8 +1188,30 @@ pub fn turtle(graph: &Graph) -> Result<Vec<u8>> {
 /// oxigraph), or dropping `without` in favor of a shape this crate writes differently —
 /// `MINUS`, which has the same scoping problem, or a client-side exclusion, which moves work
 /// out of the store for no gain.
+pub(crate) fn validate_since(name: &str, value: &str) -> Result<()> {
+    if decision_time(value).is_none() {
+        return Err(Error::InvalidArgument {
+            name: name.to_string(),
+            detail: "supply an xsd:dateTime with a time zone (Z or +hh:mm), such as 2026-11-01T18:30:00Z".to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn filter_clauses(filter: &Filter) -> Result<String> {
     let mut clauses = String::new();
+    for (name, predicate, value) in [
+        ("modified_since", v::ext::MODIFIED, &filter.modified_since),
+        ("created_since", v::ext::CREATED, &filter.created_since),
+    ] {
+        if let Some(value) = value {
+            validate_since(name, value)?;
+            clauses.push_str(&format!(
+                "FILTER EXISTS {{ ?item <{predicate}> ?sinceValue . FILTER(<{}>(?sinceValue) >= <{}>({})) }}\n",
+                v::ext::XSD_DATETIME, v::ext::XSD_DATETIME, literal(value)
+            ));
+        }
+    }
     if let Some(kind) = &filter.kind {
         clauses.push_str(&format!(
             "?item <{}> {} .\n",
