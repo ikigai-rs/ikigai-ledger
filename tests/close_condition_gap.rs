@@ -250,7 +250,7 @@ fn raw(kernel: &Kernel, triples: &str) {
             "content",
             &format!(
                 "PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#> \
-                 PREFIX kind: <urn:iki:ledger:evidence-kind:> \
+                 PREFIX kind: <urn:iki:ledger:evidence-kind:name:> \
                  INSERT DATA {{ GRAPH <urn:iki:ledger:graph:default> {{ {triples} }} }}"
             ),
         )],
@@ -284,7 +284,7 @@ fn missing(kernel: &Kernel, item: &str, iris: &[String]) -> Vec<(String, String,
                 .unwrap_or(party);
             let kind = value(row, "kind");
             let kind = kind
-                .strip_prefix("urn:iki:ledger:evidence-kind:")
+                .strip_prefix("urn:iki:ledger:evidence-kind:name:")
                 .unwrap_or(&kind)
                 .to_string();
             (requirement, party, value(row, "why"), kind)
