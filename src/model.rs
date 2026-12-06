@@ -5,7 +5,7 @@
 //! deferred, has these labels, has none of those) is a *filter*, and keeping it there is
 //! why a ranking policy can be a dozen lines instead of a rules engine.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ikigai_core::{Error, Result};
 use oxrdf::{Graph, Literal, NamedNode, Triple};
@@ -2320,12 +2320,17 @@ async fn load_counted(
 /// open item's whole record through [`load_open_items`], and at 113,200 open items that
 /// load took 48 s and its fill 86 s.
 pub async fn load_open_for_readiness(client: &StoreClient<'_, '_>) -> Result<Vec<Item>> {
+    // Bind open subjects before the optional joins. EXISTS preserves every stored status
+    // value on a subject that also has open, including hand-edited multiple statuses.
+    // Keep the store's ordering: it decides which row supplies single-valued fields when
+    // a subject has multiple values, before items_from_rows sorts the resulting items.
     let query = format!(
         "SELECT ?item ?kind ?number ?title ?status ?priority ?deferred ?holder ?created \
          ?modified ?state ?expires ?awaiting WHERE {{ {} }} \
          ORDER BY DESC({RECENCY}) DESC(?number)",
         client.in_graph(&format!(
-            "{listed}OPTIONAL {{ ?item <{created}> ?created }}\n\
+            "{{ SELECT ?item ?number ?title ?status WHERE {{ {listed} {filters} }} }}\n\
+             OPTIONAL {{ ?item <{created}> ?created }}\n\
              OPTIONAL {{ ?item <{modified}> ?modified }}\n\
              OPTIONAL {{ ?item <{type_}> ?kind . FILTER(?kind != <{item_class}>) }}\n\
              OPTIONAL {{ ?item <{priority}> ?priority }}\n\
@@ -2333,7 +2338,7 @@ pub async fn load_open_for_readiness(client: &StoreClient<'_, '_>) -> Result<Vec
              OPTIONAL {{ ?item <{holder}> ?holder }}\n\
              OPTIONAL {{ ?item <{state}> ?state }}\n\
              OPTIONAL {{ ?item <{expires}> ?expires }}\n\
-             OPTIONAL {{ ?item <{awaiting}> ?awaiting }}\n{filters}",
+             OPTIONAL {{ ?item <{awaiting}> ?awaiting }}\n",
             listed = listed_pattern(),
             type_ = v::ext::TYPE,
             item_class = v::ITEM_CLASS,
@@ -2345,7 +2350,7 @@ pub async fn load_open_for_readiness(client: &StoreClient<'_, '_>) -> Result<Vec
             state = v::STATE,
             expires = v::LEASE_EXPIRES,
             awaiting = v::AWAITING,
-            filters = filter_clauses(&Filter::default())?,
+            filters = format_args!("FILTER EXISTS {{ ?item <{}> <{}> }}", v::STATUS, v::OPEN),
         ))
     );
     let rows = client.select(&query).await?;
@@ -2409,7 +2414,7 @@ async fn fill_by_scan(
     if items.is_empty() {
         return Ok(());
     }
-    let at: BTreeMap<String, usize> = items
+    let at: HashMap<String, usize> = items
         .iter()
         .enumerate()
         .map(|(i, item)| (item.iri.clone(), i))
@@ -3413,7 +3418,7 @@ const RECENCY: &str = "COALESCE(<http://www.w3.org/2001/XMLSchema#dateTime>(?mod
 /// `created`, and every value the reader could not use named in [`Item::defects`].
 fn items_from_rows(rows: &[Row]) -> Vec<Item> {
     let mut order: Vec<&str> = Vec::new();
-    let mut groups: BTreeMap<&str, Vec<&Row>> = BTreeMap::new();
+    let mut groups: HashMap<&str, Vec<&Row>> = HashMap::new();
     for row in rows {
         let Some(iri) = row.get("item") else { continue };
         groups
