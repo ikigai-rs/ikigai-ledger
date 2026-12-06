@@ -52,7 +52,7 @@ Why not an item:
 - **An item is work, and every work question would have to leave runs out.** Items are listed
   by `items`, counted by `count` and `counts`, offered by `next`, checked by the doctor, and
   claimable. A run item would need `FILTER NOT EXISTS { ?i a ledger:Run }` in each of those
-  queries, including the cold listing query that #4730 to #4734 just made cheaper. If one
+  queries, including the cold listing query that ledger #4730 to #4734 just made cheaper. If one
   query forgot the filter, a run would turn up as ready work or as a daily count.
 - **A run's states are not an item's.** A run is planned, running, draining or ended. A claim
   on a run means nothing, and a hand-back of a run means nothing.
@@ -84,7 +84,7 @@ collides with the other. The existing families stay as they are (`item:{id}`, `w
 | a run's stalled items | `…:run:id:{id}:stalled` | alias + threshold | `stalled run={id}`, plus members held longer than the run's `stall` limit with no hand-back |
 | a run's score | `…:run:id:{id}:score` | composition | stored SPARQL (`src/run/*.rq`) over the history inside each membership interval. Nothing is stored |
 | a run's usage | `…:run:id:{id}:usage` | composition | the session summaries of members, inside their intervals, summed. Read from the session graph |
-| a score question | `urn:iki:ledger:run:question:{name}` | resource | a question's SPARQL text, with `?run` written in, so gonk can link a number to the query that counted it, as the Agents tab does now |
+| a score question | `urn:iki:ledger:run:question:name:{name}` | resource | a question's SPARQL text, with `?run` written in, so gonk can link a number to the query that counted it, as the Agents tab does now |
 
 The list `items`, `count` and `stalled` also take `run=` as a filter. That one filter is the
 whole cost of the aliases.
@@ -175,7 +175,7 @@ A run's state is **enforced only where it must be**: in the claim guard, and onl
     own.
 
 Cost: the claim guard gains one `FILTER NOT EXISTS` over the item's current membership and its
-run's state. That is one triple pattern from the item, the size of the offer clause #4455
+run's state. That is one triple pattern from the item, the size of the offer clause ledger #4455
 added. It must be measured on `tests/claim_*` timings, as the offer clause was.
 
 ### Limits
@@ -196,8 +196,11 @@ and `next` offers and does not authorize.
 ## The score: a composition over history
 
 `run:id:{id}:score` is stored SPARQL over the events already recorded, each restricted to the
-membership interval it falls in. It is computed when read and cached under the store's write
-threads, like `counts`.
+membership interval it falls in. It is computed when read and cached like `counts`: the answer
+declares the store's golden threads for the ledger's own graph (`graph_thread`) and for broad
+updates and loads (`UPDATE_THREAD`, `LOAD_THREAD`), and the store cuts them by explicit request
+when a write to that graph, an update or a load succeeds; beyond those, the kernel records only
+the dependency on the score's own name.
 
 **It reads no clock.** A duration is counted only for a span that has both ends. A span still
 open is reported as `since <time>` and not as an age. So the answer changes only when a write
@@ -217,7 +220,7 @@ changes it, and a cached score is never stale, unlike `leverage` or the doctor's
 | who worked it | the distinct `claimedBy` (holder) and `claimPrincipal` of the interval's `ClaimEvent`s, each with the count of items claimed and handed back |
 | refusals | **not recorded.** The answer says `refusals: not in the ledger's history` and gives no number |
 
-Every figure's JSON carries `question`, the IRI of its `urn:iki:ledger:run:question:{name}`, so
+Every figure's JSON carries `question`, the IRI of its `urn:iki:ledger:run:question:name:{name}`, so
 a reader can run the query that counted it.
 
 **Ordering inside an item uses `ledger:itemRevision`, never the clock.** "The first claim after
