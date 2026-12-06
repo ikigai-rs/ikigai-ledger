@@ -131,11 +131,13 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 /// One bound value in a SPARQL result row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct Binding {
     /// `uri`, `literal` or `bnode`, as the results format reports it.
+    #[serde(rename = "type", default = "default_binding_kind")]
     pub kind: String,
     /// The lexical value.
+    #[serde(default)]
     pub value: String,
     /// The datatype IRI, when the value is a typed literal.
     pub datatype: Option<String>,
@@ -146,7 +148,12 @@ pub struct Binding {
     /// a supported path here (see the README), so a hand-written `"titre"@fr` must
     /// survive being archived. Dropping the tag would store a *different* statement under
     /// the name of the one that was deleted.
+    #[serde(rename = "xml:lang")]
     pub lang: Option<String>,
+}
+
+fn default_binding_kind() -> String {
+    "literal".to_string()
 }
 
 impl Binding {
@@ -451,6 +458,20 @@ fn store_missing(e: Error) -> Error {
 
 /// Parse `application/sparql-results+json` into rows.
 fn parse_results(bytes: &[u8]) -> Result<Vec<Row>> {
+    // Decode the normal store response directly, without building and then copying a
+    // second JSON tree. Fall back to the permissive reader below for unusual answers,
+    // preserving its defaults and diagnostics for out-of-band or malformed data.
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        results: Results,
+    }
+    #[derive(serde::Deserialize)]
+    struct Results {
+        bindings: Vec<Row>,
+    }
+    if let Ok(envelope) = serde_json::from_slice::<Envelope>(bytes) {
+        return Ok(envelope.results.bindings);
+    }
     let json: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| Error::Endpoint(format!("the store's SELECT answer is not JSON: {e}")))?;
     let bindings = json
@@ -596,6 +617,16 @@ mod tests {
             rows[0]["o"].term("o").unwrap().to_string(),
             r#""3"^^<http://www.w3.org/2001/XMLSchema#integer>"#
         );
+    }
+
+    #[test]
+    fn unusual_binding_members_keep_the_permissive_reader_defaults() {
+        let json = br#"{"results":{"bindings":[{"x":{"type":7,"value":false,"datatype":4,"xml:lang":[]}}]}}"#;
+        let rows = parse_results(json).unwrap();
+        assert_eq!(rows[0]["x"].kind, "literal");
+        assert_eq!(rows[0]["x"].value, "");
+        assert_eq!(rows[0]["x"].datatype, None);
+        assert_eq!(rows[0]["x"].lang, None);
     }
 
     /// A blank node cannot be archived without becoming a *different* blank node, so it
