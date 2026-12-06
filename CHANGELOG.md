@@ -1,9 +1,12 @@
 # Changelog
 
+## 0.27.4
+
+- `next` binds open subjects before joining readiness fields and decodes store results directly, reducing work under CPU contention (ledger #4761). It retains the previous ranking, exclusions and output; no stored data changes.
+
 ## 0.27.3
 
 - `next`, `stalled`, `counts`, the doctor and an item's wait queue are cacheable again on ikigai-core 0.5.9 and later (ledger #4762). Core 0.5.9 recomputes every answer that reads world time through `Invocation::now()` ("read the live clock" in `urn:kernel:uncached`), so these reads were recomputed on every request and the conformance suite failed. Each now computes at a pinned temporal corridor's instant (`pinned_now`), where it is cacheable outright, or else at operational time (`operational_now`), and declares itself valid until the earliest instant time alone changes it: the soonest running lease, offer or wait place to end, a hand-back passing `awaiting-age`, the policy's own horizon, or the next UTC midnight for `counts`. An offer is bounded by its waiter's place as well as its own end, since an offer to a lapsed place is no offer; an offer the read itself makes up (a free item whose recorded offer ended unclaimed, before a sweep) shows an end that moves with the read, so `next` and the wait queue are not kept past the instant they were computed while one is shown. A write still cuts each one. Every answer is the same as before; `checked_at`, `generated_at` and the doctor's `checked: … at` name the moment the cached answer was computed. Works with ikigai-core 0.5.7 and later (`tests/clock_validity.rs`).
-- `next` binds open subjects before joining readiness fields and decodes store results directly, reducing work under CPU contention (ledger #4761). It retains the previous ranking, exclusions and output; no stored data changes.
 
 ## 0.27.2
 
