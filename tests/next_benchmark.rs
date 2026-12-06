@@ -3,7 +3,8 @@
 //! each call invalidates the store cache; loaded runs use four CPU-bound threads per available
 //! core. The store ceiling is five seconds, including for root. The breakdown times scoped
 //! SELECTs; the remainder includes decoding, readiness, ranking and rendering. Join ablations
-//! use the original query at 20,000 items; their differences are not additive.
+//! use the original query at 20,000 items; their differences are not additive. A warm
+//! read follows the first successful cold call without an intervening write.
 mod common;
 use common::*;
 use std::sync::{
@@ -126,6 +127,25 @@ fn measure_next() {
                         .map(|_| "ok".to_string())
                         .unwrap_or_else(|e| e.to_string())
                 );
+                drop(counts);
+                if run == 0 && result.is_ok() {
+                    metrics.lock().unwrap().clear();
+                    let start = Instant::now();
+                    let warm = try_verb(
+                        &kernel,
+                        ikigai_core::Verb::Source,
+                        "urn:iki:ledger:next",
+                        &[],
+                    );
+                    let elapsed = start.elapsed();
+                    let selects = metrics.lock().unwrap().len();
+                    println!(
+                        "{n} loaded={loaded} warm: {elapsed:?} ok={} selects={selects}",
+                        warm.is_ok()
+                    );
+                    assert!(warm.is_ok());
+                    assert_eq!(selects, 0, "warm read should hit the endpoint cache");
+                }
             }
             stop.store(true, Ordering::Relaxed);
             for worker in workers {
