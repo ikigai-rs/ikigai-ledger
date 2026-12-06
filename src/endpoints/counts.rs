@@ -305,7 +305,8 @@ impl Endpoint for CountsEndpoint {
                     })
             })
             .transpose()?;
-        let now = now_ms(inv)?;
+        let clock = ReadClock::read(inv)?;
+        let now = clock.now;
         let today = now / DAY;
         // Materialize the status-history side once before joining it to items. Without
         // this subquery, supported Oxigraph planners repeat the nested OPTIONAL's
@@ -469,8 +470,12 @@ impl Endpoint for CountsEndpoint {
         };
         // A write to THIS ledger's graph invalidates it, and a write to another ledger does
         // not; midnight also extends the requested date domain.
-        Ok(cached_in(repr, &client.ledger().graph())
-            .cacheable_until(ikigai_core::Time::from_millis((today + 1) * DAY)))
+        // The day is computed from operational time (or a pinned corridor's instant), so the
+        // answer holds until the next UTC midnight (ledger #4762).
+        Ok(clock.until(
+            cached_in(repr, &client.ledger().graph()),
+            Some((today + 1) * DAY),
+        ))
     }
     fn name(&self) -> &str {
         "ledger-counts"
