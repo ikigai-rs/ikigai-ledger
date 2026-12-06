@@ -108,7 +108,7 @@ are skolemized by the ledger, and the request names no IRI of its own:
 ```turtle
 @prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-@prefix kind: <urn:iki:ledger:evidence-kind:> .
+@prefix kind: <urn:iki:ledger:evidence-kind:name:> .
 
 [] a ledger:Condition ;
    ledger:overridable true ;
@@ -156,7 +156,7 @@ evidence kind must be registered on this host, and a principal party must be a p
 
 The ledger never fetches evidence (ledger #2842: "stored as given and never fetched"), so a kind
 can only be a form of IRI. A host registers kinds as it registers policies and lifecycles, and
-each is a resource, `urn:iki:ledger:evidence-kind:{name}` (Source and Exists, under any
+each is a resource, `urn:iki:ledger:evidence-kind:name:{name}` (Source and Exists, under any
 `read:*`), so the manifold advertises which kinds exist and what each matches. Kinds are host
 configuration and not in the graph, so a ledger cannot redefine what "a CI run" means by
 writing a triple.
@@ -248,7 +248,7 @@ answer:
 
 ```sparql
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
-PREFIX kind: <urn:iki:ledger:evidence-kind:>
+PREFIX kind: <urn:iki:ledger:evidence-kind:name:>
 SELECT ?req ?party ?why ?kind WHERE {
   GRAPH <urn:iki:ledger:graph:default> {
     VALUES ?item { <urn:iki:ledger:default:item:01m…> }
@@ -336,7 +336,7 @@ ORDER BY ?req ?party ?kind
 
 The two `VALUES` blocks are the host's registered kinds, bound by the ledger from its
 configuration, never from the graph or the caller; `kind:` is
-`urn:iki:ledger:evidence-kind:`. A kind the requirement names that the host does not register
+`urn:iki:ledger:evidence-kind:name:`. A kind the requirement names that the host does not register
 finds no row in them, so `?pattern` stays unbound, `REGEX` is an error, the inner filter is
 false, and the kind is reported missing: the query fails closed by construction. So does a
 closed party with no recorded reason, and a `done` party whose close has no status event.
@@ -346,10 +346,10 @@ the doctor's checks are kept, and test it against the Rust evaluation it is buil
 
 - **An unregistered kind fails closed.** A requirement naming a kind that this host does not
   register has no pattern to match, so every party misses it, and the answer says why: `evidence
-  kind urn:iki:ledger:evidence-kind:jenkins-run is not registered on this host`.
+  kind urn:iki:ledger:evidence-kind:name:jenkins-run is not registered on this host`.
 - **Only the condition's own graph is read.** Every party, link, label, close and acknowledgment
-  it reads is in the item's ledger graph, so the check depends on nothing the store's thread on
-  that graph does not already cover (see "Caching").
+  it reads is in the item's ledger graph, so the check depends on nothing the graph's golden
+  thread does not already cover (see "Caching").
 - **Cost.** The check reads the condition's item, its links of one type, and each party's labels
   and status events. That is proportional to the parties, not to the ledger. A close's update
   today names its own item's status events so that the store's scoped copy stays that item's
@@ -420,7 +420,7 @@ not report it.
 | Sink | declare (`when=close` or `when=ready`, the Turtle as content), replacing any condition of that kind | `write:{ledger}` |
 | Delete | remove (`when=close` or `when=ready`) | `write:{ledger}` |
 
-and `urn:iki:ledger:{ledger}:item:{id}:condition:{when}:met` (Exists, `read:{ledger}`) answers
+and `urn:iki:ledger:{ledger}:item:{id}:condition:use:{use}:met` (Exists, `read:{ledger}`) answers
 whether one holds, for a script that needs a yes or no.
 
 The plain face answers first, then a line per requirement, then a line per party. Each status is
@@ -498,9 +498,20 @@ not one query per item.
 ### Caching
 
 Every fact the check reads is in the item's ledger graph: links, labels, status events and
-acknowledgments. Every write to that graph cuts the store's thread on it, which is what keeps
+acknowledgments. Every write to that graph cuts its golden thread, which is what keeps
 `next`, `stalled`, `counts`, the doctor and `wait` cacheable (ledger #4762). A condition adds no
 dependency on the clock and none on another graph, so `next` stays cacheable as it is now.
+
+Which thread that is, so the claim can be checked: it is a golden thread (a name someone
+declares), not a dependency (what the kernel records). `ikigai-store` declares it:
+`graph_thread(graph)` in `src/endpoints.rs` (0.7.2) builds one name per graph from
+`GRAPH_UPDATE_THREAD` (`urn:iki:store:graph-update`), and the scoped write door cuts it by a
+sub-request to that name after each write to the graph (`announce_graph_write`). A cached read
+confined to named graphs attaches `graph_thread` for each graph in place of
+`GRAPH_UPDATE_THREAD`; the ledger's own use is `ikigai_store::graph_thread(graph)` in
+`src/text_index.rs`. What the kernel then records as the read's dependencies is those threads
+and nothing else, and the test that keeps `next` cached until a write (see "Tests the build
+needs") also asserts that a condition's reads add none.
 Evidence kinds are host configuration fixed at boot, like policies. The build must measure
 `next` with conditions on the `next_benchmark` load before it ships, because the ready set is
 computed over every open item.
@@ -520,7 +531,7 @@ acknowledges in the condition's ledger, so it needs that ledger's comment grant 
 
 | action | grant | why that one |
 | --- | --- | --- |
-| read a condition, `…:condition`, `…:condition:{when}:met` | `read:{ledger}` | It is the item's own state. |
+| read a condition, `…:condition`, `…:condition:use:{use}:met` | `read:{ledger}` | It is the item's own state. |
 | declare, replace or remove a condition | `write:{ledger}` | It changes what close and `next` do, like a link or a label. A worker cannot declare one, so it cannot excuse itself. |
 | acknowledge, withdraw | `comment:{ledger}` or `write:{ledger}`, with a principal, and listed as a party | A worker holds the comment grant. The ledger checks who it is; the grant only lets it speak. |
 | close over an unmet condition | `close:{ledger}` or `write:{ledger}` with `override=` | The dispatcher is the closer. The override is recorded, and the condition can forbid it. |
@@ -549,7 +560,7 @@ as the existing notes on IRIs say.
 | withdraw someone else's | `{ack IRI} was made by urn:cap:principal:…, and only its maker may withdraw it; nothing was written.` (`Denied`) |
 | ack answer, partial | `acknowledged #12 for "{label}" as {principal}: still missing a CI run` |
 | declaration fails the shape | `requirement 1 has both ledger:partyLink and ledger:partyPrincipal; give one. Nothing was written.` (`InvalidArgument` on `content`) |
-| declaration, unknown kind | `requirement 1 names the evidence kind urn:iki:ledger:evidence-kind:jenkins-run, which this host does not register; it registers github-pull, github-commit and github-actions-run. Nothing was written.` (`InvalidArgument`) |
+| declaration, unknown kind | `requirement 1 names the evidence kind urn:iki:ledger:evidence-kind:name:jenkins-run, which this host does not register; it registers github-pull, github-commit and github-actions-run. Nothing was written.` (`InvalidArgument`) |
 
 ## Tests the build needs
 
@@ -596,11 +607,28 @@ points those tests at it. Then:
   existing record is migrated. The JSON item gains `conditions` (`null` for both when absent);
   a reader that ignores it sees what it saw.
 - **Every host writing a ledger must upgrade before the first condition is declared there.** A
-  host on an earlier version ignores `ledger:closeWhen` and closes over it. The doctor's
-  `condition-closed-unmet` reports each such close after the fact. The release notes should say
-  this first.
-- **New reserved ledger name**: `ack`. A ledger already named `ack` must be renamed first, as
-  for `note` and `sessions`.
+  host on an earlier version ignores `ledger:closeWhen` and closes over it. A host cannot tell
+  that another writer is older: the store records no writer version, and nothing in a ledger's
+  graph says which release wrote a triple. The note does not claim a check the ledger cannot
+  make. The operator confirms every writer by hand before declaring, and the release notes say
+  this first. The declaring write names the risk in its answer: `declared a close condition on
+  #12; a host older than 0.28.0 writing this ledger will close it without checking`. After the
+  fact, the doctor's `condition-closed-unmet` lists each item closed while its condition did not
+  hold, with the remedy line: `#12 closed with its condition unmet: still missing a CI run from
+  acme/web. A writer older than 0.28.0 is the likely cause: upgrade every host that writes this
+  ledger, then reopen #12 or record the missing acknowledgment.` A close that carries an
+  override is not listed, since its reason is its record.
+- **New reserved ledger name**: `ack`. Today a ledger named after a reserved word is silently
+  unreachable through the short forms (README, `wait` and `offers`). This release does not
+  repeat that. A store that holds a ledger named `ack` makes the host refuse to start, in words
+  that name the ledger and the remedy: `the ledger "ack" has the name of the new
+  acknowledgment resource urn:iki:ledger:ack, so it cannot be served under that name. Rename
+  it before upgrading: see the release notes. Nothing was changed.` The doctor reports the same
+  line. It is never served under the Sink's name. The rename is not a graph move: every IRI in
+  the ledger embeds its name (`urn:iki:ledger:ack:item:…`), so the build ships the rewrite as a
+  documented SPARQL update in the release notes, run on the old release against a backup, which
+  moves the graph and rewrites each IRI to the new name. The build must test it on a store with
+  items, links, claims and sessions.
 - **Vocabulary**: new terms only, and `ledger:evidence`'s comment widens to acknowledgments.
   `owl:versionInfo` moves with the crate, and `ns-drift` will want the published document
   deployed.
@@ -658,3 +686,16 @@ Build it, in three steps, each its own item and pull request:
   to change for it.
 - Whether the shipped kinds should be registered by default, or only offered for a host to
   register. The default here is offered, as the policies are registered by `space_with_policies`.
+- **The version.** Reading one: a minor, 0.28.0, because the reserved name `ack` can make an
+  existing store refuse to start. Reading two: everything else in the note is additive, so a
+  patch would do; but under 0.x a minor moves every consumer's pin, and a patch does not. Not
+  decided here.
+- **Where the declaration's rules live.** They exist twice: as `ledger:ConditionShape` and
+  again in Rust, held together by an agreement test. The alternative is one check, through the
+  SHACL validator in the process, that refuses the declaration when the shape cannot be loaded.
+  That removes the second copy and the test, at the cost of tying a declaration to the
+  validator's availability. Not decided here.
+- **The Sink's name `ack`.** It is an abbreviation, and a short word to reserve among ledger
+  names; `acknowledgment` is the class's own word. Not decided here.
+- **Which item "the readiness item" is.** This note cannot give a number. Its title is "hold
+  until a condition holds": a declared readiness condition on an item.
