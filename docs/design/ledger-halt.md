@@ -5,16 +5,18 @@ implemented, and nothing is built until the maintainer approves the recommendati
 
 ## Decisions for the owner
 
-The recommendation is decision 1. Decisions 2 to 21 are choices this note makes by itself, and
-each is stated here so it can be changed before anything is built. Each says what the note
-recommends.
+The recommendation is decision 1. Decisions 2 to 27 are choices this note makes by itself, and
+each is stated here so it can be changed before anything is built. Each carries a
+recommendation and the alternative the owner can choose instead.
 
 1. **Build the whole-ledger halt as described, with no scoped halt.** Recommended. See
    "Recommendation".
 2. **A halt needs a principal.** Recommended: the Sink and the Delete are refused
    (`Denied`, naming the missing principal) when the capability carries none. Root and a host
    with no principals carry none, and then nobody is recorded (`src/attribution.rs:120-123`).
-   The two sibling notes (PR 171, PR 172) require a principal for their own writes.
+   Of the two sibling notes, ikigai-ledger PR 171 requires a principal for a run's writes, and
+   ikigai-ledger PR 172 requires one only for an acknowledgment. The alternative records
+   `nobody recorded` and lets root halt.
 3. **History lives on new `HaltEvent` nodes read at `halt:history`.** The item asked for "the
    item history the ledger already keeps". A halt is not an item, and an item's history is
    read at `item:{id}:history`. Recommended: new nodes, written with the same attribution
@@ -25,9 +27,14 @@ recommends.
 5. **Clearing is under the same grant as setting.** Recommended: one `halt:{ledger}`.
 6. **A halt never expires.** Recommended: no timer. The doctor shows its age as a fact
    (open question 3).
-7. **The reason is required to set and optional to clear, and is bounded.** Recommended: one
-   line, trimmed, 1 to 200 characters; a newline or a longer text is `InvalidArgument`,
-   because the reason is spliced into one-line faces.
+7. **The reason is required to set and optional to clear, and is bounded.** Recommended: the
+   reason is trimmed of leading and trailing white space first, and then must be one line of
+   1 to 200 characters. On a set, an empty or blank reason is `InvalidArgument`, as is a
+   newline or a longer text, because the reason is spliced into one-line faces. On a clear,
+   the same trim applies; an empty or blank reason after the trim means "no reason given"
+   (the engine sends an empty `content` on every delete with no body, see "Delete: clear the
+   halt"), and a non-empty one is held to the same bound. The alternative is no bound, with
+   the faces truncating.
 8. **The halted `next` shape.** Recommended: every ready item moves to `excluded`, as in
    "`next`", with its cost stated there. The alternative is a count for `halted` plus only the
    items excluded for their own reasons. Choose before building.
@@ -36,38 +43,92 @@ recommends.
    first words in plain (see "Arguments and answers").
 10. **A clear without `halt=` clears whatever stands.** Recommended; `halt=` is optional.
 11. **The reason and the principal are shown to every reader of the ledger and in every
-    refusal, and `ledgers` flags a halted ledger to a reader of other ledgers.** Recommended
-    for the reason and principal. The flag on `ledgers` shows that a ledger the reader may not
-    read is halted: decide whether the flag appears only for ledgers the caller can read.
-    Recommended: only those.
-12. **Which gonk rung carries `halt:`.** Recommended: its own rung above `write` and below
-    `delete`, so granting `write` never grants a halt.
+    refusal.** Recommended. `urn:iki:ledger:ledgers` lists only the ledgers the caller may
+    read (`README.md:313`, and its JSON row "filtered by the same read grants" at
+    `README.md:955`), so its `halted` flag shows a halt only to a reader of that ledger. The
+    alternative shows only "halted" and keeps the reason and principal to the `halt` source.
+12. **What in gonk carries `halt:`.** gonk's ledger authority is a cumulative ladder,
+    read, audit, worker, write, delete, purge (ikigai-gonk `src/grants.rs:41-63` at `387eab7`,
+    where each rung's doc says "…plus" the one below). A rung placed above `write` and below
+    `delete` would therefore also be held by every `delete` and `purge` holder. Recommended: not
+    a rung. A separate flag beside the ladder, `--ledger L=halt`, combinable with any rung as
+    `L=audit` already combines with `L=delete`, so that neither `write`, `delete` nor `purge`
+    carries a halt. The alternative is the rung above `write`, and then `delete` and `purge`
+    holders halt too.
 13. **Per ledger only.** Recommended: no "halt them all". An operator halts each ledger.
 14. **Offers are withdrawn, not frozen.** Recommended (see "The claim queue").
-15. **The names.** `…:halt`, `…:halt:history`, `urn:cap:ledger:halt:{ledger}`, and the seven
-    terms (`ledger:HaltEvent`, `ledger:onHalt`, `ledger:haltSeq`, `ledger:haltedSince`,
-    `ledger:haltReason`, `ledger:haltPrincipal`, `ledger:haltAction`).
+15. **The names.** Recommended: `…:halt`, `…:halt:history`, `urn:cap:ledger:halt:{ledger}`,
+    and the eight terms (`ledger:HaltEvent`, `ledger:onHalt`, `ledger:haltSeq`,
+    `ledger:haltEventSeq`, `ledger:haltedSince`, `ledger:haltReason`, `ledger:haltPrincipal`,
+    `ledger:haltAction`). The alternative is `pause` for `halt`, rejected here because a pause
+    reads as something that resumes by itself, and decision 6 says a halt never does.
 16. **Waking a sleeping lane after a clear.** Recommended: cap an idle lane's sleep at `poll`
     while its last answer was halted. The alternative, parking on the transition feed, needs a
     feed entry that names no item (open question 2).
-17. **What a peer over a mount or a layer sees.** A mount forwards the request to the host
-    that owns the store, and that host enforces the halt, so a peer on a mount is refused as
-    any caller is. A layer mirror does not read `next`: see path 1 in "Paths a halt does not
-    cover by itself". A peer on an older host sees `NotFound` for `halt`.
+17. **What a peer over a mount or a layer sees.** One process owns a store, and a second
+    reaches it "over the wire (IPC, QUIC, mount-over-wire)" (`README.md:220-223`). That a
+    mount forwards each request to the owning host, which then enforces the halt, is
+    **unverified**: no test in this crate pins it. Recommended: the build adds a test that
+    claims through a mount on a halted ledger and expects the halt refusal, and the halt is
+    not built until it passes. The alternative, if a mount does not forward, is to treat a
+    mount as path 1 treats the layer mirror (the mounting host reads the halt itself). A layer
+    mirror does not read `next`: see path 1 and decision 23. A peer on an older host sees
+    `NotFound` for `halt`.
 18. **The version.** Recommended: a **patch** (0.27.5 or later), not a minor release. The
-    change is additive, and under 0.x an additive change is a patch: 0.26.4 shipped `wait`,
-    `offers`, `transition` and three reserved names as a patch. gonk pins `"0.27.2"`, a ceiling
-    below 0.28.0, so a minor release would also lock gonk out until it re-pins.
-19. **One spelling for "proceed anyway, recorded".** The three notes use `force=true`
-    (PR 171), `override=<reason>` (PR 172's family) and `despite=halt` (this note's open
-    question). Recommended: this note has no bypass, and the three notes agree on one
-    spelling, `override=<reason>`, for the cases that have one. A halt does not honor it.
+    change is additive, and 0.26.4 shipped `wait`, `offers` and `transition` as three reserved
+    names in a patch (`CHANGELOG.md:24-28`). gonk pins `"0.27.2"`, a ceiling below 0.28.0, so a
+    minor release would also lock gonk out until it re-pins. The alternative is a minor,
+    0.28.0: see decision 24, where the sibling note and the ledger's own history disagree.
+19. **One spelling for "proceed anyway, recorded".** ikigai-ledger PR 171 uses `force=true`
+    and ikigai-ledger PR 172's family uses `override=<reason>`. Recommended: this note has no
+    bypass, and the three notes agree on one spelling, `override=<reason>`, for the cases that
+    have one. A halt does not honor it. The alternative keeps each note's own spelling.
 20. **A state move into work while halted** (path 7). Recommended: allowed, and the note
     says so. The alternative refuses a move into a state that starts work.
-21. **Checks before building.** Check `urn:iki:ledger:ledgers` on the live hosts for a ledger
-    named `halt` before reserving the name (PR 171 asks the same of `run`). Measure the new
-    guard clause on the `tests/claim_*` timings before merging (PR 171 asks the same of its
-    clause).
+21. **Checks before building.** Recommended: check `urn:iki:ledger:ledgers` on the live hosts
+    for a ledger named `halt` before reserving the name (ikigai-ledger PR 171 asks the same of
+    `run`), and measure the new guard clause on the `tests/claim_*` timings before merging
+    (PR 171 asks the same of its clause). The alternative is to build first and measure in
+    the pull request.
+22. **A person's deliberate hold.** A claim can be of kind `person`, "a person deliberately
+    holding an item" (`ClaimKind::Person`, `src/claim.rs:50-51`). Recommended: a new person
+    hold is refused during a halt like any new claim, and one already held runs on like any
+    held claim. A halt is a stop of everything new, and an operator who needs to hold an item
+    clears the halt or works without a claim (see "Open questions"). The alternative lets a
+    `person` claim through, which makes the claim kind, which a host stamps, a bypass.
+23. **An offer already pending in a layer when the halt lands (the mirror gap).** gonk's layer
+    mirror may have offered an item to a peer before the halt, and the peer may take it
+    after. The ledger refuses the mirror's claim, but the mirror "never reverses a take"
+    (ikigai-gonk `src/mirror.rs` header at `387eab7`), so the peer works an item the ledger
+    did not claim for it. Recommended: gonk's build item makes the mirror, on reading a halt,
+    withdraw its standing offers the way the ledger withdraws its own, and makes a take that
+    the ledger refuses as halted show on the Dashboard as an unclaimed take, by name. The
+    alternative accepts the gap and states it in gonk's upgrade notes.
+24. **Patch or minor.** ikigai-ledger PR 172 reads a newly reserved name as a possible minor,
+    0.28.0, "not decided here". This crate once called a reserved name a minor (0.9.0, "A
+    minor, because it adds a resource and reserves a ledger name", `README.md:3433`), and later
+    shipped three in the 0.26.4 patch. Recommended: a patch, as decision 18 says, and the two
+    notes agree on one rule before either is built. The alternative is 0.28.0 for both, with
+    gonk re-pinned in the same arc.
+25. **A host whose store holds a ledger named `halt`.** Today nothing checks at startup: when
+    `wait` and `offers` were reserved, such a ledger simply "becomes unreachable through the
+    short forms on upgrade" (`README.md:1867-1869`). ikigai-ledger PR 172 proposes that a
+    host refuse to start on a store holding a ledger with a reserved name. Recommended: adopt
+    PR 172's rule for `halt`, so a host refuses to start and names the ledger, because a
+    silently unreachable ledger is worse than a host that says why it did not start. The
+    alternative is today's behavior, silent unreachability, with a log line.
+26. **Moving a ledger named `halt` out of the way.** There is no rename: a ledger has "no
+    create and no destroy" (`README.md:311-312`), and the CHANGELOG says only "Rename such a
+    ledger before upgrading" (`CHANGELOG.md:25`) without a tool to do it. No tool moves a
+    ledger today. Its items can only be re-filed one by one under a new ledger name (`append`
+    with `key=`, and the history Sink for an enrolled importer, `README.md:266`), which mints
+    new numbers and leaves links to the old ones pointing at an unreachable ledger. Recommended: since decision 21 checks the live hosts first, the build ships no
+    rename tool and refuses to start (decision 25) if a `halt` ledger is found; a rename tool,
+    if one is ever needed, is its own item. The alternative builds a rename before reserving
+    the name.
+27. **The bypass.** Recommended: no bypass (see "Open questions"). The alternative is
+    `override=<reason>` (decision 19), recorded on the claim event, under both `halt:` and
+    `claim:`.
 
 ## The claim, checked
 
@@ -123,7 +184,7 @@ The source needs `read:{ledger}`, which every worker already holds, because a wo
 able to see why it is not being given work. It is `.cacheable()` and depends on the same store
 write dependencies as every other read.
 
-The plain face is one sentence, in words:
+The plain face is one or two sentences, in words:
 
 ```text
 acme is halted (halt 3) since 2026-12-06T17:45:05.000Z, by urn:iki:principal:ops (verified): rotating the deploy key
@@ -137,8 +198,9 @@ ledger is not halted, and describes the last clear. Turtle is the node itself.
 
 ### Sink: halt the ledger
 
-`sink urn:iki:ledger:acme:halt` takes the reason as content. The content is required and
-must not be empty. An empty reason is refused as `InvalidArgument`, because the reason is
+`sink urn:iki:ledger:acme:halt` takes the reason as content. The reason is held to decision
+7: trimmed, then one line of 1 to 200 characters. An empty or blank reason, a newline or a
+longer text is refused as `InvalidArgument` and nothing is written, because the reason is
 what the agents and the Dashboard show. The sink needs `halt:{ledger}`.
 
 - **On a ledger that is not halted,** it writes the halt and a `halted` event in one update.
@@ -157,18 +219,24 @@ what the agents and the Dashboard show. The sink needs `halt:{ledger}`.
 
 - The reason is optional, and the history records it when given. It is an inline `reason=`
   argument, and the Delete also declares `content`, so a batch's piped stdin reaches it as
-  the claim's Delete does for a release note. The engine hands a Delete that declares
-  `content` its trailing value and the batch's stdin (`ikigai-engine` 0.8.0,
-  `crates/ikigai-engine/src/engine.rs`, `write_request` at 2075 and `delete_takes_content` at
-  3418; ledger #1230). An earlier draft said the cli passes no content to a Delete. That is
-  wrong for a Delete that declares it.
+  the claim's Delete does for a release note. The engine puts a delete's trailing value into
+  `content` on every delete, declared or not, and attaches an **empty** `content` to every
+  delete typed with no body; only reading a batch's stdin depends on the declaration
+  (ikigai-engine `crates/ikigai-engine/src/engine.rs:2158` and `:2176-2182` at `a875d45`).
+  So the Delete always receives a `content`, and:
+  - an empty or blank `content`, after decision 7's trim, is no reason;
+  - when `reason=` and a non-blank `content` both arrive, `reason=` wins, and the `content` is
+    ignored, as the inline argument is the one the caller typed on purpose;
+  - a non-blank reason from either is held to decision 7's bound (one line, 1 to 200
+    characters after the trim), and a longer one is `InvalidArgument` with nothing cleared.
 - **Who is recorded on a clear depends on the capability.** `Attribution::committer` records
   the committer only when the capability carries a principal, and nobody when it does not
   (`src/attribution.rs:120-123`). Root, and any host that mints no principals, carries none.
   Then the event has no committer and no author, and its plain line says `by nobody recorded`
   rather than naming someone. A halt with no record of who set it is the failure the item set
-  out to fix, so **decision 2** puts "a halt needs a principal" to the owner. The two sibling
-  notes (PR 171 and PR 172) require one.
+  out to fix, so **decision 2** puts "a halt needs a principal" to the owner. Of the sibling
+  notes, ikigai-ledger PR 171 requires one for a run's writes and ikigai-ledger PR 172 only
+  for an acknowledgment.
 - `halt=` is an optional compare-and-set, like a claim's `epoch=`. With it, the clear goes
   through only while that halt stands. Otherwise it is refused as `Conflict`, naming the
   halt that stands now:
@@ -199,7 +267,9 @@ epoch. A clear deletes the three "while halted" triples and keeps the number.
 Each halt and each clear also writes an **event node**,
 `urn:iki:ledger:acme:halt:event:seq:{n}`, where `n` counts events (one per halt and one per
 clear, in order), after the crate's own `transition:seq:{n}`. It has the class `ledger:HaltEvent`,
-`ledger:onHalt` pointing at the halt node, `ledger:haltSeq` (the halt's number), `ledger:haltAction` (`halted` or
+`ledger:haltEventSeq` (the event's number `n`, which JSON's `events[].n` reads),
+`ledger:onHalt` pointing at the halt node, `ledger:haltSeq` (the halt's number, shared by a
+halt and its clear), `ledger:haltAction` (`halted` or
 `cleared`), `ledger:haltReason` when one was given, `dcterms:created` from the kernel clock,
 and the committer and author terms that `Attribution::committer` writes on an item's events.
 Who and why are recorded with the same machinery and the same verified, claimed-by-a-delegate
@@ -210,7 +280,9 @@ anything with `write:` could edit it, close it, or simply not read it.
 
 ### History
 
-`…:halt:history` needs `read:{ledger}` and lists the events in `haltSeq` order. Its plain face
+`…:halt:history` needs `read:{ledger}` and lists the events in event order
+(`ledger:haltEventSeq`); a halt and its clear share one `haltSeq`, so that number does not
+order them. Its plain face
 has the shape of an item's history:
 
 ```text
@@ -239,9 +311,8 @@ When there are none, it says so in a sentence: `acme has no recorded halts`.
   (`src/endpoints.rs:208-215`). `halt:` declares its own floor, `urn:cap:ledger:halt:*`, so
   it is never covered by that one.
 - gonk has no "operator grant" for a ledger. Its ledger authority is a ladder: read, audit,
-  worker, write, delete, purge (`src/grants.rs:41-63` in ikigai-gonk, as read by the review of
-  this note; that checkout is not read here). Which rung carries `halt:{ledger}` is
-  **decision 12**. The published worker grant must not carry it.
+  worker, write, delete, purge (ikigai-gonk `src/grants.rs:41-63` at `387eab7`), and it is
+  cumulative. What carries `halt:{ledger}` is **decision 12**. The published worker grant must not carry it.
 
 The halt write goes through the store's narrow graph-update door on the ledger's graph, so
 the caller also needs the store write grant it already needs for any ledger write.
@@ -257,7 +328,7 @@ anyone else.
 |---|---|
 | `sink …:claim item=` (a first claim) | `Conflict`, names the halt |
 | `sink …:claim takeover=true from=` | `Conflict`, names the halt. A takeover grants a new epoch. |
-| A claim under `close:` or `write:` (the dispatcher's override of an offer) | `Conflict`, names the halt. There is no override (see "Open questions"). |
+| A claim under `close:` or `write:` (the dispatcher's override of an offer) | `Conflict`, names the halt. A halt honors no override (decisions 19 and 27). |
 | `sink …:wait:item:{id}` on a free item nobody is offered (claims at once) | `Conflict`, names the halt; the place is **not** taken either, so the lane retries the whole join after the clear |
 | `sink …:wait:item:{id}` on a held item (join or renew a place) | Allowed. A place grants no authority. |
 | `sink …:claim renew=true` | Allowed, including an expired lease that is still held |
@@ -306,7 +377,7 @@ Like the offer clause, the halt check has a cheap half and a binding half:
 The guard is on the claim update, so every path that writes `ledger:claimedBy` goes through
 it: the claim endpoint and the queue's join-and-claim. That is the list of writers in `src/`
 today (`grep CLAIMED_BY`). The importer records claims only as history events, and the lapse
-sweep writes no claim. Test 13 covers each of them (see "Tests").
+sweep writes no claim. Test 12 covers each of them (see "Tests to write").
 
 ### `next`
 
@@ -344,7 +415,8 @@ because "the ledger is halted" is an answer, not an error. A lane that treats a 
 
 `items`, `count`, `stalled` and the item lines do not change. A halt is a ledger fact, not an
 item fact. `ledgers` gains `halted: true` on a halted ledger's summary, for the tools that do
-read it (decision 11 asks whether it should: it shows a halt to a reader of other ledgers).
+read it. It lists only the ledgers the caller may read (`README.md:313`, `:955`), so the
+flag reaches only readers of that ledger (decision 11).
 
 ### The claim queue
 
@@ -375,13 +447,13 @@ work some other way. Each says what it does under a halt, and the test that pins
 
 | # | Path | Under a halt | Test |
 |---|---|---|---|
-| 1 | gonk's layer mirror offers every open, unclaimed item to its peers without reading `next`, and "never reverses a take" (`src/mirror.rs` header, ikigai-gonk, as read by the review) | **Not covered.** A peer takes the offer, the mirror's claim is refused by the ledger, and the peer works an item the ledger refused to claim. The ledger cannot fix it. gonk's build item makes the mirror read the halt and offer nothing while halted | gonk: `the_mirror_offers_nothing_while_halted`. Here: `a_claim_from_a_mirror_is_refused_while_halted` |
+| 1 | gonk's layer mirror offers every open, unclaimed item to its peers without reading `next`, and "never reverses a take" (ikigai-gonk `src/mirror.rs` header at `387eab7`) | **Not covered.** A peer takes the offer, the mirror's claim is refused by the ledger, and the peer works an item the ledger refused to claim. The ledger cannot fix it. gonk's build item makes the mirror read the halt and offer nothing while halted; an offer already pending is decision 23 | gonk: `the_mirror_offers_nothing_while_halted`. Here: `a_claim_from_a_mirror_is_refused_while_halted` |
 | 2 | A holder's plain re-claim with no `renew=true` renews today (`README.md:1659`) | **Allowed.** It takes nothing new. The clause on `Guard::FreeOrMine` applies only to a free item (see "Enforced by the guard") | `a_plain_reclaim_by_the_holder_renews_while_halted` |
 | 3 | A join: any `Conflict` from the inner claim falls through and takes a place (`src/endpoints/wait.rs:1019-1028`), the opposite of "no place is taken" | **Refused, and no place taken.** The join reads the halt first. If the inner claim's `Conflict` is the halt's, the join returns it and does not fall through | `a_join_during_a_halt_takes_no_place` |
-| 4 | `settle` runs from a leave, from a join's own batch, and before the claim's guard, not only from the release and the sweep. A leave during a halt can write an offer, which then runs out, and after the clear the head is removed: the harm "The claim queue" set out to prevent | **`settle` makes and passes no offer while halted.** It carries the same `FILTER NOT EXISTS` clause as the release | `a_leave_during_a_halt_writes_no_offer` (then clear, and the head is still first) |
-| 5 | `Queue::effective` synthesizes an offer on any free item with waiters (`src/endpoints/wait.rs:499-521`), so `next` and the queue's read show `why: "offered"` during a halt, against "withdrawn" | **`effective` returns none while halted**, so the item shows as halted, not offered | `a_halted_ledger_shows_no_offer` on `next` and on the queue's read |
+| 4 | `settle` runs not only from the release and the `offers` sweep (`src/endpoints/wait.rs:1419`): a join calls it (`:963`) and appends `settle_ops` to its batch (`:1136`), a leave appends `settle_ops` to its own batch (`:1270`), and the claim calls it before its guard (`src/endpoints.rs:6861`, `:7139`). A leave during a halt can write an offer, which then runs out, and after the clear the head is removed: the harm "The claim queue" set out to prevent | **`settle` makes and passes no offer while halted.** It carries the same `FILTER NOT EXISTS` clause as the release | `a_leave_during_a_halt_writes_no_offer` (then clear, and the head is still first) |
+| 5 | `Queue::effective` synthesizes an offer on any free item with waiters (`src/endpoints/wait.rs:499-521`), so `next` and the queue's read show `why: "offered"` during a halt, against "withdrawn" | **`effective` returns none while halted**, so the item shows as halted, not offered | `a_halted_ledger_shows_no_offer`, on `next` and on the queue's read |
 | 6 | gonk's kata sync sinks `claim` (`src/kata.rs:635`): a `Conflict` fails its run | **Not covered.** gonk's build item makes the sync read the halt and pause, and not fail. The refusal's first words are stable (`{ledger} is halted (halt {n}`) so a sink can tell it from a lost race | gonk: `kata_sync_pauses_on_a_halt` |
-| 7 | The lifecycle state compare-and-set (`…:item:{id}:state`, under `write:`) moves an item in flight with no claim | **Allowed, stated.** It moves an item that is already someone's work, and takes no claim. **Decision 20:** refuse a move into a state that starts work. Recommended: no, and say so | `a_state_move_is_allowed_while_halted` |
+| 7 | The lifecycle state compare-and-set (`…:item:{id}:state`, under `write:`) moves an item in flight with no claim | **Allowed, stated.** It moves an item into flight with no claim at all (`README.md:2580`), and takes none. **Decision 20:** refuse a move into a state that starts work. Recommended: no, and say so | `a_state_move_is_allowed_while_halted` |
 
 Four more facts, each in one sentence:
 
@@ -402,7 +474,9 @@ Four more facts, each in one sentence:
 - **PR 172 (a declared close condition).** No guard collision: it adds a condition to close
   and to readiness. Its readiness reads and the halted `next` meet in one place, the exclusion
   list: a halted answer keeps the reasons the readiness work gives.
-- **The three spellings** (decision 19) and **the two pre-checks** (decision 20).
+- **The three spellings** (decision 19), **the two pre-checks** (decision 21), and **patch or
+  minor** and **startup with a reserved name** (decisions 24 and 25), where this note and
+  PR 172 do not yet agree.
 
 ## Narrower halts: by label, or by worker group
 
@@ -462,14 +536,13 @@ These belong to their repositories. This note says what the ledger gives them.
   the loop takes nothing and logs **once per halt number**, not once per poll:
   `halted: acme is halted (halt 3) by ops since 17:45:05.000Z: rotating the deploy key; taking no
   new items until it is cleared`.
-- **`saw_ranking`** includes the halt number in what it compares. A clear then counts as a
-  change and resets the idle backoff to `poll`. That does **not** wake a sleeping lane: the
+- **`saw_ranking`** includes the halt number in what it compares, so a clear counts as a
+  change. That alone does **not** wake a sleeping lane: the
   loop sleeps its whole `idle_wait()` after `run_once` (`tools/worker.py`), up to `poll_max`
-  (5 minutes), in the old starter and the new alike. A lane that went idle on a long halt can
-  therefore sit for up to `poll_max` after the clear. **Decision 16** is whether to design a
-  wake (a lane that sleeps on a halted answer sleeps no longer than `poll`, or parks on the
-  transition feed). The default is to say it, and cap the sleep at `poll` while a halt
-  stands.
+  (5 minutes), at ikigai-gonk-starter `a88a3c2`; the starter has no release tags, so no older
+  starter was read. A lane that went idle on a long halt can
+  therefore sit for up to `poll_max` after the clear. **Decision 16** recommends capping a lane's sleep at `poll` while its last answer was
+  halted; the alternative is parking on the transition feed.
 - **Items in flight continue.** The heartbeat's renewals and the hand-back are allowed, so
   `run` needs no change for them. The stop files stay. They stop this machine's loops, and the
   halt stops every claimant of the ledger.
@@ -487,7 +560,9 @@ These belong to their repositories. This note says what the ledger gives them.
   ledger before upgrading. The CHANGELOG entry says so first.
 - **Additive, so a patch release** (decision 18). A store written by an older release has no
   halt node and loads as never halted. Nothing changes until someone halts. A fixture per
-  older tag (0.26.4, 0.27.0, 0.27.2, 0.27.4) is loaded by `a_store_from_an_older_tag_loads_as_never_halted`.
+  older tag since the queue's vocabulary (v0.26.4, v0.27.0, v0.27.1, v0.27.2, v0.27.3,
+  v0.27.4), each an N-Quads dump written by that tag as `tests/fixtures/ledger-0.26.3.nq` was,
+  is loaded by `a_store_from_an_older_tag_loads_as_never_halted`.
 - **An older gonk binary on the same store silently un-halts.** gonk links the ledger crate,
   so a gonk binary built against an older ledger serves claims without the halt guard on the
   store a newer host halted. Upgrade every binary that links the ledger before the first
@@ -496,20 +571,22 @@ These belong to their repositories. This note says what the ledger gives them.
 - **Downgrade, then upgrade again.** After a downgrade the halt triples stay in the graph and
   the older release ignores them (claims go through). After the re-upgrade the halt stands
   again, as it was, with its number and reason. The operator checks `halt` after an upgrade.
-  `a_halt_survives_a_downgrade_and_a_reupgrade` loads a halted dump through a build without
-  the guard (a test-only build flag) and then through the real one.
+  `a_halt_survives_a_downgrade_and_a_reupgrade` loads a halted store that v0.27.4 served and
+  dumped (test 30), with no build flag.
 - **A ledger named `halt`.** It is found with `urn:iki:ledger:ledgers` on each host before the
-  upgrade (decision 21). It is renamed by the existing ledger rename path (the CHANGELOG
-  names it). At startup, a host that finds a ledger named `halt` logs a refusal naming it
-  and still starts; it does not serve that ledger's resources by name, as `wait` and `offers`
-  did. `halt_is_a_reserved_ledger_name` pins the refusal.
+  upgrade (decision 21). No tool renames a ledger (decision 26). What exists today: when
+  `wait` and `offers` were reserved, a ledger of that name became unreachable through the
+  short forms with no startup check (`README.md:1867-1869`). What this note proposes
+  (decision 25): a host that finds a ledger named `halt` refuses to start and names it.
+  `halt_is_a_reserved_ledger_name` pins the name, and
+  `a_host_refuses_to_start_on_a_ledger_named_halt` pins the startup refusal.
 - **An older client meeting a halted ledger.**
   - Reading `next` as JSON, it sees an empty `ranking` and goes idle. That is the desired
     behavior with no code change. It ignores the `halted` field it does not know, which serde
     and Python's `dict.get` both do. It may see an exclusion `why` it does not know
     (`halted`). `docs/plain-face-consumers.md` does not audit `why`, and a consumer does match
-    on it: the starter's `tools/gonk.py` tests `entry.get("why") == "blocked"` (as found by the
-    review of this note). That code ignores a value it does not know, so the conclusion
+    on it: the starter's `tools/gonk.py` tests `entry.get("why") == "blocked"` (ikigai-gonk-starter
+    `a88a3c2`). That code ignores a value it does not know, so the conclusion
     stands (an unknown `why` is skipped), but it rests on that read, not on the audit. The
     build item audits every `why` match first.
   - Reading `next` as plain text, it shows the new first line, which a person reads.
@@ -526,17 +603,18 @@ These belong to their repositories. This note says what the ledger gives them.
   before downgrading. The CHANGELOG says so.
 - **Grants.** Nobody holds `halt:{ledger}` after the upgrade until someone grants it. Root carries no
   principal, so under decision 2 root cannot halt until it carries one; without decision 2,
-  root can halt from the first day and nobody is recorded. gonk's operator grant needs the new token added in its own release.
+  root can halt from the first day and nobody is recorded. gonk has no operator grant; its own release adds the `halt` flag beside its ladder (decision 12).
 
 ## Arguments and answers
 
-| Resource | Verb | Argument | Class | Required |
+| Resource | Verb | Argument | Datatype | Required |
 |---|---|---|---|---|
-| `halt` | Sink | `content` (the reason) | by value | yes |
-| `halt` | Delete | `reason` | inline | no |
-| `halt` | Delete | `content` (the reason, from a batch's stdin) | by value | no |
-| `halt` | Delete | `halt` (the number that must stand) | inline | no |
-| `halt:history` | Source | `limit`, `after` (as an item's history pages) | inline | no |
+| `halt` | Sink | `content` (the reason) | `xsd:string`, decision 7's bound | required |
+| `halt` | Delete | `reason` | `xsd:string`, decision 7's bound | optional; wins over `content` |
+| `halt` | Delete | `content` (the reason, from a trailing value or a batch's stdin; empty when typed with no body) | `xsd:string`; blank means no reason | optional |
+| `halt` | Delete | `halt` (the number that must stand) | `xsd:integer`, 1 or more | optional |
+| `halt:history` | Source | `after` (paged as the transition feed is, `src/endpoints/transition.rs:344-351`; an item's history declares no paging) | `xsd:integer`, default 0 | optional |
+| `halt:history` | Source | `limit` | `xsd:integer`, default and most 500 | optional |
 
 The faces of the answers:
 
@@ -546,121 +624,164 @@ The faces of the answers:
   `already-halted` and `held` the claims still held.
 - **Delete, plain.** `acme is no longer halted (halt 3 cleared): …`, or `acme is not halted;
   nothing was cleared`. **JSON:** the same keys with `outcome` `cleared` or `not-halted`.
+- **No Turtle on the Sink and the Delete, on purpose.** Their answer is a report of what was
+  written, and the state itself is read as Turtle from the `halt` Source and `halt:history`.
 - **`halt:history`, plain.** The lines shown in "History". **JSON:** `{schema, ledger, total,
-  events: [{n, halt, action, at, by, author, reason}], next}`, `next` the cursor or absent.
-  Turtle: the event nodes.
+  events: [{n, halt, action, at, by, author, reason}], next}`, `n` read from
+  `ledger:haltEventSeq` and `next` the cursor or absent. **Turtle:** the event nodes.
 
 ## Tests to write
 
-Each test names the edit it must fail on. A test that passes with that edit made proves
-nothing.
-
-| Test | Fails when this edit is made |
-|---|---|
-| 1 | `Need::Halt` gains `covered_by: write` |
-| 3 | the clause is removed from `claim_update`'s first-claim path |
-| 4 | the clause is removed from `Guard::ExpiredFrom` |
-| 5 | the clause is applied to `Guard::Mine` |
-| 6 | the post-write check stops reading the halt |
-| 7 | `next` ranks items while halted |
-| 12 | `settle` or `effective` ignores the halt |
-| 13 | any one `claimedBy` writer loses the clause |
-| 16 to 24 | see their own lines below |
-
-Added tests:
-
-16. `an_old_next_reader_reads_a_halted_answer`: the previous release's `NextDocument` type and
-    the old starter's JSON read (a fixture) parse a halted answer, with the empty ranking.
-    Fails when `halted` is made a required field or `ranking` is non-empty.
-17. `a_halt_with_no_principal_is_refused`, for decision 2. Fails when the principal check is
-    removed.
-18. `a_plain_reclaim_by_the_holder_renews_while_halted`. Fails when the clause becomes
-    unconditional on `FreeOrMine`.
-19. `two_halts_racing_write_one`: barrier threads over 24 rounds, one halt event and one
-    `already-halted`. Fails when the Sink's write is not guarded by "no halt stands".
-20. `a_leave_or_a_join_during_a_halt_writes_no_offer_and_takes_no_place`. Fails when `settle`
-    ignores the halt.
-21. `a_reason_with_a_newline_or_over_the_bound_is_refused`. Fails when the bound is removed.
-22. `ledgers_flags_a_halted_ledger_only_to_a_reader_of_it`. Fails when the flag is emitted
-    for every ledger.
-23. `halt_history_pages_in_order`, with `limit` and `after`. Fails when paging reorders.
-24. `a_store_from_an_older_tag_loads_as_never_halted` and `a_halt_survives_a_downgrade_and_a_reupgrade`.
-
-
-In `tests/ledger_halt.rs`, over the real kernel and store, as `tests/claim_queue.rs` does:
+In `tests/ledger_halt.rs`, over the real kernel and store, as `tests/claim_queue.rs` does,
+unless a test names another file. Each test names the edit it must fail on; a test that
+passes with that edit made proves nothing.
 
 1. `a_halt_needs_its_own_grant`: `write:`, `close:` and `claim:` are each `Denied` on Sink and
    Delete, the refusal names `urn:cap:ledger:halt:{ledger}`, and `halt:` alone succeeds.
-2. `a_halt_with_no_reason_is_refused_and_writes_nothing`.
-3. `a_first_claim_on_a_halted_ledger_is_a_conflict_naming_the_halt`: checks the sentence's
-   parts, and that the item is still free and its epoch unchanged.
-4. `a_takeover_on_a_halted_ledger_is_refused`: an expired lease stays held by its holder.
-5. `a_claim_already_held_renews_releases_and_hands_back_while_halted`: the epoch is unchanged,
-   and a fenced write with the current epoch is accepted.
-6. `the_guard_holds_against_a_halt_landing_between_read_and_write`: order the two writes
-   without a hook, as `tests/claim_queue.rs:841-870` does: barrier threads, one claiming and
-   one halting, over 24 rounds, asserting after each round that either the claim won and the
-   halt then stands over a held item, or the claim was refused with the halt sentence. A
-   single-threaded form calls the update's `WHERE` directly after the halt lands, with the
-   cheap read stubbed by the item's state before it. The claim is refused with
-   the halt sentence, not "claimed by someone who has since released it".
-7. `next_on_a_halted_ledger_ranks_nothing_and_says_why`: plain, JSON and Turtle. Every item
-   that would have been ready is `halted`, the other exclusions keep their own reasons, and the
-   `halted` field is absent when not halted.
-8. `setting_and_clearing_a_halt_changes_a_cached_next_at_once`.
-9. `halt_and_clear_are_recorded_with_who_and_why`: the history in order, with verified and
-   claimed attribution worded as on an item.
-10. `a_second_halt_writes_nothing_and_keeps_the_first_reason`; `a_clear_of_an_unhalted_ledger_writes_nothing`.
-11. `a_clear_naming_an_older_halt_is_a_conflict`.
-12. `a_halt_withdraws_offers_and_keeps_places`; `a_release_during_a_halt_offers_nothing`;
-    `after_a_clear_the_head_of_the_queue_is_offered_first`; `a_join_that_would_claim_is_refused_and_takes_no_place`.
-13. `every_claim_path_is_refused_while_halted`: one case per path that writes
-    `ledger:claimedBy` (a first claim, a takeover, the dispatcher's override, a join that
-    claims at once). Its doc comment lists the writers found by `grep CLAIMED_BY src/`, so a
-    reviewer adding a claim path knows to add a case here.
-14. `a_store_from_an_older_tag_loads_as_never_halted` (see 24); `halt_is_a_reserved_ledger_name`.
-15. The halt sentences go in `tests/faces.rs`'s exact-string checks, including singular and
-    plural (`1 claim already held`, `2 claims already held`).
+   Fails when `Need::Halt` gains `covered_by: write`.
+2. `a_halt_with_no_reason_is_refused_and_writes_nothing`: an empty and a blank `content` are
+   each `InvalidArgument`, and the store is unchanged. Fails when the Sink stops trimming
+   before its emptiness check.
+3. `a_reason_with_a_newline_or_over_the_bound_is_refused`: on the Sink and on the Delete, a
+   newline and 201 characters are refused, and 200 is accepted. Fails when the bound is
+   removed from either verb.
+4. `a_clear_takes_its_reason_from_reason_before_content`: a Delete with both records
+   `reason=`; one with an empty `content` and no `reason=` records no reason. Fails when
+   `content` takes precedence, or when an empty `content` is recorded as a reason.
+5. `a_halt_with_no_principal_is_refused` (decision 2): root's capability is `Denied` on both
+   verbs. Fails when the principal check is removed.
+6. `a_first_claim_on_a_halted_ledger_is_a_conflict_naming_the_halt`: checks the sentence's
+   parts, and that the item is still free and its epoch unchanged. Fails when the clause is
+   removed from `claim_update`'s first-claim path.
+7. `a_takeover_on_a_halted_ledger_is_refused`: an expired lease stays held by its holder.
+   Fails when the clause is removed from `Guard::ExpiredFrom`.
+8. `a_claim_already_held_renews_releases_and_hands_back_while_halted`: the epoch is unchanged,
+   and a fenced write with the current epoch is accepted. Fails when the clause is applied to
+   `Guard::Mine`.
+9. `a_plain_reclaim_by_the_holder_renews_while_halted` (path 2). Fails when the clause becomes
+   unconditional on `Guard::FreeOrMine`.
+10. `a_new_person_hold_is_refused_while_halted` (decision 22). Fails when the clause is
+    skipped for `ClaimKind::Person`.
+11. `the_guard_holds_against_a_halt_landing_between_read_and_write`: barrier threads, one
+    claiming and one halting, over 24 rounds, as `tests/claim_queue.rs:841-870` does, with no
+    hook; after each round either the claim won and the halt stands over a held item, or the
+    claim was refused with the halt sentence, never "claimed by someone who has since
+    released it". Fails when the clause is removed from `claim_update` with the cheap read
+    kept, and when the post-write check stops reading the halt.
+12. `every_claim_path_is_refused_while_halted`: one case per writer of `ledger:claimedBy` (a
+    first claim, a takeover, the dispatcher's override, a join that claims at once). Its doc
+    comment lists the writers found by `grep CLAIMED_BY src/`. Fails when any one writer
+    loses the clause.
+13. `a_claim_from_a_mirror_is_refused_while_halted` (path 1): a claim under the grant gonk's
+    mirror holds is refused, and the refusal starts `{ledger} is halted (halt {n}`. Fails when
+    the clause is removed, or when those first words change.
+14. `a_join_during_a_halt_takes_no_place` (path 3): a join on a free item is refused with the
+    halt sentence and the queue is unchanged. Fails when the join falls through to taking a
+    place on the halt's `Conflict` (`src/endpoints/wait.rs:1019-1028`).
+15. `a_leave_during_a_halt_writes_no_offer` (path 4): then clear, and the head is still first.
+    Fails when `settle_ops` ignores the halt.
+16. `a_halted_ledger_shows_no_offer` (path 5), on `next` and on the queue's read. Fails when
+    `Queue::effective` ignores the halt.
+17. `a_halt_withdraws_offers_and_keeps_places`; `a_release_during_a_halt_offers_nothing`;
+    `after_a_clear_the_head_of_the_queue_is_offered_first`. Fails when the halt's update stops
+    deleting `ledger:offeredTo`, or the release's offer clause loses the halt.
+18. `a_state_move_is_allowed_while_halted` (path 7, decision 20). Fails when a halt clause is
+    added to the state compare-and-set.
+19. `next_on_a_halted_ledger_ranks_nothing_and_says_why`: plain, JSON and Turtle; every item
+    that would have been ready is `halted`, the other exclusions keep their own reasons, and
+    the `halted` field is absent when not halted. Fails when `next` ranks items while halted.
+20. `next_with_a_waiter_on_a_halted_ledger_ranks_nothing`. Fails when the `waiter=` path skips
+    the halt read.
+21. `setting_and_clearing_a_halt_changes_a_cached_next_at_once`. Fails when the halt is
+    written by a path that does not cut `next`'s store dependencies.
+22. `halt_and_clear_are_recorded_with_who_and_why`: the history in event order, with verified
+    and claimed attribution worded as on an item. Fails when the event is written without
+    `Attribution::committer`'s terms.
+23. `a_second_halt_writes_nothing_and_keeps_the_first_reason`;
+    `a_clear_of_an_unhalted_ledger_writes_nothing`. Fails when the Sink's update drops its
+    "no halt stands" guard.
+24. `two_halts_racing_write_one`: barrier threads over 24 rounds, one halt event and one
+    `already-halted` per round. Fails on the same edit as 23, under a race.
+25. `a_clear_naming_an_older_halt_is_a_conflict`. Fails when the `halt=` compare is removed.
+26. `halt_history_pages_in_order`, with `limit` and `after`. Fails when paging orders by
+    `haltSeq`, which a halt and its clear share.
+27. `ledgers_flags_a_halted_ledger_on_its_row`: the halted ledger's row has `halted: true`,
+    another's has none, and a caller without `read:` on the halted ledger sees no row for it.
+    Fails when the flag is set on every row, or omitted.
+28. `an_old_next_reader_reads_a_halted_answer`: the previous release's `NextDocument` type and
+    the starter's JSON read (a fixture) parse a halted answer with an empty ranking. Fails
+    when `halted` is made a required field or `ranking` is non-empty.
+29. `a_store_from_an_older_tag_loads_as_never_halted`: one N-Quads fixture per tag v0.26.4,
+    v0.27.0, v0.27.1, v0.27.2, v0.27.3 and v0.27.4, each written by that tag. Fails when the
+    guard treats a missing halt node as halted.
+30. `a_halt_survives_a_downgrade_and_a_reupgrade`: with no build flag. The fixture is a halted
+    store, served by v0.27.4 for one claim and dumped by it (checked in with the script that
+    made it). Loaded by the new build, the halt stands with its number and reason, and the
+    claim v0.27.4 took stands as held. Fails when loading drops the halt triples it finds.
+31. `halt_is_a_reserved_ledger_name`. Fails when `halt` is removed from `ledger::RESERVED`.
+32. `a_host_refuses_to_start_on_a_ledger_named_halt` (decision 25). Fails when the startup
+    check is removed.
+33. `a_claim_through_a_mount_is_refused_while_halted` (decision 17). Fails when the owning
+    host's clause is removed; if a mount does not forward, it fails today and decision 17's
+    alternative applies.
+34. In `tests/faces.rs`, the halt sentences as exact strings, singular and plural
+    (`1 claim already held`, `2 claims already held`). Fails when any sentence changes.
+
+The claim-timing measurement of decision 21 is a measurement, not a test.
 
 ## Recommendation
 
-**Build the whole-ledger halt as described,** in one patch release (decision 18):
+**Build the whole-ledger halt as described,** in one patch release (decision 18, with
+decision 24 settled first), after the checks of decision 21:
 
-1. The `halt` and `halt:history` resources, the `halt:` grant, the vocabulary terms
-   (`ledger:HaltEvent`, `ledger:onHalt`, `ledger:haltSeq`, `ledger:haltedSince`,
-   `ledger:haltReason`, `ledger:haltPrincipal`, `ledger:haltAction`), and `halt` reserved.
-2. The guard clause in `claim_update` and in the release's offer clause, with the cheap read
-   before each.
-3. `next`'s halted answer, the `halted` field, and `ledgers`' flag.
-4. The queue's pause: withdraw offers on halt, no offers or sweep while halted.
+1. **The resources and the grant.** `halt` and `halt:history`, the `halt:` grant covered by
+   nothing, the principal check that refuses a halt or a clear with no principal (decision 2),
+   the reason's trim and bound (decision 7), the eight vocabulary terms (decision 15), `halt`
+   reserved, and a host that refuses to start on a ledger named `halt` (decision 25).
+2. **The guard.** The clause in `claim_update` per guard kind, in the release's offer clause
+   and in `settle_ops` (every caller of `settle`, path 4); `Queue::effective` returns no offer
+   while halted (path 5); the join reads the halt first and takes no place when the inner
+   claim's refusal is the halt's (path 3); the post-write check reads the halt. Each with the
+   cheap read before it. A new person hold is refused like any claim (decision 22).
+3. **The queue's pause.** Withdraw offers on halt; no offers, no passing and no sweep while
+   halted (decision 14).
+4. **`next` and `ledgers`.** `next`'s halted answer in its three faces with decision 8's shape,
+   the `halted` field, `next waiter=` answering the same, and `ledgers`' flag.
 
-Then, in their own repositories: gonk's banner, control and agent status, and the starter's
-`halted` handling and backoff reset.
+Then, in their own repositories: in ikigai-gonk, the Dashboard's halt line and control, the
+Agents tab's one line, the `halt` flag beside the ladder (decision 12), the mirror offering
+nothing and withdrawing its pending offers while halted (path 1, decision 23), and the kata
+sync pausing rather than failing (path 6); in ikigai-gonk-starter, the loop's `halted`
+handling, one log line per halt number, and the idle sleep capped at `poll` while halted
+(decision 16).
 
 **Do not build a scoped halt.** Splitting work across ledgers is the narrower stop, and it is
 already enforced.
 
 ## Draft build items
 
-Each stands alone: a worker reading only the item cannot read this note's history or the
-ledger. File them only after the owner approves decision 1; this note files nothing.
+File them only after the owner approves decision 1; this note files nothing. **Not yet
+standalone.** A worker reading only the item cannot read this note, its history or the
+ledger, and these drafts still point at this note's tests, table and decisions by number.
+Each must be rewritten to carry its own repository, branch, files, rules, tests and upgrade
+section before it is filed.
 
 1. **ikigai-ledger: the halt resources and grant.** Add `urn:iki:ledger:{ledger}:halt` (Source,
    Sink, Delete) and `…:halt:history` (Source) in `src/endpoints.rs` and a new
    `src/endpoints/halt.rs`; `Need::Halt` and `urn:cap:ledger:halt:{ledger}` with floor
-   `urn:cap:ledger:halt:*`, covered by nothing; the seven vocabulary terms in `src/vocab.rs`;
-   `halt` reserved. Tests 1, 2, 9, 10, 11, 17, 19, 21, 23 and the argument table. Version: a
+   `urn:cap:ledger:halt:*`, covered by nothing; the eight vocabulary terms in `src/vocabulary.rs` and `src/vocabulary.ttl`;
+   `halt` reserved. Tests 1 to 5, 22 to 26, 31 and 32, and the argument table. Version: a
    patch. `## Upgrade from older versions` in the CHANGELOG: the reserved name, the grant, an
    older gonk binary un-halting, and the downgrade.
 2. **ikigai-ledger: the guard.** The clause in `claim_update` by guard kind, in the release's
    offer clause and in `settle`; `Queue::effective` returns none while halted; the join
-   reads the halt first; the post-write check reads the halt. Tests 3 to 6, 12, 13, 18, 20
-   and the claim-timing measurement. Version and upgrade section as in item 1.
+   reads the halt first; the post-write check reads the halt. Tests 6 to 18 and 33, and the
+   claim-timing measurement. Version and upgrade section as in item 1.
 3. **ikigai-ledger: `next` and `ledgers`.** The halted answer in `src/select.rs` and its three
-   faces, `halted` on `ledgers`, `next waiter=`. Tests 7, 8, 16, 22 and 15 (exact strings).
+   faces, `halted` on `ledgers`, `next waiter=`. Tests 19 to 21 and 27 to 30, and 34 (exact strings).
    Version and upgrade section as in item 1.
-4. **ikigai-gonk: Dashboard, grant rung, mirror and kata sync.** The halt line and control, a
-   rung that carries `halt:`, the mirror offering nothing while halted
+4. **ikigai-gonk: Dashboard, the halt flag, mirror and kata sync.** The halt line and control, the
+   `halt` flag beside the ladder (decision 12), the mirror offering nothing while halted
    (`src/mirror.rs`), the kata sync pausing (`src/kata.rs:635`). Its own tests, and its
    `## Upgrade from older versions`. Pin: gonk's ledger dependency moves to the release of
    item 1.
@@ -673,7 +794,8 @@ ledger. File them only after the owner approves decision 1; this note files noth
 - **A bypass for the operator.** Should a caller holding both `halt:{ledger}` and
   `claim:{ledger}` be able to claim during a halt, to run one repair while every agent is
   stopped? The default here is no: the operator works without a claim, or clears the halt.
-  Adding a bypass later would be additive (`despite=halt`, recorded on the claim event).
+  Adding a bypass later would be additive (`override=<reason>`, decisions 19 and 27,
+  recorded on the claim event).
 - **The transition feed.** Should a halt and a clear be feed entries (`halted`, `cleared`) so
   a follower wakes on a clear without polling `next`? Every feed entry today names an item, and
   followers may assume one, so the default is no. A lane already parked on the cut feed (README, "Waiting for
