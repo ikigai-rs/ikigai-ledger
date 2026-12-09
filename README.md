@@ -386,9 +386,8 @@ For each child, the checker reads its CI run and verifies its pin **outside the 
 After both checks pass, the checker closes the child `done` under their own identity, with the
 run and commit IRIs in `evidence=`. If another principal has already closed the child, reopen
 it so the checker can make the standing close. The ledger never looks up either IRI.
-The term decides only whose close counts. Adding evidence to an already closed item does
-not change its standing close's committer, so reopen the item if a new checker close is
-required. The worked test is
+The term decides only whose close counts. Adding evidence or editing the verdict on an
+already closed item does not change the standing close's committer. The worked test is
 `a_dependent_item_counts_only_after_a_checker_closes_it` in
 [`tests/close_condition.rs`](tests/close_condition.rs). Upgrade all writing hosts to 0.27.8 or
 later before using the term because older writers ignore it.

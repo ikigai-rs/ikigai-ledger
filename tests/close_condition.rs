@@ -2653,10 +2653,23 @@ fn each_new_action_declares_exactly_what_it_enforces() {
         ) else {
             panic!("{iri} does not resolve");
         };
-        resolved
-            .endpoint
-            .describe()
-            .action_specs()
+        let description = resolved.endpoint.describe();
+        let actions = description.action_specs();
+        if iri == "urn:iki:ledger:item:1:condition" {
+            let declare = actions
+                .iter()
+                .find(|action| action.verb == Verb::Sink)
+                .unwrap();
+            assert_eq!(
+                declare.summary,
+                "Declare the close condition, replacing any: one ledger:Condition in \
+                 Turtle, checked against ledger:ConditionShape before anything is \
+                 written. Needs `urn:cap:ledger:write:{ledger}`. A host older than \
+                 0.27.6 closes without checking the condition, and a host on 0.27.6 \
+                 or 0.27.7 ignores ledger:partyClosedBy."
+            );
+        }
+        actions
             .iter()
             .map(|spec| (format!("{:?}", spec.verb), spec.requires.clone()))
             .collect()

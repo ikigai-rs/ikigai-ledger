@@ -114,7 +114,10 @@ WHERE {
               ?later a ledger:StatusEvent ; ledger:onItem ?party ; ledger:eventSequence ?after .
               FILTER(?after > ?seq)
             }
-            OPTIONAL { VALUES ?standing { $EVENTS } ?standing ledger:committer ?closer }
+            OPTIONAL {
+              VALUES ?standing { $EVENTS } ?standing ledger:committer ?closer .
+              FILTER(isIRI(?closer))
+            }
           }
           FILTER(!BOUND(?closer) || NOT EXISTS {
             VALUES ?req { $REQUIREMENTS } ?req ledger:partyClosedBy ?closer
