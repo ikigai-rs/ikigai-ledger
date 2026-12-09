@@ -1700,7 +1700,7 @@ fn predict(
         .filter(|row| mine(row))
         .filter_map(|row| row.kind.clone())
         .collect();
-    let had_any = !rows.iter().any(|row| mine(row));
+    let had_any = !rows.iter().any(&mine);
     rows.retain(|row| {
         !(mine(row)
             && row.kind.as_ref().is_some_and(|kind| {
