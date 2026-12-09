@@ -646,7 +646,12 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
     // is also why `policy` and `ledgers` are in `ledger::RESERVED`. Putting them ahead
     // makes the tie deterministic instead of alphabetical.
     EndpointSpace::new()
-        .bind(Exact::new("urn:iki:ledger:ledgers"), LedgersEndpoint)
+        .bind(
+            Exact::new("urn:iki:ledger:ledgers"),
+            LedgersEndpoint {
+                kinds: Arc::clone(&kinds),
+            },
+        )
         .bind(
             UriTemplate::parse("urn:iki:ledger:policy:{name}").expect("a constant template"),
             PolicyEndpoint {
@@ -864,6 +869,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             NextEndpoint {
                 policies,
                 lifecycles,
+                kinds,
             },
         )
 }
@@ -2930,18 +2936,27 @@ impl Endpoint for ItemEndpoint {
                 let want = wanted_face(inv, &READ_FACES)?;
                 let mut item = require_item(&client, id).await?;
                 across::decorate(inv, &client, &mut item).await?;
+                let ready =
+                    condition::report_for(&client, &item.iri, &self.kinds, condition::When::Ready)
+                        .await?;
                 if want == JSON {
                     let state = condition::report(&client, &item.iri, &self.kinds)
                         .await?
                         .map(|report| json::ConditionState {
                             met: report.met(),
                             unchecked: report.too_many.as_ref().map(|t| t.words()),
+                            waiting_on: None,
                         });
                     let doc = json::ItemDocument {
                         schema: json::SCHEMA,
                         conditions: json::Conditions {
                             close: state,
-                            ready: None,
+                            ready: ready.as_ref().map(|report| json::ConditionState {
+                                met: report.met(),
+                                unchecked: None,
+                                waiting_on: (!report.met())
+                                    .then(|| condition::missing_sentences(report, &self.kinds)),
+                            }),
                         },
                         ledger: client.ledger().name().to_string(),
                         item: json::items(
@@ -2960,6 +2975,14 @@ impl Endpoint for ItemEndpoint {
                 if want == TURTLE {
                     let mut graph = Graph::new();
                     item.triples(&mut graph);
+                    if let Some(report) = &ready {
+                        condition::condition_triples(
+                            &mut graph,
+                            &item,
+                            report,
+                            condition::When::Ready,
+                        );
+                    }
                     for comment in &comments {
                         comment.triples(&mut graph);
                     }
@@ -2969,7 +2992,22 @@ impl Endpoint for ItemEndpoint {
                 // One labeled line, only for an item that carries a close condition (ledger
                 // #4825): every other item's detail is byte for byte what it was.
                 if let Some(report) = condition::report(&client, &item.iri, &self.kinds).await? {
-                    text.push_str(&condition::detail_line(client.ledger(), &item, &report));
+                    text.push_str(&condition::detail_line(
+                        client.ledger(),
+                        &item,
+                        &report,
+                        condition::When::Close,
+                        &self.kinds,
+                    ));
+                }
+                if let Some(report) = &ready {
+                    text.push_str(&condition::detail_line(
+                        client.ledger(),
+                        &item,
+                        report,
+                        condition::When::Ready,
+                        &self.kinds,
+                    ));
                 }
                 if !comments.is_empty() {
                     text.push_str(&format!("\n{} comment(s):\n", comments.len()));
@@ -8483,6 +8521,7 @@ impl Endpoint for PurgeEndpoint {
 struct NextEndpoint {
     policies: Arc<Policies>,
     lifecycles: Arc<Lifecycles>,
+    kinds: condition::Kinds,
 }
 
 /// An inline argument, or `None` when it is absent.
@@ -8509,6 +8548,28 @@ fn named_drain<'a>(lifecycle: &crate::lifecycle::Lifecycle, name: &'a str) -> Re
             lifecycle.iri()
         ),
     })
+}
+
+/// The same eligible items for next and the inventory. The inventory asks with no filter
+/// or waiter and does not rank. An offer is visible only to the waiter and principal it names.
+async fn dispatch_ready(
+    client: &StoreClient<'_, '_>,
+    filter: &Filter,
+    now: u64,
+    full: bool,
+    waiter: Option<&str>,
+    kinds: &[crate::condition::EvidenceKind],
+) -> Result<(select::ReadySet, Option<u64>)> {
+    let mut set = select::ready_for_host(client, filter, now, full, kinds).await?;
+    let offers = wait::standing_offers(client, now).await?;
+    let offer_ends = wait::exclude_offered(
+        &mut set,
+        &offers,
+        waiter,
+        client.invocation().capability.principal(),
+        now,
+    );
+    Ok((set, offer_ends))
 }
 
 #[async_trait]
@@ -8559,16 +8620,8 @@ impl Endpoint for NextEndpoint {
             .map(str::trim)
             .filter(|w| !w.is_empty());
         // ★ Slim records unless the face shows every excluded item whole (ledger #3257).
-        let mut set = if want == JSON {
-            select::ready_full_at(&client, &filter, now).await?
-        } else {
-            select::ready_at(&client, &filter, now).await?
-        };
-        // ★ An item offered to a waiter (ledger #4455) is left out for everyone else, and
-        // ranked as usual for that waiter: `waiter=` names it, with this capability's principal.
-        let offers = wait::standing_offers(&client, now).await?;
-        let offer_ends =
-            wait::exclude_offered(&mut set, &offers, waiter, inv.capability.principal(), now);
+        let (mut set, offer_ends) =
+            dispatch_ready(&client, &filter, now, want == JSON, waiter, &self.kinds).await?;
         // ★ After the ready set, like `labels=`: blocked, the cycle check and leverage have been
         // computed over the whole ledger, so these only choose which items are being asked about.
         // Before the horizons below, because an item this leaves out cannot change this answer.
@@ -8625,7 +8678,7 @@ impl Endpoint for NextEndpoint {
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)
-            .depends_on(ikigai_store::GRAPH_UPDATE_THREAD))
+            .depends_on(ikigai_store::graph_thread(&client.ledger().graph())))
     }
 
     fn name(&self) -> &str {
@@ -8889,7 +8942,9 @@ impl Endpoint for PolicyEndpoint {
 /// error now that a ledger needs two tokens per direction, and a ledger quietly left out of
 /// the answer is indistinguishable from one with nothing filed in it.
 #[derive(Clone)]
-struct LedgersEndpoint;
+struct LedgersEndpoint {
+    kinds: condition::Kinds,
+}
 
 #[async_trait]
 impl Endpoint for LedgersEndpoint {
@@ -8969,12 +9024,21 @@ impl Endpoint for LedgersEndpoint {
             granted
         };
 
-        let mut found: Vec<(Ledger, i64, i64)> = Vec::new();
+        let now = ReadClock::read(inv)?.now;
+        let mut found = Vec::new();
         for ledger in candidates {
             let client = StoreClient::new(inv, ledger.clone());
             // At most one row: the scoped dataset holds one graph.
             if let Some(row) = client.select(&query).await?.first() {
-                found.push((ledger, count(row, "items"), count(row, "open")));
+                let (set, _) =
+                    dispatch_ready(&client, &Filter::default(), now, false, None, &self.kinds)
+                        .await?;
+                found.push((
+                    ledger,
+                    count(row, "items"),
+                    count(row, "open"),
+                    set.ready.len(),
+                ));
             }
         }
         found.sort_by(|a, b| a.0.name().cmp(b.0.name()));
@@ -8984,10 +9048,11 @@ impl Endpoint for LedgersEndpoint {
                 schema: json::SCHEMA,
                 ledgers: found
                     .iter()
-                    .map(|(ledger, total, open)| json::LedgerSummary {
+                    .map(|(ledger, total, open, ready)| json::LedgerSummary {
                         name: ledger.name().to_string(),
                         graph: ledger.graph(),
                         open: *open,
+                        ready: *ready,
                         total: *total,
                     })
                     .collect(),
@@ -8996,7 +9061,7 @@ impl Endpoint for LedgersEndpoint {
 
         if want == TURTLE {
             let mut graph = Graph::new();
-            for (ledger, items, open) in &found {
+            for (ledger, items, open, ready) in &found {
                 let Ok(subject) = oxrdf::NamedNode::new(ledger.prefix().trim_end_matches(':'))
                 else {
                     continue;
@@ -9017,6 +9082,10 @@ impl Endpoint for LedgersEndpoint {
                     v::OPEN_COUNT,
                     model::typed(&open.to_string(), v::ext::XSD_INTEGER),
                 );
+                push(
+                    v::READY_COUNT,
+                    model::typed(&ready.to_string(), v::ext::XSD_INTEGER),
+                );
             }
             return face(String::new(), Some(graph), want);
         }
@@ -9026,9 +9095,9 @@ impl Endpoint for LedgersEndpoint {
         } else {
             found
                 .iter()
-                .map(|(ledger, items, open)| {
+                .map(|(ledger, items, open, ready)| {
                     format!(
-                        "{:<24}  {open:>5} open  {items:>5} total  {}\n",
+                        "{:<24}  {open:>5} open  {ready:>5} ready  {items:>5} total  {}\n",
                         ledger.name(),
                         ledger.graph()
                     )
@@ -9049,7 +9118,7 @@ impl Endpoint for LedgersEndpoint {
                 .title("Which ledgers exist")
                 .summary(
                     "Every ledger this capability may read, with how many items each holds \
-                     and the named graph it lives in. A ledger exists once something has \
+                     and how many are ready for an unfiltered next, with the named graph it lives \n                     in. A ledger exists once something has \
                      been filed in it; there is no create and no destroy, because the \
                      capability is what makes one real. The listing is FILTERED by the \
                      caller's own read grants, so it answers what you may read rather than \

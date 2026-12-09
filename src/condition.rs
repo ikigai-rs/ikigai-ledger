@@ -288,6 +288,64 @@ pub fn missing_query(
     fill(MISSING_QUERY, graph, item, kinds, lists)
 }
 
+/// The same missing rules for ready conditions, evaluated in a single graph read.
+///
+/// A read has a consistent snapshot and needs neither the close's copy-bound lists nor its
+/// stale-list guard. With no item specified the scope is every open item with a ready
+/// condition, including the minimum-count subquery (which has its own scope in SPARQL).
+pub fn ready_missing_query(
+    graph: &str,
+    item: Option<&str>,
+    kinds: &[EvidenceKind],
+) -> Result<String> {
+    static RULES: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let list = regex::Regex::new(r"VALUES \?\w+ \{ \$[A-Z]+ \}").expect("a constant pattern");
+        let (_, body) = MISSING_QUERY
+            .split_once("#BEGIN\n")
+            .expect("missing rules begin");
+        let (body, _) = body
+            .split_once("#STALE")
+            .expect("missing rules end before the guard");
+        let mut rules = String::new();
+        for line in body.lines().map(str::trim) {
+            let rule = match line.split_once("#READY_") {
+                Some((_, "SCOPE")) => "$SCOPE",
+                Some((_, "COUNT_SCOPE")) => {
+                    "SELECT ?item ?req (COUNT(DISTINCT ?p) AS ?n) WHERE { \
+                     $SCOPE ?item ledger:readyWhen/ledger:requires ?req ."
+                }
+                Some((_, "COUNT_GROUP")) => "} GROUP BY ?item ?req",
+                Some((_, "MINIMUM")) => "BIND(COALESCE(?declared, 1) AS ?minimum)",
+                // Local item parties alone have numbers. An outer OPTIONAL would also try
+                // to join every minimum row (which has no party) with every item number.
+                Some((_, "PARTY_NUMBER")) => "OPTIONAL { ?party ledger:number ?number }",
+                Some((_, tag)) => panic!("unknown ready-query tag: {tag}"),
+                None if line.starts_with('#') => continue,
+                None => line,
+            };
+            rules.push_str(rule);
+            rules.push('\n');
+        }
+        list.replace_all(&rules, "")
+            .replace("ledger:closeWhen", "ledger:readyWhen")
+            .replace("$ITEM", "?item")
+    });
+    let scope = match item {
+        Some(item) => format!("VALUES ?item {{ {} }}", crate::sparql::iri(item, "item")?),
+        None => "?item ledger:status ledger:open .".to_string(),
+    };
+    let rules = RULES
+        .replace("$SCOPE", &scope)
+        .replace("$KINDS", &kind_rows(kinds));
+    Ok(format!(
+        "{PREFIXES}SELECT DISTINCT ?item ?req ?party ?why ?kind ?labelText ?number ?minimum \
+         WHERE {{ GRAPH {graph} {{ {rules} OPTIONAL {{ ?req <{label}> ?labelText }} }} }} \
+         ORDER BY ?item ?req ?party ?kind ?why",
+        graph = crate::sparql::iri(graph, "graph")?,
+        label = v::ext::LABEL,
+    ))
+}
+
 /// The template's body, between `#BEGIN` and `#END`, filled, with every variable renamed so
 /// that it can sit inside another update's `WHERE` as a `FILTER NOT EXISTS` without meeting
 /// that update's own variables. Its prefixed names need [`PREFIXES`] ahead of the update.
@@ -321,15 +379,8 @@ pub fn missing_pattern(item: &str, kinds: &[EvidenceKind], lists: &Lists) -> Res
 pub const PREFIXES: &str = "PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>\n\
                             PREFIX kind: <urn:iki:ledger:evidence-kind:name:>\n";
 
-fn fill(
-    template: &str,
-    graph: &str,
-    item: &str,
-    kinds: &[EvidenceKind],
-    lists: &Lists,
-) -> Result<String> {
-    let item = crate::sparql::iri(item, "item")?;
-    let rows: Vec<String> = kinds
+fn kind_rows(kinds: &[EvidenceKind]) -> String {
+    kinds
         .iter()
         .map(|kind| {
             format!(
@@ -338,11 +389,22 @@ fn fill(
                 crate::sparql::literal(kind.pattern())
             )
         })
-        .collect();
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn fill(
+    template: &str,
+    graph: &str,
+    item: &str,
+    kinds: &[EvidenceKind],
+    lists: &Lists,
+) -> Result<String> {
+    let item = crate::sparql::iri(item, "item")?;
     let mut filled = lists
         .filled(template)?
         .replace("$ITEM", &item)
-        .replace("$KINDS", &rows.join(" "));
+        .replace("$KINDS", &kind_rows(kinds));
     if !graph.is_empty() {
         filled = filled.replace("$GRAPH", &crate::sparql::iri(graph, "graph")?);
     }

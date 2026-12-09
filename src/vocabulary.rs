@@ -474,6 +474,8 @@ term! {
     CONDITION_CLASS => "Condition";
     /// `ledger:closeWhen` — an item's close condition, at most one.
     CLOSE_WHEN => "closeWhen";
+    /// `ledger:readyWhen` — an item's ready condition, at most one.
+    READY_WHEN => "readyWhen";
     /// `ledger:Requirement` — one part of a condition.
     REQUIREMENT_CLASS => "Requirement";
     /// `ledger:requires` — from a condition to each requirement; every one must hold.

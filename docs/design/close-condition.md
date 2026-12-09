@@ -1,7 +1,7 @@
 # Design: a declared condition, for close and for readiness
 
-Status: **approved; step 1 built** (ledger #4825, in 0.27.6). The spike was ledger #4754. Brian
-approved the spike on 2026-12-06 as a design note only, asked that it design the condition
+Status: **approved; steps 1 and 2 built** (ledger #4825 in 0.27.6 and ledger #4826 in 0.27.7).
+The spike was ledger #4754. Brian approved the spike on 2026-12-06 as a design note only, asked that it design the condition
 language once, for the readiness condition ("hold until a condition holds") too, and then
 approved the build. Step 1, the close condition in one ledger, is built as the Recommendation
 lists it, with the decisions ledger #4825 settled: the Sink is `acknowledgment`, the release is a
@@ -17,8 +17,10 @@ the IRIs it may match (the condition, its requirements, the parties, their statu
 item's mirror and link nodes, the acknowledgments and their withdrawals), which the ledger reads
 first through the published `src/condition/lists.rq`; a last branch answers a row for anything
 written since that read the lists would miss, so a stale list fails closed. That keeps a close's
-check in proportion to its item and its parties, never the ledger (see "Cost" below). Steps 2
-and 3 are not built.
+check in proportion to its item and its parties, never the ledger (see "Cost" below).
+Step 2 evaluates the same missing rules in a single graph-scoped SELECT over open items with
+`readyWhen`, without the transactional copy lists or stale-list guard. `next` and the
+inventory use the same eligibility rules. Step 3 (mirroring close evidence) is not built.
 
 ## The claim, reproduced
 
@@ -549,6 +551,9 @@ acknowledgments. Every write to that graph cuts its golden thread, which is what
 `next`, `stalled`, `counts`, the doctor and `wait` cacheable (ledger #4762). A condition adds no
 dependency on the clock and none on another graph, so `next` stays cacheable as it is now.
 
+The ready-condition read adds no thread to a `next` read. Broad store update and load
+threads still invalidate graph-confined reads, since either can change any ledger graph.
+
 Which thread that is, so the claim can be checked: it is a golden thread (a name someone
 declares), not a dependency (what the kernel records). `ikigai-store` declares it:
 `graph_thread(graph)` in `src/endpoints.rs` (0.7.2) builds one name per graph from
@@ -569,7 +574,7 @@ An item party in another ledger, such as a child linked by a cross-ledger `paren
 reflected in this ledger only by a `ledger:Mirror` that carries `ledger:subjectOpen` and no
 close reason or evidence. The first build counts such a party as missing, with the reason in
 words (`in the ledger cli; its close evidence is not mirrored here`), and so fails closed. A
-dispatcher can override, with that reason recorded. The second step extends the mirror with the
+dispatcher can override, with that reason recorded. The third step extends the mirror with the
 subject's standing close reason and its evidence IRIs (written by the same versioned mirror
 write, `ledger:mirrorVersion`), and the missing query then reads the mirror. A principal party
 acknowledges in the condition's ledger, so it needs that ledger's comment grant and no other.

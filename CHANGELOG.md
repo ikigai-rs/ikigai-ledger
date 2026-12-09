@@ -1,6 +1,13 @@
 # Changelog
 
-## Unreleased (0.27.6)
+## Unreleased (0.27.7)
+
+- **Upgrade every host serving `next` for a ledger before declaring a ready condition.** Older releases ignore `ledger:readyWhen` and can offer a held item. The declaring write names this risk. A 0.27.6 store needs no migration and items without a ready condition keep their existing readiness rules.
+- Ready conditions (ledger #4826, step 2 of the close-condition design) share the condition resource, declaration syntax, evidence kinds and acknowledgment Sink. Use `when=ready` to declare or remove one. Ready conditions do not take `ledger:overridable`; close conditions are independent and unchanged.
+- `next` checks all open ready conditions in one graph-scoped missing query. It excludes unmet items with a reason in words and the first missing row in JSON. The inventory reports the same unfiltered ready count, and item details show what they are waiting for. A ready condition can form a cycle with another ready condition or a blocks link; `next` refuses with the cycle named. Direct claims and `items without=blocked` are unchanged. Cross-ledger parties are missing until their close evidence is mirrored in a later release.
+- Vocabulary 0.27.7 activates `ledger:readyWhen` and documents `ledger:readyCount` on ledger summaries. No terms or grants are added. Redeploy `/ns/ledger` when releasing.
+
+## 0.27.6
 
 - ⚠ **A host on an older release ignores a close condition and closes over it.** Upgrade every host that writes a ledger before the first condition is declared there: the store records no writer version, so the ledger cannot tell that another writer is older, and the operator confirms each writer by hand. The declaring write says so in its answer (`declared a close condition on #12 …; a host older than 0.27.6 writing this ledger will close it without checking`), and the doctor's `condition-closed-unmet` lists each item closed done while its condition did not hold and with no override recorded, with the remedy.
 - ⚠ **`acknowledgment` is now a reserved ledger name.** A store that holds a ledger by that name makes `ikigai_ledger::condition::preflight` refuse to start, in one sentence that names the ledger and the remedy, changing nothing; it is never served under the Sink's name. Rename it before upgrading by running `ikigai_ledger::condition::RENAME_LEDGER_UPDATE` (`src/condition/rename_ledger.ru`, with `$FROM` and `$TO` filled) through `urn:iki:store:update` under root on the OLD release, against a backup: it rewrites every IRI that embeds the name, in every graph, and moves the ledger's graph, graveyard and session graph.

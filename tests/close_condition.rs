@@ -530,26 +530,6 @@ fn a_declaration_is_refused_in_words_with_nothing_written() {
         ),
         other => panic!("{other:?}"),
     }
-    // The ready condition is not in this release.
-    match try_verb(
-        &kernel,
-        Verb::Sink,
-        &condition_iri("1"),
-        &[("content", ONE_CHILD), ("when", "ready")],
-    ) {
-        Err(Error::InvalidArgument { name, detail }) => {
-            assert_eq!(name, "when");
-            assert_eq!(
-                detail,
-                format!(
-                    "the ready condition is not available in this release ({}); only \
-                     when=close can be used, and nothing was written.",
-                    env!("CARGO_PKG_VERSION")
-                )
-            );
-        }
-        other => panic!("{other:?}"),
-    }
     assert_eq!(
         graph(&kernel),
         before,
@@ -1483,7 +1463,7 @@ fn each_condition_refusal_is_pinned_exactly() {
             assert_eq!(name, "when");
             assert_eq!(
                 detail,
-                "`soon` is not a condition's use; send when=close. Nothing was written."
+                "`soon` is not a condition's use; send when=close or when=ready. Nothing was written."
             );
         }
         other => panic!("{other:?}"),
@@ -1496,29 +1476,22 @@ fn each_condition_refusal_is_pinned_exactly() {
     ) {
         Err(Error::InvalidArgument { name, detail }) => {
             assert_eq!(name, "use");
-            assert_eq!(detail, "`soon` is not a condition's use; ask about close.");
-        }
-        other => panic!("{other:?}"),
-    }
-    match try_verb(
-        &kernel,
-        Verb::Exists,
-        "urn:iki:ledger:item:1:condition:use:ready:met",
-        &[],
-    ) {
-        Err(Error::InvalidArgument { name, detail }) => {
-            assert_eq!(name, "use");
             assert_eq!(
                 detail,
-                format!(
-                    "the ready condition is not available in this release ({}); ask about the \
-                     close condition, use close, instead.",
-                    env!("CARGO_PKG_VERSION")
-                )
+                "`soon` is not a condition's use; ask about close or ready."
             );
         }
         other => panic!("{other:?}"),
     }
+    assert_eq!(
+        ok(
+            &kernel,
+            Verb::Exists,
+            "urn:iki:ledger:item:1:condition:use:ready:met",
+            &[]
+        ),
+        "false\n"
+    );
     // A party that is no principal's IRI: a wildcard.
     match try_declare(
         &kernel,
@@ -1825,25 +1798,15 @@ fn the_resource_faces_byte_for_byte() {
     );
     assert_eq!(met(&kernel, "2"), "false\n");
     assert_eq!(met(&kernel, "99"), "false\n");
-    match try_verb(
-        &kernel,
-        Verb::Exists,
-        "urn:iki:ledger:item:1:condition:use:ready:met",
-        &[],
-    ) {
-        Err(Error::InvalidArgument { name, detail }) => {
-            assert_eq!(name, "use");
-            assert_eq!(
-                detail,
-                format!(
-                    "the ready condition is not available in this release ({}); ask about the \
-                     close condition, use close, instead.",
-                    env!("CARGO_PKG_VERSION")
-                )
-            );
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        ok(
+            &kernel,
+            Verb::Exists,
+            "urn:iki:ledger:item:1:condition:use:ready:met",
+            &[]
+        ),
+        "false\n"
+    );
 }
 
 #[test]

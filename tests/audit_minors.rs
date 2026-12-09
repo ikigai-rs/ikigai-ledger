@@ -273,7 +273,7 @@ fn the_inventory_counts_each_item_once() {
     sink(&kernel, "urn:iki:ledger:close", &[("item", "#2")]);
     let inventory = source(&kernel, "urn:iki:ledger:ledgers", &[]);
     assert!(
-        inventory.contains("    1 open      2 total"),
+        inventory.contains("    1 open      1 ready      2 total"),
         "two items, one open:\n{inventory}"
     );
 }

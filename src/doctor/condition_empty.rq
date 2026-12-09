@@ -2,9 +2,10 @@
 # in the mirrors of other ledgers. It does not hold, since its minimum is at least 1.
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-SELECT DISTINCT ?item ?number ?label WHERE {
+SELECT DISTINCT ?item ?number ?label ?use WHERE {
   GRAPH $GRAPH {
-    ?item ledger:closeWhen ?condition ; ledger:number ?number .
+    VALUES (?edge ?use) { (ledger:closeWhen "close") (ledger:readyWhen "ready") }
+    ?item ?edge ?condition ; ledger:number ?number .
     ?condition ledger:requires ?req .
     ?req ledger:partyLink ?link ; rdfs:label ?label .
     OPTIONAL { ?req ledger:partyLabel ?partyLabel }
@@ -20,4 +21,4 @@ SELECT DISTINCT ?item ?number ?label WHERE {
     }
   }
 }
-ORDER BY ?number ?label
+ORDER BY ?number ?label ?use

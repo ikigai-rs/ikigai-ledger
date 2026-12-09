@@ -45,12 +45,113 @@ use ikigai_core::{Error, Result};
 use oxrdf::{Graph, NamedNode, Triple};
 use sha2::{Digest, Sha256};
 
+use crate::condition::{self, EvidenceKind};
 use crate::ledger::Ledger;
 use crate::lifecycle::{Lifecycle, LifecycleState, FILED};
 use crate::model::{self, Filter, Item};
 use crate::policy::{Candidate, OrderingPolicy, Ranked, SelectionInputs};
 use crate::sparql::{self, StoreClient};
 use crate::vocabulary as v;
+
+/// The first missing row for an item with an unmet ready condition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+pub struct ReadyMissing {
+    /// The requirement IRI.
+    pub requirement: String,
+    /// The requirement's name in words.
+    pub label: String,
+    /// The item or principal that has not done its part, when there is one.
+    pub party: Option<String>,
+    /// The missing query's reason.
+    pub why: String,
+    /// The missing evidence kind, when the reason concerns evidence.
+    pub kind: Option<String>,
+}
+
+struct Hold {
+    first: ReadyMissing,
+    words: String,
+    open_parties: BTreeSet<String>,
+}
+
+/// The ready missing query yields both the first reason and the open parties that can form a
+/// cycle. Other exclusions do not erase these edges from the cycle check.
+async fn ready_holds(
+    client: &StoreClient<'_, '_>,
+    kinds: &[EvidenceKind],
+) -> Result<BTreeMap<String, Hold>> {
+    let query = condition::ready_missing_query(&client.ledger().graph(), None, kinds)?;
+    let mut holds = BTreeMap::<String, Hold>::new();
+    for row in client.select(&query).await? {
+        let value = |name: &str| row.get(name).map(|b| b.value.clone());
+        let (Some(item), Some(requirement), Some(why)) =
+            (value("item"), value("req"), value("why"))
+        else {
+            continue;
+        };
+        let party = value("party");
+        let hold = holds.entry(item).or_insert_with(|| {
+            let label = value("labelText").unwrap_or_else(|| requirement.clone());
+            let kind = value("kind");
+            let display = row
+                .get("number")
+                .and_then(|b| b.as_i64())
+                .map(|n| client.ledger().number(n))
+                .or_else(|| party.clone())
+                .unwrap_or_default();
+            let detail = match why.as_str() {
+                "too few parties" => {
+                    let minimum = row.get("minimum").and_then(|b| b.as_i64()).unwrap_or(1);
+                    let noun = if minimum == 1 { "party" } else { "parties" };
+                    format!("needs at least {minimum} linked {noun}")
+                }
+                "open" => format!("{display} is open"),
+                "closed, not done" => format!("{display} is closed, not done"),
+                "not acknowledged" => format!("{display} has not acknowledged"),
+                "in another ledger" => {
+                    let ledger = party
+                        .as_deref()
+                        .and_then(Ledger::of_subject)
+                        .map(|l| format!("the ledger {}", l.name()))
+                        .unwrap_or_else(|| "another ledger".to_string());
+                    format!("{display} is in {ledger}; its close evidence is not mirrored here")
+                }
+                "evidence missing" => match kind
+                    .as_ref()
+                    .and_then(|iri| kinds.iter().find(|k| k.iri() == *iri))
+                {
+                    Some(kind) => format!("{display} has not shown {}", kind.label()),
+                    None => format!(
+                        "evidence kind {} is not registered on this host",
+                        kind.as_deref().unwrap_or_default()
+                    ),
+                },
+                _ => why.clone(),
+            };
+            Hold {
+                words: format!("{label}: {detail}")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                first: ReadyMissing {
+                    requirement,
+                    label,
+                    party: party.clone(),
+                    why: why.clone(),
+                    kind,
+                },
+                open_parties: BTreeSet::new(),
+            }
+        });
+        if why == "open" {
+            if let Some(party) = party {
+                hold.open_parties.insert(party);
+            }
+        }
+    }
+    Ok(holds)
+}
 
 /// Why the ready set would not offer an open item.
 ///
@@ -88,6 +189,13 @@ pub enum Excluded {
         /// The open blockers in other ledgers, by IRI, sorted.
         elsewhere: Vec<String>,
     },
+    /// The item's ready condition does not hold.
+    ReadyCondition {
+        /// First missing row in requirement, party and kind order.
+        missing: ReadyMissing,
+        /// What is missing, in words.
+        words: String,
+    },
     /// Released while waiters were queued, and offered to the first of them until `ends`
     /// (ledger #4455): left out for everyone but that waiter, which `next waiter=` names.
     /// Added in 0.26.4.
@@ -121,6 +229,9 @@ impl Excluded {
             Excluded::AwaitingDispatcher => "handed back, awaiting the dispatcher".to_string(),
             Excluded::Offered { waiter, ends } => {
                 format!("offered to {waiter} until {}", sparql::iso8601(*ends))
+            }
+            Excluded::ReadyCondition { words, .. } => {
+                format!("waiting on its ready condition: {words}")
             }
             Excluded::Deferred => "deferred".to_string(),
             Excluded::Blocked(numbers) => format!(
@@ -185,8 +296,9 @@ fn current_state<'l>(lifecycle: &'l Lifecycle, item: &Item) -> Option<&'l Lifecy
     }
 }
 
-/// Compute the ready set among the open items a filter admits — with "blocked", the cycle
-/// check and leverage computed over **every** open item, never only the admitted ones.
+/// Compute the ready set among the open items a filter admits. Blocks, condition holds, cycle
+/// detection and leverage are computed over **every** open item, never only the admitted ones.
+/// This entry point checks ready conditions with no registered evidence kinds.
 ///
 /// # Errors
 ///
@@ -194,14 +306,14 @@ fn current_state<'l>(lifecycle: &'l Lifecycle, item: &Item) -> Option<&'l Lifecy
 /// a DAG. A cycle is not exotic — it is what happens when someone links carelessly — and
 /// the alternative answer, "nothing is ready", is indistinguishable from having finished.
 pub async fn ready(client: &StoreClient<'_, '_>, filter: &Filter) -> Result<ReadySet> {
-    ready_inner(client, filter, None, false).await
+    ready_inner(client, filter, None, false, &[]).await
 }
 
 /// [`ready`], judging leases at `now` (ms since the epoch, from the kernel's clock): a claim
 /// whose lease has run out is excluded as [`Excluded::LeaseExpired`] rather than
 /// [`Excluded::Claimed`]. It is excluded either way — an expired lease is never free.
 pub async fn ready_at(client: &StoreClient<'_, '_>, filter: &Filter, now: u64) -> Result<ReadySet> {
-    ready_inner(client, filter, Some(now), false).await
+    ready_inner(client, filter, Some(now), false, &[]).await
 }
 
 /// [`ready_at`] over full records, for an answer that shows every open item it read (the
@@ -212,7 +324,7 @@ pub async fn ready_full_at(
     filter: &Filter,
     now: u64,
 ) -> Result<ReadySet> {
-    ready_inner(client, filter, Some(now), true).await
+    ready_inner(client, filter, Some(now), true, &[]).await
 }
 
 /// The earliest lease, among the items `set` excluded as claimed, that is still running at
@@ -227,11 +339,22 @@ pub fn next_lease_expiry(set: &ReadySet, now: u64) -> Option<u64> {
         .min()
 }
 
+pub(crate) async fn ready_for_host(
+    client: &StoreClient<'_, '_>,
+    filter: &Filter,
+    now: u64,
+    full: bool,
+    kinds: &[EvidenceKind],
+) -> Result<ReadySet> {
+    ready_inner(client, filter, Some(now), full, kinds).await
+}
+
 async fn ready_inner(
     client: &StoreClient<'_, '_>,
     filter: &Filter,
     now: Option<u64>,
     full: bool,
+    kinds: &[EvidenceKind],
 ) -> Result<ReadySet> {
     // ★ Only what readiness and the policies read unless `full` (ledger #3257); [`complete`]
     // reloads the items an answer shows.
@@ -244,6 +367,7 @@ async fn ready_inner(
     // ledger keeps of each cross-ledger `blocks` says whether its subject is open, and that is
     // all a ledger reads of another.
     let elsewhere = open_blockers_elsewhere(client).await?;
+    let mut holds = ready_holds(client, kinds).await?;
     // Which of them the caller asked about — the filter's own clauses, evaluated by the
     // store, so `labels=rust` means here what it means to `items`. `None` is "all of them".
     let mut narrowing = filter.clone();
@@ -302,6 +426,48 @@ async fn ready_inner(
                 .join(" → "),
             ledger.resource("link")
         )));
+    }
+
+    if holds.values().any(|hold| !hold.open_parties.is_empty()) {
+        // Walk in the direction of waiting: blocked → blocker and item → condition party.
+        // Keep the blocks-only graph for blocker reasons and leverage.
+        let mut waits: BTreeMap<&str, Vec<&str>> =
+            open_iris.iter().map(|iri| (*iri, Vec::new())).collect();
+        for (blocker, targets) in &edges {
+            for target in targets {
+                waits.entry(target).or_default().push(blocker);
+            }
+        }
+        for (item, hold) in &holds {
+            if open_iris.contains(item.as_str()) {
+                waits.entry(item).or_default().extend(
+                    hold.open_parties
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|party| open_iris.contains(party)),
+                );
+            }
+        }
+        for targets in waits.values_mut() {
+            targets.sort_unstable();
+            targets.dedup();
+        }
+        if let Some(cycle) = find_cycle(&waits) {
+            let ledger = client.ledger();
+            let path = cycle
+                .iter()
+                .map(|iri| {
+                    numbers
+                        .get(iri.as_str())
+                        .map(|n| ledger.number(*n))
+                        .unwrap_or_else(|| iri.clone())
+                })
+                .collect::<Vec<_>>()
+                .join(" waits for ");
+            return Err(Error::Endpoint(format!(
+                "the ready set cannot be computed because of a cycle through a ready condition: {path}. Remove a blocks link or change a ready condition in the cycle."
+            )));
+        }
     }
 
     let blockers: BTreeMap<String, Vec<i64>> = {
@@ -378,6 +544,14 @@ async fn ready_inner(
             blockers
                 .get(&item.iri)
                 .map(|numbers| Excluded::Blocked(numbers.clone()))
+                .or_else(|| {
+                    holds
+                        .remove(&item.iri)
+                        .map(|hold| Excluded::ReadyCondition {
+                            missing: hold.first,
+                            words: hold.words,
+                        })
+                })
         };
         match why {
             Some(why) => excluded.push((item, why)),
@@ -530,6 +704,27 @@ pub fn valid_until(set: &ReadySet, policy: &dyn OrderingPolicy, now: u64) -> Opt
 impl Selection {
     /// The human face: the answer first, then what it beat, then what was not offered.
     pub fn plain(&self) -> String {
+        if self.ranked.is_empty()
+            && self
+                .excluded
+                .iter()
+                .any(|(_, why)| matches!(why, Excluded::ReadyCondition { .. }))
+        {
+            let n = self.excluded.len();
+            let noun = if n == 1 { "item" } else { "items" };
+            let mut out = format!(
+                "nothing is ready ({n} open {noun} excluded)\npolicy: {}\n",
+                self.policy
+            );
+            for (item, why) in &self.excluded {
+                out.push_str(&format!(
+                    "  not {}: {}\n",
+                    item.short(),
+                    why.reason_in(&self.ledger)
+                ));
+            }
+            return out;
+        }
         if self.ranked.is_empty() {
             return format!(
                 "nothing is ready ({} open {} excluded: {})\npolicy: {}\n",

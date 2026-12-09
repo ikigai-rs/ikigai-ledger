@@ -63,15 +63,61 @@ fn bulk(kernel: &ikigai_core::Kernel, n: usize) {
         );
     }
 }
+// Load the same graph on both revisions. One in ten filed items wait for a job.
+fn bulk_ready_conditions(kernel: &ikigai_core::Kernel, n: usize) {
+    for chunk in (1..=n)
+        .filter(|k| k % 4 != 0 && k % 10 == 1)
+        .collect::<Vec<_>>()
+        .chunks(400)
+    {
+        let mut data = String::new();
+        for &k in chunk {
+            let item = item(k);
+            let condition = format!("{item}:condition:ready:bench");
+            let req = format!("{condition}:requirement:1");
+            data.push_str(&format!(
+                "<{item}> <{NS}readyWhen> <{condition}> . \
+                 <{condition}> a <{NS}Condition>; <{NS}onItem> <{item}>; <{NS}requires> <{req}> . \
+                 <{req}> <{NS}partyPrincipal> <urn:bench:release-job>; \
+                    <http://www.w3.org/2000/01/rdf-schema#label> \"release job ran\" . "
+            ));
+        }
+        sink(
+            kernel,
+            "urn:iki:store:graph-update",
+            &[
+                ("graph", G),
+                (
+                    "content",
+                    &format!("INSERT DATA {{ GRAPH <{G}> {{ {data} }} }}"),
+                ),
+            ],
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn measure_next_with_ready_conditions() {
+    measure(true);
+}
+
 #[test]
 #[ignore]
 fn measure_next() {
+    measure(false);
+}
+
+fn measure(conditions: bool) {
     for n in [1000, 5000, 20000] {
-        let path = std::path::PathBuf::from(format!("target/next-bench-{n}"));
+        let path = std::path::PathBuf::from(format!("target/next-bench-{conditions}-{n}"));
         let _ = std::fs::remove_dir_all(&path);
         let store = ikigai_store::DurableStore::open(&path).unwrap();
         let kernel = kernel_over(store.clone());
         bulk(&kernel, n);
+        if conditions {
+            bulk_ready_conditions(&kernel, n);
+        }
         drop(kernel);
         let budget = ikigai_store::TimeBudget::new(std::time::Duration::from_secs(5))
             .with_ceiling(std::time::Duration::from_secs(5));
@@ -110,7 +156,14 @@ fn measure_next() {
                 );
                 let elapsed = start.elapsed();
                 let counts = metrics.lock().unwrap();
-                let breakdown = ["readiness", "multivalued", "mirror", "other"].map(|name| {
+                let breakdown = [
+                    "readiness",
+                    "multivalued",
+                    "mirror",
+                    "ready-condition",
+                    "other",
+                ]
+                .map(|name| {
                     (
                         name,
                         counts
@@ -226,6 +279,28 @@ fn original_query() -> String {
     let xsd = "http://www.w3.org/2001/XMLSchema#dateTime";
     format!("SELECT ?item ?kind ?number ?title ?status ?priority ?deferred ?holder ?created ?modified ?state ?expires ?awaiting WHERE {{ GRAPH <{G}> {{ ?item <{rdf}> <{NS}Item> ; <{NS}number> ?number ; <{dc}title> ?title ; <{NS}status> ?status . OPTIONAL {{ ?item <{dc}created> ?created }} OPTIONAL {{ ?item <{dc}modified> ?modified }} OPTIONAL {{ ?item <{rdf}> ?kind . FILTER(?kind != <{NS}Item>) }} OPTIONAL {{ ?item <{NS}priority> ?priority }} OPTIONAL {{ ?item <{NS}deferred> ?deferred }} OPTIONAL {{ ?item <{NS}claimedBy> ?holder }} OPTIONAL {{ ?item <{NS}state> ?state }} OPTIONAL {{ ?item <{NS}leaseExpires> ?expires }} OPTIONAL {{ ?item <{NS}awaiting> ?awaiting }} ?item <{NS}status> <{NS}open> . }} }} ORDER BY DESC(COALESCE(<{xsd}>(?modified), <{xsd}>(?created))) DESC(?number)")
 }
+
+#[test]
+fn one_ready_query_checks_all_open_conditions() {
+    let (kernel, metrics) = measured_kernel(ikigai_store::DurableStore::in_memory().unwrap());
+    bulk(&kernel, 100);
+    bulk_ready_conditions(&kernel, 100);
+    let next = source(&kernel, "urn:iki:ledger:next", &[]);
+    assert!(
+        next.matches("waiting on its ready condition").count() > 5,
+        "{next}"
+    );
+    assert_eq!(
+        metrics
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(kind, _)| *kind == "ready-condition")
+            .count(),
+        1
+    );
+}
+
 struct NoCache;
 impl ikigai_core::CachePolicy for NoCache {
     fn admit(&self, _: &ikigai_core::EntryFacts<'_>) -> bool {
@@ -326,6 +401,8 @@ impl ikigai_core::Endpoint for MeterEndpoint {
                     "readiness"
                 } else if query.starts_with("SELECT ?item ?o WHERE") {
                     "multivalued"
+                } else if query.contains("ledger:readyWhen") {
+                    "ready-condition"
                 } else if query.contains("?mirror") {
                     "mirror"
                 } else {
