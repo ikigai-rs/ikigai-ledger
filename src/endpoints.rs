@@ -4533,7 +4533,7 @@ impl AppendEndpoint {
                              from — when that is not when it is filed: a migration or an \
                              import. Stored as `ledger:raised` (an `xsd:date`) beside \
                              `dcterms:created`; \"oldest first\" orders by \
-                             `COALESCE(?raised, ?created)`. Absent means raised when filed.",
+                             `COALESCE(STR(?raised), STR(?created))`. Absent means raised when filed.",
                         )
                         .class(v::ext::XSD_DATE)
                         .optional(),
