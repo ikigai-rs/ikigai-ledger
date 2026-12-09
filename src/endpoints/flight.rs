@@ -1008,7 +1008,8 @@ impl Endpoint for DoctorEndpoint {
         let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
         let want = wanted_face(inv, &STATE_FACES)?;
         let lifecycle = self.lifecycles.for_ledger(client.ledger());
-        let now = now_ms(inv)?;
+        let clock = ReadClock::read(inv)?;
+        let now = clock.now;
         let awaiting_age =
             crate::claim::parse_lease(inv.optional_str("awaiting-age")?.unwrap_or("24h"))
                 .map_err(|error| match error {
@@ -1244,8 +1245,8 @@ impl Endpoint for DoctorEndpoint {
         };
 
         // ★ Cached under the store's write threads AND until the earliest running lease ends:
-        // that moment adds a `lease-expired` problem with nothing written, and reading the
-        // clock records no dependency. Hand-backs also expire the cache when their wait
+        // that moment adds a `lease-expired` problem with nothing written, and operational
+        // time records no dependency (ledger #4762). Hand-backs also expire the cache when their wait
         // exceeds awaiting-age, even if no lease is running.
         let next = client
             .select(&fill(NEXT_EXPIRY, &client, lifecycle, now)?)
@@ -1254,13 +1255,7 @@ impl Endpoint for DoctorEndpoint {
             .and_then(|row| row.get("next"))
             .and_then(|b| model::millis(&b.value));
         let next = next.into_iter().chain(awaiting_deadline).min();
-        let repr = match next {
-            None => repr.cacheable(),
-            Some(deadline) if deadline > now => {
-                repr.cacheable_until(ikigai_core::Time::from_millis(deadline))
-            }
-            Some(_) => repr,
-        };
+        let repr = clock.until(repr, next);
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)

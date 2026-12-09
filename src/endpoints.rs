@@ -923,6 +923,61 @@ pub(crate) fn now_ms(inv: &Invocation<'_>) -> Result<u64> {
     })
 }
 
+/// The instant a READ is answered as of, and whether that instant is pinned (ledger #4762).
+///
+/// ★ **A read never calls [`Invocation::now`].** Since ikigai-core 0.5.9 a live clock read
+/// makes the answer, and every composite built on it, uncacheable ("read the live clock" in
+/// `urn:kernel:uncached`), whatever the answer declares. `next`, `stalled`, `counts`, the
+/// doctor and a wait queue read the time only to judge leases, offers and the UTC day, and
+/// each answer changes by time alone only at an instant it can name. So, the ecosystem rule:
+///
+/// - inside a temporal corridor that pins time, the answer is computed at
+///   [`Invocation::pinned_now`], which the cache key covers, and is cacheable outright;
+/// - otherwise at [`Invocation::operational_now`], the clock the kernel judges expiry on, and
+///   the answer declares itself valid until the earliest instant time alone changes it
+///   ([`ReadClock::until`]).
+///
+/// An invocation with neither (one built by hand with only an attached clock) falls back to
+/// [`now_ms`]: the honest live read, uncached, and the same refusal when there is no clock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadClock {
+    /// Milliseconds since the epoch.
+    pub(crate) now: u64,
+    /// Read from a pinned corridor's instant, so the answer cannot change by time alone.
+    pub(crate) pinned: bool,
+}
+
+impl ReadClock {
+    pub(crate) fn read(inv: &Invocation<'_>) -> Result<Self> {
+        if let Some(then) = inv.pinned_now().filter(|_| inv.clock_pinned()) {
+            return Ok(Self {
+                now: then.as_millis(),
+                pinned: true,
+            });
+        }
+        let now = match inv.operational_now() {
+            Some(now) => now.as_millis(),
+            None => now_ms(inv)?,
+        };
+        Ok(Self { now, pinned: false })
+    }
+
+    /// Declare how long `repr` holds by time alone: until `deadline`, the earliest instant at
+    /// which time alone changes it (`None`: never). A deadline not after `now` leaves it
+    /// uncached. Under a pinned instant time does not move, so the answer is cacheable outright.
+    /// A write still cuts it through the golden threads the caller hangs it from.
+    pub(crate) fn until(&self, repr: Representation, deadline: Option<u64>) -> Representation {
+        match deadline {
+            _ if self.pinned => repr.cacheable(),
+            None => repr.cacheable(),
+            Some(deadline) if deadline > self.now => {
+                repr.cacheable_until(ikigai_core::Time::from_millis(deadline))
+            }
+            Some(_) => repr,
+        }
+    }
+}
+
 /// Crockford base32, lowercase: no `i`, `l`, `o` or `u`, so an id read aloud or retyped
 /// cannot turn into a different one.
 const CROCKFORD: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
@@ -8285,7 +8340,8 @@ impl Endpoint for NextEndpoint {
         let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
         let want = wanted_face(inv, &READ_FACES)?;
         let shape = listing_shape(inv, want)?;
-        let now = now_ms(inv)?;
+        let clock = ReadClock::read(inv)?;
+        let now = clock.now;
         let name = inv
             .optional_str("policy")?
             .unwrap_or_else(|| self.policies.default_name());
@@ -8332,7 +8388,7 @@ impl Endpoint for NextEndpoint {
         // ranked as usual for that waiter: `waiter=` names it, with this capability's principal.
         let offers = wait::standing_offers(&client, now).await?;
         let offer_ends =
-            wait::exclude_offered(&mut set, &offers, waiter, inv.capability.principal());
+            wait::exclude_offered(&mut set, &offers, waiter, inv.capability.principal(), now);
         // ★ After the ready set, like `labels=`: blocked, the cycle check and leverage have been
         // computed over the whole ledger, so these only choose which items are being asked about.
         // Before the horizons below, because an item this leaves out cannot change this answer.
@@ -8375,22 +8431,17 @@ impl Endpoint for NextEndpoint {
             _ => plain(selection.plain()),
         };
         // ★ Cached under the store's write threads AND until the policy's own horizon — the
-        // half a thread cannot carry. Reading the clock records no dependency, so a ranking
-        // that turns on `now` (leverage's age points) used to be served unchanged for as long
-        // as nothing was written: an idle ledger answered with the day it was first asked.
-        // The policy says until when its answer holds; `None` is "it does not read the
-        // clock", and an instant already past is "do not cache this at all".
+        // half a thread cannot carry. `now` is operational time (or a pinned corridor's
+        // instant), which records no dependency (ledger #4762), so a ranking that turns on
+        // `now` (leverage's age points) would be served unchanged for as long as nothing was
+        // written: an idle ledger answered with the day it was first asked. The policy says
+        // until when its answer holds; `None` is "it does not read the clock", and an instant
+        // already past is "do not cache this at all".
         //
         // ⚠ The Turtle face's `prov:generatedAtTime` is the moment the cached answer was
         // COMPUTED, which stays true of it: within the horizon the ranking is the one a fresh
         // computation would give, and the selection's IRI is a digest of what it says.
-        let repr = match valid_until {
-            None => repr.cacheable(),
-            Some(deadline) if deadline > now => {
-                repr.cacheable_until(ikigai_core::Time::from_millis(deadline))
-            }
-            Some(_) => repr,
-        };
+        let repr = clock.until(repr, valid_until);
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)

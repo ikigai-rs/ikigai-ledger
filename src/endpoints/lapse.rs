@@ -217,7 +217,8 @@ impl Endpoint for StalledEndpoint {
         }
         let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
         let want = wanted_face(inv, &LAPSE_FACES)?;
-        let now = now_ms(inv)?;
+        let clock = ReadClock::read(inv)?;
+        let now = clock.now;
         let ledger = client.ledger().clone();
         let found = stalled(&client, now).await?;
         let repr = if want == JSON {
@@ -259,13 +260,7 @@ impl Endpoint for StalledEndpoint {
         };
         // ★ Cached under the store's write threads AND until the earliest running lease ends:
         // that moment adds a stalled item with nothing written, as it does a doctor problem.
-        let repr = match next_lapse(&client, now).await? {
-            None => repr.cacheable(),
-            Some(deadline) if deadline > now => {
-                repr.cacheable_until(ikigai_core::Time::from_millis(deadline))
-            }
-            Some(_) => repr,
-        };
+        let repr = clock.until(repr, next_lapse(&client, now).await?);
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)

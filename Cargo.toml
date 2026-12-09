@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-ledger"
-version = "0.27.3"
+version = "0.27.5"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
@@ -33,6 +33,10 @@ description = "The work ledger for ikigai: NAMED ledgers — one named graph and
 # `ActionSpec::resend_window`) is what `idempotency-key=` is built on.
 # Core 0.4.3 provides the optional argument readers that distinguish absence from errors.
 # Core 0.5 cascade: 0.5.7 enables clean reuse by default.
+# 0.5.7 stays the true floor through ledger #4762: core 0.5.9 made a live `Invocation::now()`
+# read uncacheable, and `next`, `stalled`, `counts`, the doctor and a wait queue now read
+# `pinned_now`/`clock_pinned` or `operational_now` instead, all present in 0.5.7 (checked with
+# `cargo check --lib` against 0.5.7). The fix is NEEDED from 0.5.9 on, not REQUIRED by it.
 ikigai-core = "0.5.7"
 # The store's namespace, capability constants and term constructors, named rather than
 # copied: this crate declares `urn:cap:store:{read,write}:graph:*` on its own actions
