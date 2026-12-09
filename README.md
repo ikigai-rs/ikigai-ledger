@@ -376,11 +376,14 @@ $ sink urn:iki:ledger:close item=12
   close's check in proportion to its item and its parties: measured, 18 quads plus 10 for each
   item party of the store's copy bound (250,000 quads by default). But the check also lists the
   parties in its own text, about 934 bytes each, and a checked close holds the store's write
-  for longer than in proportion to its parties (0.9 s at 100, 2.7 s at 200, 18 s and more near
-  1,100). So the ledger bounds the check at 128 KiB by default: **a condition checks up to 120
+  for longer than in proportion to its parties (0.1 s at 100, 0.6 s at 200, 4 s to 6 s at 600, 7 s to 19 s
+  from 1,000). So the ledger bounds the check at 128 KiB by default: **a condition checks up to 120
   parties** (measured in a release build, `tests/close_condition_query_bound.rs`; a close at 120
   holds the write about half a second). `SpaceConfig::condition_query_bytes` raises it up to
-  the store's own limit of 1 MiB, about 1,100 parties, or lowers it. Past it the ledger answers
+  the store's own limit of 1 MiB, about 1,100 parties, or lowers it. ⚠ Past about 1,000 parties a raised bound meets the store's own query time
+  budget (5 s): the read of the check can be refused as the store's `OverBudget`, in the store's
+  words; an acknowledgment, which reads before it writes, then wrote nothing, while `met` and
+  the close landed (measured). Keep the default unless the store's budget is raised too. Past the bound the ledger answers
   in its own words, with nothing written: the item's detail says `close condition: cannot be
   checked, because …`, and the condition's faces, `met`, an acknowledgment and the close are
   refused, naming the bound in bytes. The ready condition (`when=ready`) is not in this release and is refused.

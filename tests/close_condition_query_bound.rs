@@ -458,16 +458,21 @@ fn add_party(kernel: &Kernel, parent: &str, n: usize) {
 }
 
 /// ★ **How long a checked close holds the store's write**, by parties, in a release build: the
-/// close is timed (and reopened) at each count of `TIMED`. What the default bound was chosen
-/// on. Measured 2026-12-09: 0.13 s at 25 parties, 0.28 s at 50, 0.94 s at 100, 2.7 s at 200,
-/// 8.0 s at 300, 5.5 s at 400 and 12.7 s at 600 (one run each, so noisy), and 18 s to 71 s from
-/// 1,000 on (`the_party_ceiling_at_the_store_limit`).
+/// close is timed (and reopened) at each count of `TIMED`, at the store's own limit as the bound
+/// (the default bound refuses a close past about 120 parties). What the default bound was chosen
+/// on. Measured 2026-12-09, one run each, so noisy: 0.03 s at 25 parties, 0.07 s at 50, 0.12 s
+/// at 100, 0.6 s at 200, 1.6 s at 300, 2.1 s at 400 and 4.4 s at 600 (the hub measured 6.1 s at
+/// 600), and 7 s to 19 s from 1,000 on (`the_party_ceiling_at_the_store_limit`).
 /// `cargo test --release --test close_condition_query_bound -- --ignored --nocapture`.
 #[test]
 #[ignore = "builds 600 parties; run it in a release build"]
 fn the_close_hold_by_parties() {
     const TIMED: [usize; 7] = [25, 50, 100, 200, 300, 400, 600];
-    let kernel = kernel_with(DurableStore::in_memory().unwrap(), None);
+    // The store's own limit: the default bound refuses a close past about 120 parties.
+    let kernel = kernel_with(
+        DurableStore::in_memory().unwrap(),
+        Some(ikigai_store::limits::MAX_SPARQL_BYTES),
+    );
     let parent = governed(&kernel, 0);
     for n in 1..=TIMED[TIMED.len() - 1] {
         add_party(&kernel, &parent, n);
@@ -481,5 +486,45 @@ fn the_close_hold_by_parties() {
         eprintln!("{n} parties, a check of {bytes} bytes: the close {closed:?} in {held:?}");
         closed.expect("a close under the ceiling");
         sink(&kernel, "urn:iki:ledger:reopen", &[("item", &parent)]);
+    }
+}
+
+/// ★ **An acknowledgment at the store's limit**, by parties: each is timed with `met`, and
+/// whether the ledger wrote it before the store's time budget refused the read after it
+/// (the quads before and after).
+/// `cargo test --release --test close_condition_query_bound the_acknowledgment_at_the_store_limit -- --ignored --nocapture`.
+#[test]
+#[ignore = "builds about 1,100 parties; run it in a release build"]
+fn the_acknowledgment_at_the_store_limit() {
+    let kernel = kernel_with(
+        DurableStore::in_memory().unwrap(),
+        Some(ikigai_store::limits::MAX_SPARQL_BYTES),
+    );
+    let parent = governed(&kernel, 0);
+    let met_iri = format!("{}:use:close:met", condition_iri(&parent));
+    for n in 1..=1_100 {
+        add_party(&kernel, &parent, n);
+        if n < 1_000 || n % 10 != 0 {
+            continue;
+        }
+        let started = std::time::Instant::now();
+        let met = try_verb(&kernel, Verb::Exists, &met_iri, &[]);
+        let met_took = started.elapsed();
+        let quads = count_quads(&kernel);
+        let started = std::time::Instant::now();
+        let acked = try_as(
+            &kernel,
+            &owner(),
+            Verb::Sink,
+            ACK,
+            &[("item", &parent), ("requirement", "2"), ("evidence", RUN)],
+        );
+        eprintln!(
+            "{n} parties: met {met:?} in {met_took:?}; the acknowledgment {:?} in {:?}, quads {} -> {}",
+            acked.as_ref().map(|_| "landed").map_err(|e| format!("{e:?}")),
+            started.elapsed(),
+            quads.replace('\n', ""),
+            count_quads(&kernel).replace('\n', "")
+        );
     }
 }

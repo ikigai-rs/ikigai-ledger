@@ -383,13 +383,16 @@ the doctor's checks are kept, and test it against the Rust evaluation it is buil
   `MAX_SPARQL_BYTES` (1,048,576) before parsing it: measured in a release build
   (`the_party_ceiling_at_the_store_limit`, `tests/close_condition_query_bound.rs`), a close and
   `met` land with 1,100 parties and are refused at 1,110. And a checked close holds the store's
-  write for longer than in proportion to its parties: 0.9 s at 100, 2.7 s at 200, 12.7 s at 600,
-  and 18 s to 71 s from 1,000 on (`the_close_hold_by_parties`). So the ledger bounds the check
+  write for longer than in proportion to its parties: 0.12 s at 100, 0.6 s at 200, 4.4 s at 600 (the hub measured 6.1 s),
+  and 7 s to 19 s from 1,000 on (`the_close_hold_by_parties`). So the ledger bounds the check
   itself, at 128 KiB by default (`condition::DEFAULT_QUERY_BYTES`): **a condition checks up to
   120 parties** (refused at 121, `the_party_ceiling_at_the_default_bound`), and a close at that
   holds the write for about half a second. A host may raise the bound with
   `SpaceConfig::condition_query_bytes`, up to the store's limit (about 1,100 parties), knowing
-  every writer waits. The ledger measures each check's text before sending it, and a close also
+  every writer waits, and that past about 1,000 parties a raised bound meets the store's own
+  query time budget (5 s): the read of `missing.rq` can be refused as the store's `OverBudget`,
+  in the store's words. An acknowledgment reads the check before it writes, so one so refused
+  wrote nothing; `met` and the close land (`the_acknowledgment_at_the_store_limit`). The ledger measures each check's text before sending it, and a close also
   its whole update against the store's limit: past either, the item's detail says `close condition: cannot be checked,
   because the 121 items linked to it and their records are more than one check holds within
   this host's bound of 131072 bytes of SPARQL; see …`, and the condition's faces, `met`, an

@@ -486,8 +486,17 @@ impl SpaceConfig {
     /// with more parties than fit is answered in the ledger's own sentence: its detail says the
     /// condition cannot be checked, and a close, `met`, the condition's faces and an
     /// acknowledgment are refused. ⚠ A checked close holds the store's write for longer than in
-    /// proportion to its parties (about 1 s at 100, 3 s at 200, 18 s and more near 1,100):
-    /// raise it knowing that every writer waits.
+    /// proportion to its parties (0.1 s at 100, 0.6 s at 200, 4 s to 6 s at 600, 7 s to 19 s from
+    /// 1,000): raise it knowing that every writer waits. ⚠ And past about 1,000 parties a raised
+    /// bound meets the store's own query time budget (5 s by default): the read of the check
+    /// (`missing.rq`, the second of its two queries) can run past it, and the store's
+    /// `OverBudget` is then the answer, in the store's words. An acknowledgment reads the check
+    /// before it writes, so one so refused wrote nothing (measured: it was refused at 1,030,
+    /// 1,070, 1,080, 1,090 and 1,100 parties and landed between, with `met` and the close
+    /// landing throughout), and the read after its write, which the code makes the same way, could meet
+    /// the budget too: the acknowledgment would then stand and the error follow it (not seen in
+    /// the measurement). Keep the bound at the default unless
+    /// the host also raises the store's query budget.
     pub fn condition_query_bytes(mut self, bytes: usize) -> Self {
         self.condition_query_bytes = bytes.min(crate::condition::MOST_QUERY_BYTES);
         self
