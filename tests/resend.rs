@@ -15,7 +15,8 @@ fn only_writes_with_replay_identity_declare_safe_resends() {
             .replace("{id}", "1")
             .replace("{name}", "kata-flight")
             .replace("{value}", "filed")
-            .replace("{holder}", "worker");
+            .replace("{holder}", "worker")
+            .replace("{use}", "close");
         let Resolution::Hit(resolved) = space.resolve(
             &Request::new(Verb::Meta, Iri::parse(iri).unwrap()),
             &Scope::empty(),

@@ -137,6 +137,24 @@ fn read_script() -> Vec<(&'static str, Verb, String)> {
         ("ledger-stalled", Verb::Source, at("stalled")),
         ("ledger-wait", Verb::Source, at("wait:item:1")),
         ("ledger-claim", Verb::Source, at("claim")),
+        // A close condition (ledger #4825): read under the read row, on an item without one.
+        ("ledger-condition", Verb::Source, at("item:1:condition")),
+        (
+            "ledger-condition-met",
+            Verb::Exists,
+            at("item:1:condition:use:close:met"),
+        ),
+        // An evidence kind is host configuration, read under any `read:*`.
+        (
+            "ledger-evidence-kind",
+            Verb::Source,
+            "urn:iki:ledger:evidence-kind:name:github-pull".to_string(),
+        ),
+        (
+            "ledger-evidence-kind",
+            Verb::Exists,
+            "urn:iki:ledger:evidence-kind:name:github-pull".to_string(),
+        ),
         (
             "ledger-ledgers",
             Verb::Source,
@@ -167,7 +185,21 @@ fn read_script() -> Vec<(&'static str, Verb, String)> {
 
 /// A kernel with two items filed in [`LEDGER`] (as root: filing is not what is under test).
 fn seeded() -> ikigai_core::Kernel {
-    let kernel = kernel();
+    // The host registers the shipped evidence kinds (ledger #4825), so a kind can be read.
+    let space = ikigai_core::Fallback::new(vec![
+        std::sync::Arc::new(ikigai_store::space(
+            ikigai_store::DurableStore::in_memory().expect("an in-memory store"),
+        )) as std::sync::Arc<dyn Space>,
+        std::sync::Arc::new(ikigai_ledger::space_with(
+            ikigai_ledger::SpaceConfig::default()
+                .evidence_kinds(ikigai_ledger::condition::shipped_evidence_kinds()),
+        )) as std::sync::Arc<dyn Space>,
+    ]);
+    let kernel = ikigai_core::Kernel::with_meta_renderer(
+        std::sync::Arc::new(space),
+        std::sync::Arc::new(ikigai_vocab::TurtleRenderer),
+    )
+    .with_clock(std::sync::Arc::new(TickingClock::default()));
     let append = format!("urn:iki:ledger:{LEDGER}:append");
     sink(&kernel, &append, &[("content", "The first item")]);
     sink(&kernel, &append, &[("content", "The second item")]);
