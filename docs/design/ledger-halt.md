@@ -5,9 +5,8 @@ implemented, and nothing is built until the maintainer approves the recommendati
 
 ## Decisions for the owner
 
-The recommendation is decision 1. Decisions 2 to 27 are choices this note makes by itself, and
-each is stated here so it can be changed before anything is built. Each carries a
-recommendation and the alternative the owner can choose instead.
+The recommendation is decision 1. Decisions 2 to 27 record choices for the build, including
+those already settled by the run note or the close-condition release.
 
 1. **Build the whole-ledger halt as described, with no scoped halt.** Recommended. See
    "Recommendation". The alternative builds it with a halt scoped to a label as well; it costs
@@ -15,7 +14,7 @@ recommendation and the alternative the owner can choose instead.
    "Narrower halts" sets out.
 2. **A halt needs a principal.** Recommended: the Sink and the Delete are refused
    (`Denied`, naming the missing principal) when the capability carries none. Root and a host
-   with no principals carry none, and then nobody is recorded (`src/attribution.rs:120-123`).
+   with no principals carry none, and then nobody is recorded ([`src/attribution.rs:120-123`][attribution-l120-l123]).
    Of the two sibling notes, ikigai-ledger PR 171 requires a principal for a run's writes, and
    ikigai-ledger PR 172 requires one only for an acknowledgment. The alternative records
    `nobody recorded` and lets root halt.
@@ -27,11 +26,8 @@ recommendation and the alternative the owner can choose instead.
    and it puts the halt where anyone with `write:` can edit, close or relabel it, which is the
    convention this item set out to replace.
 4. **A halt refuses first claims, takeovers, the dispatcher's override, and a join that would
-   claim.** Recommended. ikigai-ledger PR 171's drain allows takeovers and the override; this
-   note refuses them, because a halt is the stop of everything. See "Agreement with the
-   sibling notes". The alternative refuses first claims only, as the drain does; it costs a
-   halt its meaning for a lease that runs out during it, since any lane could then take the
-   item over and start work the operator meant to stop.
+   claim.** Settled in [the run note](run.md).
+   A run's drain allows takeovers and the override only while the ledger is not halted.
 5. **Clearing is under the same grant as setting.** Recommended: one `halt:{ledger}`. The
    alternative is a second grant for clearing, so that, say, an on-call person may halt but
    only a lead may clear; it costs a second `Need`, a second family and a second row on
@@ -61,8 +57,8 @@ recommendation and the alternative the owner can choose instead.
     before every clear, and a person typing a clear in a hurry must first look up the number.
 11. **The reason and the principal are shown to every reader of the ledger and in every
     refusal.** Recommended. `urn:iki:ledger:ledgers` lists only the ledgers the caller may
-    read (`README.md:313`, and its JSON row "filtered by the same read grants" at
-    `README.md:955`), so its `halted` flag shows a halt only to a reader of that ledger. The
+    read ([`README.md:313`][README-l313], and its JSON row "filtered by the same read grants" at
+    [`README.md:955`][README-l955]), so its `halted` flag shows a halt only to a reader of that ledger. The
     alternative shows only "halted" and keeps the reason and principal to the `halt` source.
 12. **What in gonk carries `halt:`.** gonk's ledger authority (ikigai-gonk `src/grants.rs`
     at `387eab7`) is a chain, read, worker, write, delete, purge, with audit beside it. Not
@@ -93,7 +89,7 @@ recommendation and the alternative the owner can choose instead.
     while its last answer was halted. The alternative, parking on the transition feed, needs a
     feed entry that names no item (open question 2).
 17. **What a peer over a mount or a layer sees.** One process owns a store, and a second
-    reaches it "over the wire (IPC, QUIC, mount-over-wire)" (`README.md:220-223`). That a
+    reaches it "over the wire (IPC, QUIC, mount-over-wire)" ([`README.md:220-223`][README-l220-l223]). That a
     mount forwards each request to the owning host, which then enforces the halt, is
     **unverified**: no test in this crate pins it, and no test here opens a mount
     (`grep -rn mount tests/` finds none). Recommended: the test that claims through a mount on
@@ -105,11 +101,9 @@ recommendation and the alternative the owner can choose instead.
     mount as path 1 treats the layer mirror (the mounting host reads the halt itself). A layer
     mirror does not read `next`: see path 1 and decision 23. A peer on an older host sees
     `NotFound` for `halt`.
-18. **The version.** Recommended: a **patch** (0.27.5 or later), not a minor release. The
-    change is additive, and 0.26.4 shipped `wait`, `offers` and `transition` as three reserved
-    names in a patch (`CHANGELOG.md:24-28`). gonk pins `"0.27.2"`, a ceiling below 0.28.0, so a
-    minor release would also lock gonk out until it re-pins. The alternative is a minor,
-    0.28.0: see decision 24, where the sibling note and the ledger's own history disagree.
+18. **The version.** Recommended: a **patch**, starting with 0.27.7, the next patch after
+    0.27.6. The halt is additive apart from reserving its name. Decision 24 records the
+    precedent for reserving a ledger name in a patch.
 19. **One spelling for "proceed anyway, recorded".** ikigai-ledger PR 171 uses `force=true`
     and ikigai-ledger PR 172's family uses `override=<reason>`. Recommended: this note has no
     bypass, and the three notes agree on one spelling, `override=<reason>`, for the cases that
@@ -122,7 +116,7 @@ recommendation and the alternative the owner can choose instead.
     (ikigai-ledger PR 171 asks the same of its clause). The alternative is to build first
     and measure in the pull request.
 22. **A person's deliberate hold.** A claim can be of kind `person`, "a person deliberately
-    holding an item" (`ClaimKind::Person`, `src/claim.rs:50-51`). Recommended: a new person
+    holding an item" (`ClaimKind::Person`, [`src/claim.rs:50-51`][claim-l50-l51]). Recommended: a new person
     hold is refused during a halt like any new claim, and one already held runs on like any
     held claim. A halt is a stop of everything new, and an operator who needs to hold an item
     clears the halt or works without a claim (see "Open questions"). The alternative lets a
@@ -136,31 +130,18 @@ recommendation and the alternative the owner can choose instead.
     the ledger refuses as halted show on the Dashboard as an unclaimed take, by name
     (tests 39 and 40). The
     alternative accepts the gap and states it in gonk's upgrade notes.
-24. **Patch or minor.** ikigai-ledger PR 172 reads a newly reserved name as a possible minor,
-    0.28.0, "not decided here". This crate once called a reserved name a minor (0.9.0, "A
-    minor, because it adds a resource and reserves a ledger name", `README.md:3433`), and later
-    shipped three in the 0.26.4 patch. Recommended: a patch, as decision 18 says, and the two
-    notes agree on one rule before either is built. The alternative is 0.28.0 for both, with
-    gonk re-pinned in the same arc.
-25. **A host whose store holds a ledger named `halt`.** Today nothing checks at startup: when
-    `wait` and `offers` were reserved, such a ledger simply "becomes unreachable through the
-    short forms on upgrade" (`README.md:1867-1869`). ikigai-ledger PR 172 proposes that a
-    host refuse to start on a store holding a ledger with a reserved name. Recommended: adopt
-    ikigai-ledger PR 172's rule for `halt`, so a host refuses to start and names the ledger, because a
-    silently unreachable ledger is worse than a host that says why it did not start. The
-    alternative is today's behavior, silent unreachability, with a log line.
-26. **Moving a ledger named `halt` out of the way.** There is no rename: a ledger has "no
-    create and no destroy" (`README.md:311-312`), and the CHANGELOG says only "Rename such a
-    ledger before upgrading" (`CHANGELOG.md:25`) without a tool to do it. No tool moves a
-    ledger today. Its items can only be re-filed one by one under a new ledger name: `append`
-    is the one resource that files an item (`README.md:237`), `key=` keeps a re-run from
-    filing twice (`README.md:385-387`), and the number comes from the new ledger's own counter
-    (`README.md:366-371`), so each item gets a new number and links to the old ones point at an
-    unreachable ledger. The history Sink for an enrolled importer only adds past events to one
-    item (`README.md:266`); it files nothing. Recommended: since decision 21 checks the live
-    hosts first, the build ships no rename tool and refuses to start (decision 25) if a `halt`
-    ledger is found; a rename tool, if one is ever needed, is its own item. The alternative builds a rename before reserving
-    the name.
+24. **Patch or minor.** Settled by ledger #4825: 0.27.6 reserved `acknowledgment` in a
+    patch. The halt follows that precedent (decision 18).
+25. **A host whose store holds a ledger named `halt`.** Add `halt` to the crate's reserved
+    names beside `acknowledgment`, and to the names that [`condition::preflight`][preflight]
+    refuses. The hosts' build items call preflight at boot, before serving. A refusal names
+    the ledger and the remedy instead of silently leaving the ledger unreachable.
+26. **Moving a ledger named `halt` out of the way.** Use the shipped
+    [`ikigai_ledger::condition::RENAME_LEDGER_UPDATE`][rename] before upgrading, as the
+    [0.27.6 release notes][release-notes] describe. Run it through `urn:iki:store:update`
+    under root on the old release, against a backup. It rewrites the ledger's name-bearing
+    IRIs across graphs and moves the ledger graph, graveyard and session graph. Literals
+    such as stored display strings are not rewritten. No new rename tool is needed.
 27. **The bypass.** Recommended: no bypass (see "Open questions"). The alternative is
     `override=<reason>` (decision 19), recorded on the claim event, under both `halt:` and
     `claim:`.
@@ -168,13 +149,14 @@ recommendation and the alternative the owner can choose instead.
 ## The claim, checked
 
 Operators who run several unattended agents against one ledger need to stop them all at once.
-Today each lane has to follow a convention, and the ledger itself enforces nothing. On `main`
-(`fc3daa4`, 0.27.4) this holds:
+Today each lane has to follow a convention, and the ledger itself enforces no halt. The
+premise still holds at [0.27.6][release]. Historical ledger citations are pinned to 0.27.4 (`fc3daa4`)
+unless a newer release is named.
 
 - **The ledger has no halt.** `src/` has no halt, pause or freeze state. The guarded update that
-  takes a claim (`claim_update` in `src/endpoints.rs`) checks four things: the item is open, the
+  takes a claim (`claim_update` in [`src/endpoints.rs`][released-endpoints]) checks four things: the item is open, the
   epoch fence, the holder, and the claim queue's offer clause (`wait::claim_clause`). It never
-  checks the ledger. `next` (`src/select.rs`) leaves an item out only for reasons the item
+  checks the ledger. `next` ([`src/select.rs`][released-select]) leaves an item out only for reasons the item
   itself carries: claimed, lease expired, awaiting the dispatcher, offered, deferred, or blocked.
 - **The stop the starter has is local.** `ikigai-gonk-starter`'s `tools/worker.py` (at
   `a88a3c2`) stops a loop between items when its own stop file exists, or the stop file shared
@@ -266,7 +248,7 @@ what the agents and the Dashboard show. The sink needs `halt:{ledger}`.
     characters after the trim), and a longer one is `InvalidArgument` with nothing cleared.
 - **Who is recorded on a clear depends on the capability.** `Attribution::committer` records
   the committer only when the capability carries a principal, and nobody when it does not
-  (`src/attribution.rs:120-123`). Root, and any host that mints no principals, carries none.
+  ([`src/attribution.rs:120-123`][attribution-l120-l123]). Root, and any host that mints no principals, carries none.
   Then the event has no committer and no author, and its plain line says `by nobody recorded`
   rather than naming someone. A halt with no record of who set it is the failure the item set
   out to fix, so **decision 2** puts "a halt needs a principal" to the owner. Of the sibling
@@ -343,11 +325,13 @@ When there are none, it says so in a sentence: `acme has no recorded halts`.
   `summaries`, `link-in`, `delete`, `purge`). No existing family is a prefix of `halt:` either,
   except `urn:cap:ledger:*`. That is not "root's": it is the floor that `claim`, `comment`,
   `close`, `reopen` and `item:{id}:about` declare, which any ledger grant satisfies
-  (`src/endpoints.rs:208-215`). `halt:` declares its own floor, `urn:cap:ledger:halt:*`, so
+  ([`src/endpoints.rs:208-215`][endpoints-l208-l215]). `halt:` declares its own floor, `urn:cap:ledger:halt:*`, so
   it is never covered by that one.
-- gonk has no "operator grant" for a ledger. Its ledger authority is a ladder: read, audit,
-  worker, write, delete, purge (ikigai-gonk `src/grants.rs:41-63` at `387eab7`), and it is
-  cumulative. What carries `halt:{ledger}` is **decision 12**. The published worker grant must not carry it.
+- gonk has no "operator grant" for a ledger. Its ledger authority runs from read through
+  worker, write, delete and purge, with audit beside that ladder. Worker includes Read,
+  not Audit, and Delete does not include Audit either (ikigai-gonk [`src/grants.rs:27-62`][grants-l27-l62]
+  at `387eab7`). What carries `halt:{ledger}` is **decision 12**. The published worker
+  grant must not carry it.
 
 The halt write goes through the store's narrow graph-update door on the ledger's graph, so
 the caller also needs the store write grant it already needs for any ledger write.
@@ -368,7 +352,7 @@ anyone else.
 | `sink …:wait:item:{id}` on a held item (join or renew a place) | Allowed. A place grants no authority. |
 | `sink …:claim renew=true` | Allowed, including an expired lease that is still held |
 | `delete …:claim`, hand-back comment, fenced writes with `epoch=` | Allowed |
-| `append`, `comment`, `close`, `reopen`, `label`, `link`, `defer`, edits | Allowed. A halt stops taking work, not writing to the ledger. |
+| `append`, `comment`, `acknowledgment`, `close`, `reopen`, `label`, `link`, `defer`, edits | Allowed. A halt stops taking work, not writing to the ledger. The acknowledgment Sink (0.27.6) writes a comment of its own kind. |
 | `lapse`, `stalled`, the doctor | Unchanged. A lease that runs out during a halt is lapsed and reported as usual. After the clear, it is taken over as usual. |
 
 ### The refusal
@@ -397,11 +381,11 @@ Like the offer clause, the halt check has a cheap half and a binding half:
 2. **The binding half.** `claim_update`'s `WHERE` gains one clause,
    `FILTER NOT EXISTS { <{ledger}:halt> ledger:haltedSince ?h }`, beside the closed and offer
    clauses. `claim_update` also serves renewals and a holder's plain re-claim
-   (`src/endpoints.rs:6458`, `:6465`, `:6881`), so the clause is **not** unconditional. It
+   ([`src/endpoints.rs:6458`][endpoints-l6458], [`src/endpoints.rs:6465`][endpoints-l6465], [`src/endpoints.rs:6881`][endpoints-l6881]), so the clause is **not** unconditional. It
    follows the guard:
    - `Guard::ExpiredFrom` (a takeover, a new epoch): the clause applies.
    - `Guard::FreeOrMine` (a plain claim): the clause applies only when the item has no
-     holder. A holder's plain re-claim, which renews today (`README.md:1659`), carries the
+     holder. A holder's plain re-claim, which renews today ([`README.md:1659`][README-l1659]), carries the
      clause as `FILTER(NOT EXISTS { halt } || EXISTS { <item> ledger:claimedBy <holder> })`
      and is allowed. Path 2 in "Paths a halt does not cover by itself" says so.
    - `Guard::Mine` (`renew=true`): no clause. It cannot take a free item.
@@ -444,15 +428,15 @@ because "the ledger is halted" is an answer, not an error. A lane that treats a 
 - **Cost.** The selection reads one more triple. The readiness work of ledger #4761 is not
   touched. While halted, the ranking step can be skipped, but the ready set is still
   computed, and then **every ready item moves into `excluded`**. `limit` is applied after
-  ranking and does not bound `excluded` (`src/select.rs:447`), and the JSON face renders each
-  excluded item whole (`src/select.rs:207-209`). A halted answer on a ledger with 2,000 ready
+  ranking and does not bound `excluded` ([`src/select.rs:447`][select-l447]), and the JSON face renders each
+  excluded item whole ([`src/select.rs:207-209`][select-l207-l209]). A halted answer on a ledger with 2,000 ready
   items is as large as 2,000 whole items, on every poll of every lane. That is the cost.
   **Decision 8** offers the alternative: while halted, `excluded` carries a count for
   `halted` and the items excluded for their own reasons, not one entry per ready item.
 
 `items`, `count`, `stalled` and the item lines do not change. A halt is a ledger fact, not an
 item fact. `ledgers` gains `halted: true` on a halted ledger's summary, for the tools that do
-read it. It lists only the ledgers the caller may read (`README.md:313`, `:955`), so the
+read it. It lists only the ledgers the caller may read ([`README.md:313`][README-l313], [`README.md:955`][README-l955]), so the
 flag reaches only readers of that ledger (decision 11).
 
 ### The claim queue
@@ -485,12 +469,12 @@ work some other way. Each says what it does under a halt, and the test that pins
 | # | Path | Under a halt | Test |
 |---|---|---|---|
 | 1 | gonk's layer mirror offers every open, unclaimed item to its peers without reading `next`, and "never reverses a take" (ikigai-gonk `src/mirror.rs` header at `387eab7`) | **Not covered.** A peer takes the offer, the mirror's claim is refused by the ledger, and the peer works an item the ledger refused to claim. The ledger cannot fix it. gonk's build item makes the mirror read the halt and offer nothing while halted; an offer already pending is decision 23 | gonk: `the_mirror_offers_nothing_while_halted`. Here: `a_claim_from_a_mirror_is_refused_while_halted` |
-| 2 | A holder's plain re-claim with no `renew=true` renews today (`README.md:1659`) | **Allowed.** It takes nothing new. The clause on `Guard::FreeOrMine` applies only to a free item (see "Enforced by the guard") | `a_plain_reclaim_by_the_holder_renews_while_halted` |
-| 3 | A join: any `Conflict` from the inner claim falls through and takes a place (`src/endpoints/wait.rs:1019-1028`), the opposite of "no place is taken" | **Refused, and no place taken.** The join reads the halt first. If the inner claim's `Conflict` is the halt's, the join returns it and does not fall through | `a_join_during_a_halt_takes_no_place` |
-| 4 | `settle` runs not only from the release and the `offers` sweep (`src/endpoints/wait.rs:1419`): a join calls it (`:963`) and appends `settle_ops` to its batch (`:1136`), a leave appends `settle_ops` to its own batch (`:1270`), the claim calls it before its guard (`src/endpoints.rs:6861`), and the release appends `settle_ops` to its own update ("The offer, in the release's own update", `src/endpoints.rs:7136-7139`). A leave during a halt can write an offer, which then runs out, and after the clear the head is removed: the harm "The claim queue" set out to prevent | **`settle` makes and passes no offer while halted.** It carries the same `FILTER NOT EXISTS` clause as the release | `a_leave_during_a_halt_writes_no_offer` (then clear, and the head is still first) |
-| 5 | `Queue::effective` synthesizes an offer on any free item with waiters (`src/endpoints/wait.rs:499-521`), so `next` and the queue's read show `why: "offered"` during a halt, against "withdrawn" | **`effective` returns none while halted**, so the item shows as halted, not offered | `a_halted_ledger_shows_no_offer`, on `next` and on the queue's read |
-| 6 | gonk's kata sync sinks `claim` (`src/kata.rs:635`): a `Conflict` fails its run | **Not covered.** gonk's build item makes the sync read the halt and pause, and not fail. The refusal's first words are stable (`{ledger} is halted (halt {n}`) so a sink can tell it from a lost race | gonk: `kata_sync_pauses_on_a_halt` |
-| 7 | The lifecycle state compare-and-set (`…:item:{id}:state`, under `write:`) moves an item in flight with no claim | **Allowed, stated.** The move is under `write:` (`README.md:2580`) and takes no claim: an in-flight item with no claim is a state the doctor reports as abandoned (`src/lifecycle.rs:76-78`). **Decision 20:** refuse a move into a state that starts work. Recommended: no, and say so | `a_state_move_is_allowed_while_halted` |
+| 2 | A holder's plain re-claim with no `renew=true` renews today ([`README.md:1659`][README-l1659]) | **Allowed.** It takes nothing new. The clause on `Guard::FreeOrMine` applies only to a free item (see "Enforced by the guard") | `a_plain_reclaim_by_the_holder_renews_while_halted` |
+| 3 | A join: any `Conflict` from the inner claim falls through and takes a place ([`src/endpoints/wait.rs:1019-1028`][wait-l1019-l1028]), the opposite of "no place is taken" | **Refused, and no place taken.** The join reads the halt first. If the inner claim's `Conflict` is the halt's, the join returns it and does not fall through | `a_join_during_a_halt_takes_no_place` |
+| 4 | `settle` runs not only from the release and the `offers` sweep ([`src/endpoints/wait.rs:1419`][wait-l1419]): a join calls it ([`src/endpoints/wait.rs:963`][wait-l963]) and appends `settle_ops` to its batch ([`src/endpoints/wait.rs:1136`][wait-l1136]), a leave appends `settle_ops` to its own batch ([`src/endpoints/wait.rs:1270`][wait-l1270]), the claim calls it before its guard ([`src/endpoints.rs:6861`][endpoints-l6861]), and the release appends `settle_ops` to its own update ("The offer, in the release's own update", [`src/endpoints.rs:7136-7139`][endpoints-l7136-l7139]). A leave during a halt can write an offer, which then runs out, and after the clear the head is removed: the harm "The claim queue" set out to prevent | **`settle` makes and passes no offer while halted.** It carries the same `FILTER NOT EXISTS` clause as the release | `a_leave_during_a_halt_writes_no_offer` (then clear, and the head is still first) |
+| 5 | `Queue::effective` synthesizes an offer on any free item with waiters ([`src/endpoints/wait.rs:499-521`][wait-l499-l521]), so `next` and the queue's read show `why: "offered"` during a halt, against "withdrawn" | **`effective` returns none while halted**, so the item shows as halted, not offered | `a_halted_ledger_shows_no_offer`, on `next` and on the queue's read |
+| 6 | gonk's kata sync sinks `claim` ([`src/kata.rs:635`][kata-l635]): a `Conflict` fails its run | **Not covered.** gonk's build item makes the sync read the halt and pause, and not fail. The refusal's first words are stable (`{ledger} is halted (halt {n}`) so a sink can tell it from a lost race | gonk: `kata_sync_pauses_on_a_halt` |
+| 7 | The lifecycle state compare-and-set (`…:item:{id}:state`, under `write:`) moves an item in flight with no claim | **Allowed, stated.** The move is under `write:` ([`README.md:2580`][README-l2580]) and takes no claim: an in-flight item with no claim is a state the doctor reports as abandoned ([`src/lifecycle.rs:76-78`][lifecycle-l76-l78]). **Decision 20:** refuse a move into a state that starts work. Recommended: no, and say so | `a_state_move_is_allowed_while_halted` |
 
 Four more facts, each in one sentence:
 
@@ -498,22 +482,21 @@ Four more facts, each in one sentence:
 - A claim that commits before the halt stands, and its holder renews and hands back.
 - `next waiter=` answers the same halted answer: nothing is ready, and the halt's line first.
 - The store token every worker holds is raw quad authority where the store's door is open
-  (`README.md:2774-2783`), so the `halt:` grant outranks the agents only behind a door rule,
+  ([`README.md:2774-2783`][README-l2774-l2783]), so the `halt:` grant outranks the agents only behind a door rule,
   such as gonk's.
 
 ## Agreement with the sibling notes
 
-- **ikigai-ledger PR 171 (a run as a resource).** Its drain allows takeovers and the dispatcher's override;
-  this note refuses them while halted (decision 4). The two differ on purpose: a drain is
-  the orderly stop of one run, a halt is the stop of everything. Its text says "the halt
-  refuses first claims". It needs to say "first claims, takeovers, the override and joins that
-  claim". It composes the halt into `run:id:{id}`; that reads this note's halt source.
-- **ikigai-ledger PR 172 (a declared close condition).** No guard collision: it adds a condition to close
-  and to readiness. Its readiness reads and the halted `next` meet in one place, the exclusion
-  list: a halted answer keeps the reasons the readiness work gives.
-- **The three spellings** (decision 19), **the two pre-checks** (decision 21), and **patch or
-  minor** and **startup with a reserved name** (decisions 24 and 25), where this note and
-  ikigai-ledger PR 172 do not yet agree.
+- **[A run as a resource](run.md).** The merged note records the halt rule as decided
+  (decision 4). Both notes refuse a first claim, a takeover, the dispatcher's override and
+  a join that claims at once. A drain's allowances apply only when the ledger is not halted.
+  The run composes the halt into `run:id:{id}` by reading this note's halt source.
+- **[A declared close condition](close-condition.md).** No guard collision. The condition
+  checks closes. The proposed readiness work and halted `next` meet in the exclusion list,
+  where a halted answer keeps the reasons the readiness work gives. The shipped condition
+  also sets the precedent for a patch and for startup preflight (decisions 24 and 25).
+- **Still to coordinate.** The spelling of recorded overrides (decision 19) and the pre-build
+  checks (decision 21).
 
 ## Narrower halts: by label, or by worker group
 
@@ -550,7 +533,7 @@ These belong to their repositories. This note says what the ledger gives them.
 
 - **The Ledgers tab.** A halted ledger's chart has a sentence above it, read from the
   halt source for each ledger the Dashboard shows. The Dashboard does not read `ledgers`: its
-  list comes from its config and scopes (`src/web.rs:717-742` in ikigai-gonk), and it reads
+  list comes from its config and scopes ([`src/web.rs:717-742`][web-l717-l742] in ikigai-gonk), and it reads
   `counts`. So the flag on `ledgers` serves other readers, and the Dashboard adds one cheap,
   cacheable halt read per shown ledger:
   `acme is halted since 17:45 UTC by ops: rotating the deploy key. No agent takes new work; 2
@@ -563,7 +546,7 @@ These belong to their repositories. This note says what the ledger gives them.
   only to a grant that holds it, and refused with `403` otherwise (`Tab::capability`).
 - **The Agents tab.** It has no per-lane status word to replace: it is a table per ledger
   with a row per holder, and each cell is the count one of seven stored questions answers
-  (ikigai-gonk `src/agents.rs:156`, `:905-919` at `387eab7`). The build adds one line above
+  (ikigai-gonk [`src/agents.rs:156`][agents-l156], [`:905-919`][agents-l905-l919] at `387eab7`). The build adds one line above
   the lanes on a halted ledger, `acme is halted: lanes take no new items`, and leaves each
   lane's own row as it is. Lanes still holding claims show those claims as usual.
 - **The Stalled tab.** Unchanged. A lease that runs out during a halt is still stalled, and
@@ -593,37 +576,37 @@ These belong to their repositories. This note says what the ledger gives them.
 
 ## Upgrade from older versions
 
-- **`halt` becomes a reserved ledger name**, as `wait`, `offers` and `transition` did. A
-  ledger named `halt` cannot be reached by name after the upgrade, because
-  `urn:iki:ledger:halt:history` would name the default ledger's halt history. No tool renames
-  a ledger (decision 26): its items can only be re-filed under a new name, and under decision
-  25 a host refuses to start on such a store. The CHANGELOG entry says so first.
-- **Additive, so a patch release** (decision 18). A store written by an older release has no
-  halt node and loads as never halted. Nothing changes until someone halts. A fixture per
-  older tag since the queue's vocabulary (v0.26.4, v0.27.0, v0.27.1, v0.27.2, v0.27.3,
-  v0.27.4), each an N-Quads dump written by that tag as `tests/fixtures/ledger-0.26.3.nq` was,
-  is loaded by `a_store_from_an_older_tag_loads_as_never_halted`.
-- **An older gonk binary on the same store silently un-halts.** gonk links the ledger crate,
-  so a gonk binary built against an older ledger serves claims without the halt guard on the
-  store a newer host halted. Before relying on a halt, an operator checks that every binary
-  that serves this store is on a release that knows the halt. The host cannot see the other
-  binaries, so the halt's answer cannot check this; the CHANGELOG says it.
-- **Downgrade, then upgrade again.** After a downgrade the halt triples stay in the graph and
-  the older release ignores them (claims go through). After the re-upgrade the halt stands
-  again, as it was, with its number and reason. The operator checks `halt` after an upgrade.
-  `a_halt_survives_a_downgrade_and_a_reupgrade` loads a halted store that v0.27.4 served and
-  dumped (test 33), with no build flag.
-- **A ledger named `halt`.** It is found with `urn:iki:ledger:ledgers` on each host before the
-  upgrade (decision 21). No tool renames a ledger (decision 26). What exists today: when
-  `wait` and `offers` were reserved, a ledger of that name became unreachable through the
-  short forms with no startup check (`README.md:1867-1869`). What this note proposes
-  (decision 25): a host that finds a ledger named `halt` refuses to start and names it.
-  `halt_is_a_reserved_ledger_name` pins the name, and
-  `a_host_refuses_to_start_on_a_ledger_named_halt` pins the startup refusal.
+- **`halt` becomes a reserved ledger name** beside `acknowledgment`. After the upgrade,
+  `urn:iki:ledger:halt:history` names the default ledger's halt history. Before upgrading,
+  check each host with `urn:iki:ledger:ledgers` (decision 21) and rename any ledger named
+  `halt` with the shipped update (decision 26). The CHANGELOG entry says so first.
+  At boot, preflight refuses a store that still holds that name (decision 25).
+  `halt_is_a_reserved_ledger_name` and `a_host_refuses_to_start_on_a_ledger_named_halt`
+  pin the reservation and refusal.
+- **Additive, so a patch release** (decisions 18 and 24). A store written by an older release
+  has no halt node and loads as never halted. Nothing changes until someone halts. Load an
+  N-Quads dump from each published tag since the queue's vocabulary (v0.26.4, v0.27.0,
+  v0.27.1, v0.27.2, v0.27.3, v0.27.4 and v0.27.6), as
+  `tests/fixtures/ledger-0.26.3.nq` was written by its tag. v0.27.6 is the first release with
+  conditions. 0.27.5 was not published.
+- **An older gonk binary on the same store silently ignores a halt.** gonk links the ledger
+  crate, so a binary built against an older ledger serves claims without the halt guard
+  on the store a newer host halted. Before relying on a halt, an operator checks that
+  every binary serving the store knows about halts. The host cannot detect older writers,
+  and the CHANGELOG warns about them.
+- **Open decision for the Sink answer.** The close-condition declaring write warns about
+  older writers in its answer ([0.27.6 release notes][release-notes]). Should the halt Sink
+  likewise warn in its answer that older writers can still claim, in addition to the
+  CHANGELOG? Such a warning would describe the risk, not claim to detect older writers.
+- **Downgrade, then upgrade again.** After a downgrade the halt triples stay in the graph
+  and the older release ignores them (claims go through). After the re-upgrade the halt
+  stands again, as it was, with its number and reason. The operator checks `halt` after an
+  upgrade. Test 33 uses v0.27.6, the latest published release without the halt guard and
+  the first with conditions, to exercise the downgrade across the halt boundary.
 - **An older client meeting a halted ledger.**
   - Reading `next` as JSON, it sees an empty `ranking` and goes idle. That is the desired
     behavior with no code change. It ignores the `halted` field it does not know: `NextDocument`
-    (`src/json.rs:721-724`) does not deny unknown fields, and no type in `src/` does
+    ([`src/json.rs:721-724`][json-l721-l724]) does not deny unknown fields, and no type in `src/` does
     (`grep -rn deny_unknown_fields src/` finds none), so serde skips it; Python's `dict.get`
     never reads it. It may see an exclusion `why` it does not know
     (`halted`). `docs/plain-face-consumers.md` does not audit `why`, and a consumer does match
@@ -655,7 +638,7 @@ These belong to their repositories. This note says what the ledger gives them.
 | `halt` | Delete | `reason` | `xsd:string`, decision 7's bound | optional; wins over `content` |
 | `halt` | Delete | `content` (the reason, from a trailing value or a batch's stdin; empty when typed with no body) | `xsd:string`; blank means no reason | optional |
 | `halt` | Delete | `halt` (the number that must stand) | `xsd:integer`, 1 or more | optional |
-| `halt:history` | Source | `after` (paged as the transition feed is, `src/endpoints/transition.rs:344-351`; an item's history declares no paging) | `xsd:integer`, default 0 | optional |
+| `halt:history` | Source | `after` (paged as the transition feed is, [`src/endpoints/transition.rs:344-351`][transition-l344-l351]; an item's history declares no paging) | `xsd:integer`, default 0 | optional |
 | `halt:history` | Source | `limit` | `xsd:integer`, default and most 500 | optional |
 
 The faces of the answers:
@@ -705,7 +688,7 @@ passes with that edit made proves nothing.
 10. `a_new_person_hold_is_refused_while_halted` (decision 22). Fails when the clause is
     skipped for `ClaimKind::Person`.
 11. `the_guard_holds_against_a_halt_landing_between_read_and_write`: barrier threads, one
-    claiming and one halting, over 24 rounds, as `tests/claim_queue.rs:841-870` does, with no
+    claiming and one halting, over 24 rounds, as [`tests/claim_queue.rs:841-870`][claim_queue-l841-l870] does, with no
     hook; after each round either the claim won and the halt stands over a held item, or the
     claim was refused with the halt sentence, never "claimed by someone who has since
     released it". Fails when the clause is removed from `claim_update` with the cheap read
@@ -719,7 +702,7 @@ passes with that edit made proves nothing.
     the clause is removed, or when those first words change.
 14. `a_join_during_a_halt_takes_no_place` (path 3): a join on a free item is refused with the
     halt sentence and the queue is unchanged. Fails when the join falls through to taking a
-    place on the halt's `Conflict` (`src/endpoints/wait.rs:1019-1028`).
+    place on the halt's `Conflict` ([`src/endpoints/wait.rs:1019-1028`][wait-l1019-l1028]).
 15. `a_leave_during_a_halt_writes_no_offer` (path 4): then clear, and the head is still first.
     Fails when `settle_ops` ignores the halt.
 16. `a_halted_ledger_shows_no_offer` (path 5), on `next` and on the queue's read. Fails when
@@ -758,12 +741,13 @@ passes with that edit made proves nothing.
     the starter's JSON read (a fixture) parse a halted answer with an empty ranking. Fails
     when `halted` is made a required field or `ranking` is non-empty.
 32. `a_store_from_an_older_tag_loads_as_never_halted`: one N-Quads fixture per tag v0.26.4,
-    v0.27.0, v0.27.1, v0.27.2, v0.27.3 and v0.27.4, each written by that tag. Fails when the
-    guard treats a missing halt node as halted.
+    v0.27.0, v0.27.1, v0.27.2, v0.27.3, v0.27.4 and v0.27.6, each written by that tag.
+    Fails when the guard treats a missing halt node as halted.
 33. `a_halt_survives_a_downgrade_and_a_reupgrade`: with no build flag. The fixture is a halted
-    store, served by v0.27.4 for one claim and dumped by it (checked in with the script that
-    made it). Loaded by the new build, the halt stands with its number and reason, and the
-    claim v0.27.4 took stands as held. Fails when loading drops the halt triples it finds.
+    store, served by v0.27.6 for one claim and dumped by it (checked in with the script that
+    made it). This is the last published release before the proposed halt and the first
+    with conditions. Loaded by the new build, the halt stands with its number and reason,
+    and the claim v0.27.6 took stands as held. Fails when loading drops the halt triples it finds.
 34. `halt_is_a_reserved_ledger_name`. Fails when `halt` is removed from `ledger::RESERVED`.
 35. `a_host_refuses_to_start_on_a_ledger_named_halt` (decision 25). Fails when the startup
     check is removed.
@@ -790,8 +774,8 @@ The claim-timing measurement of decision 21 is a measurement, not a test.
 
 ## Recommendation
 
-**Build the whole-ledger halt as described,** in one patch release of ikigai-ledger (0.27.5 or
-later; decision 18, with decision 24 settled first) that carries all four parts below
+**Build the whole-ledger halt as described,** in one patch release of ikigai-ledger (0.27.7 or
+later, decisions 18 and 24) that carries all four parts below
 together, so no release ships a partial halt, after the checks of decision 21:
 
 1. **The resources and the grant.** `halt` and `halt:history`, the `halt:` grant covered by
@@ -830,8 +814,9 @@ section before it is filed.
    Sink, Delete) and `…:halt:history` (Source) in `src/endpoints.rs` and a new
    `src/endpoints/halt.rs`; `Need::Halt` and `urn:cap:ledger:halt:{ledger}` with floor
    `urn:cap:ledger:halt:*`, covered by nothing; the nine vocabulary terms in `src/vocabulary.rs` and `src/vocabulary.ttl`;
-   `halt` reserved; the principal check (decision 2) and the startup refusal on a ledger named
-   `halt` (decision 25). Tests 1 to 5, 24 to 29, 32 to 35, and the argument table. Version:
+   `halt` reserved; and the principal check (decision 2). Extend `condition::preflight` to
+   refuse a ledger named `halt` (decision 25). Tests 1 to 5, 24 to 29, 32 to 35, and the
+   argument table. Version:
    the one patch release of the Recommendation, shared by items 1 to 3. `## Upgrade from
    older versions` in the CHANGELOG: the reserved name, the grant, an older gonk binary
    un-halting, and the downgrade.
@@ -844,10 +829,10 @@ section before it is filed.
    Version and upgrade section as in item 1.
 4. **ikigai-gonk: Dashboard, the halt flag, mirror and kata sync.** The halt line and control, the
    `halt` flag beside the ladder (decision 12), the mirror offering nothing while halted
-   (`src/mirror.rs`), the kata sync pausing (`src/kata.rs:635`). Tests 38 to 41 and its other
+   (`src/mirror.rs`), the kata sync pausing ([`src/kata.rs:635`][kata-l635]). Tests 38 to 41 and its other
    own tests, and its
-   `## Upgrade from older versions`. Pin: gonk's ledger dependency moves to the release of
-   item 1.
+   `## Upgrade from older versions`. Call `condition::preflight` at boot before serving.
+   Pin: gonk's ledger dependency moves to the release of item 1.
 5. **ikigai-gonk-starter: the worker loop.** `candidates` reads `halted`, logs once per halt
    number, caps the idle sleep at `poll` while halted (decision 16), and `tools/gonk.py`
    tolerates the new `why`. Its tests and upgrade section.
@@ -866,3 +851,41 @@ section before it is filed.
   on its next poll.
 - **The doctor.** Should a halt older than some bound be reported as a problem ("halted for 3
   days")? The default is to show it as a fact line and not judge it.
+
+[release]: https://github.com/ikigai-rs/ikigai-ledger/tree/4eb973a02847f552311e78c536e83d7693c06a7a
+[release-notes]: https://github.com/ikigai-rs/ikigai-ledger/blob/4eb973a02847f552311e78c536e83d7693c06a7a/CHANGELOG.md#L3-L9
+[preflight]: https://github.com/ikigai-rs/ikigai-ledger/blob/4eb973a02847f552311e78c536e83d7693c06a7a/src/condition.rs#L56-L80
+[rename]: https://github.com/ikigai-rs/ikigai-ledger/blob/4eb973a02847f552311e78c536e83d7693c06a7a/src/condition/rename_ledger.ru
+[released-endpoints]: https://github.com/ikigai-rs/ikigai-ledger/blob/4eb973a02847f552311e78c536e83d7693c06a7a/src/endpoints.rs
+[released-select]: https://github.com/ikigai-rs/ikigai-ledger/blob/4eb973a02847f552311e78c536e83d7693c06a7a/src/select.rs
+[attribution-l120-l123]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/attribution.rs#L120-L123
+[README-l313]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/README.md#L313
+[README-l955]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/README.md#L955
+[README-l220-l223]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/README.md#L220-L223
+[claim-l50-l51]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/claim.rs#L50-L51
+[endpoints-l208-l215]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints.rs#L208-L215
+[grants-l27-l62]: https://github.com/ikigai-rs/ikigai-gonk/blob/387eab7f8edb472655b563b1f146485087669af6/src/grants.rs#L27-L62
+[endpoints-l6458]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints.rs#L6458
+[endpoints-l6465]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints.rs#L6465
+[endpoints-l6881]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints.rs#L6881
+[README-l1659]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/README.md#L1659
+[select-l447]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/select.rs#L447
+[select-l207-l209]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/select.rs#L207-L209
+[wait-l1019-l1028]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints/wait.rs#L1019-L1028
+[wait-l1419]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints/wait.rs#L1419
+[wait-l963]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints/wait.rs#L963
+[wait-l1136]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints/wait.rs#L1136
+[wait-l1270]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints/wait.rs#L1270
+[endpoints-l6861]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints.rs#L6861
+[endpoints-l7136-l7139]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints.rs#L7136-L7139
+[wait-l499-l521]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints/wait.rs#L499-L521
+[kata-l635]: https://github.com/ikigai-rs/ikigai-gonk/blob/387eab7f8edb472655b563b1f146485087669af6/src/kata.rs#L635
+[README-l2580]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/README.md#L2580
+[lifecycle-l76-l78]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/lifecycle.rs#L76-L78
+[README-l2774-l2783]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/README.md#L2774-L2783
+[web-l717-l742]: https://github.com/ikigai-rs/ikigai-gonk/blob/387eab7f8edb472655b563b1f146485087669af6/src/web.rs#L717-L742
+[agents-l156]: https://github.com/ikigai-rs/ikigai-gonk/blob/387eab7f8edb472655b563b1f146485087669af6/src/agents.rs#L156
+[agents-l905-l919]: https://github.com/ikigai-rs/ikigai-gonk/blob/387eab7f8edb472655b563b1f146485087669af6/src/agents.rs#L905-L919
+[json-l721-l724]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/json.rs#L721-L724
+[transition-l344-l351]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/src/endpoints/transition.rs#L344-L351
+[claim_queue-l841-l870]: https://github.com/ikigai-rs/ikigai-ledger/blob/fc3daa4e02c41b416a12ade1543fe1651ed8f0e8/tests/claim_queue.rs#L841-L870

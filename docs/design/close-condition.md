@@ -737,8 +737,7 @@ Build it, in three steps, each its own item and pull request:
   register. The default here is offered, as the policies are registered by `space_with_policies`.
 - **The version.** Decided by ledger #4825: a patch, 0.27.6. Reading one had been a minor,
   because the reserved name can make an existing store refuse to start. Reading two: everything else in the note is additive, so a
-  patch would do; but under 0.x a minor moves every consumer's pin, and a patch does not. Not
-  decided here.
+  patch would do without requiring consumers to move their 0.x pins. Ledger #4825 took that path.
 - **Where the declaration's rules live.** They exist twice: as `ledger:ConditionShape` and
   again in Rust, held together by an agreement test. The alternative is one check, through the
   SHACL validator in the process, that refuses the declaration when the shape cannot be loaded.
