@@ -1,8 +1,12 @@
 # Design: a run as a resource
 
 Status: **design only** (ledger #4755). Nothing here is built. Brian approved the spike as a
-note on 2026-12-06. Building any of it needs his approval first. Written against `main` at
-`fc3daa4` (crate 0.27.4), gonk at
+note on 2026-12-06. Building any of it needs his approval first. **Decided:** the six
+recommendations, the halt's rule (it refuses everything that grants a new claim, and nothing
+else) and gonk's page names. **Open:** the four open questions, and the two entries under
+"Choices for the owner": an import dated inside an ended run's interval, which the promise lists
+as open; and the two revision terms on a membership that the score's counts and the promise rest
+on (no count needs a snapshot). Written against `main` at `fc3daa4` (crate 0.27.4), gonk at
 [`61a67d3`](https://github.com/ikigai-rs/ikigai-gonk/tree/61a67d3edf22da6a0d251ede5057ea138594d996)
 and the starter at
 [`a88a3c2`](https://github.com/ikigai-rs/ikigai-gonk-starter/tree/a88a3c27e4a7cd2074acc2adb436295d8f9d6dc5).
@@ -83,7 +87,7 @@ collides with the other. The existing families stay as they are (`item:{id}`, `w
 | a run's waiting items | `…:run:id:{id}:waiting` | alias | `next run={id}`'s exclusions and its ready set, grouped by why: ready and nobody holds it, awaiting the dispatcher, blocked, deferred, offered |
 | a run's stalled items | `…:run:id:{id}:stalled` | alias + threshold | `stalled run={id}`, plus members held longer than the run's `stall` limit with no hand-back |
 | a run's score | `…:run:id:{id}:score` | composition | stored SPARQL (`src/run/*.rq`) over the history inside each membership interval. Nothing is stored |
-| a run's usage | `…:run:id:{id}:usage` | composition | the session summaries of members, inside their intervals, summed. Read from the session graph |
+| a run's usage | `…:run:id:{id}:usage` | composition | the session summaries of members whose hand-back is inside an interval, whenever the summary was recorded, summed. Read from the session graph |
 | a score question | `urn:iki:ledger:run:question:name:{name}` | resource | a question's SPARQL text, with `?run` written in, so gonk can link a number to the query that counted it, as the Agents tab does now |
 
 The list `items`, `count` and `stalled` also take `run=` as a filter. That one filter is the
@@ -113,7 +117,12 @@ optional `key=` so a tool can create a run once):
 item takes it along, as it takes the item's events and wait places:
 `ledger:memberOf` (the run), `ledger:onItem`, `ledger:joinedAt`, `ledger:joinedBy`, and on
 leaving `ledger:leftAt` and `ledger:leftBy`. A leave **closes the interval and keeps the node**.
-Membership history is a fact, and the score needs it.
+Membership history is a fact, and the score needs it. The join and the leave each also take the
+item's next `ledger:itemRevision`, in the same update, as every record on an item does
+(`ledger:joinedRevision`, `ledger:leftRevision`). **An event is inside an interval when its own
+item revision lies between those two**, never when its date does. That is what "Ordering inside
+an item uses `ledger:itemRevision`" below needs, and what the promise for an ended run rests on.
+Ending a run allocates one revision on each member still open, in the end's own update.
 
 Nothing else is stored. In particular, no score, no count, no total and no duration.
 
@@ -143,7 +152,8 @@ Nothing else is stored. In particular, no score, no count, no total and no durat
 ### Draining, and the ledger halt
 
 A run's state is **enforced only where it must be**: in the claim guard, and only for a
-**first** claim.
+**first** claim. (Whether a past-dated import into an ended run's interval should be refused
+too, which would be a second place, is left to the owner: see "Choices for the owner".)
 
 - **`draining`** means finish what is in flight and start nothing new. A first claim of a
   current member is `Conflict`, naming the run and its state. Renewals, releases, hand-backs,
@@ -165,7 +175,7 @@ A run's state is **enforced only where it must be**: in the claim guard, and onl
   checked in the same claim guard. **A halt refuses everything that grants a new claim, and
   nothing else.** While a ledger is halted these are refused, each naming the halt: a first
   claim; a takeover (it grants a new epoch); a claim under the dispatcher's override; a join
-  that would claim at once. These still work: a renewal, a release, a hand-back, a fenced
+  of an item's claim queue (`wait:item:{id}`) that would grant the claim at once. These still work: a renewal, a release, a hand-back, a fenced
   write, and a move of a run's state. So `ended` with `force=true` works under a halt, and the
   "stop at once" order below relies on that. A run's drain does **not** change: it still
   refuses first claims of its own members only. The two compose and do not depend on each
@@ -225,7 +235,7 @@ changes it, and a cached score is never stale, unlike `leverage` or the doctor's
 
 | figure | composed from |
 |---|---|
-| members, closed, open, held, awaiting the dispatcher | the memberships, and the item's status, claim and `ledger:awaiting` |
+| members, closed, open, held, awaiting the dispatcher | each member's state **as of the end of its interval** (the leave's revision; for an interval still open, the item's latest revision), derived only from recorded events up to that end and never from the item's current fields. See the table below |
 | time to first claim: p50, p90, max | from `joinedAt` to the first `ClaimEvent` after it in the interval |
 | time to claim again after a reject | from the rejecting comment's time to the next `ClaimEvent` |
 | time to hand back: p50, p90, max | from a `ClaimEvent` to that holder's next hand-back on the item, as gonk's `median-claim-to-handback.rq` does |
@@ -235,6 +245,22 @@ changes it, and a cached score is never stale, unlike `leverage` or the doctor's
 | lapses, takeovers, releases without a hand-back | `LapseEvent`s, `ClaimEvent`s with `takeoverFrom`, and `ReleaseEvent`s with reason `released` and no hand-back since their claim |
 | who worked it | the distinct `claimedBy` (holder) and `claimPrincipal` of the interval's `ClaimEvent`s, each with the count of items claimed and handed back |
 | refusals | **not recorded.** The answer says `refusals: not in the ledger's history` and gives no number |
+
+How each of the five counts is derived, for one membership interval that ends at revision `L`:
+
+| count | as of `L` | the recorded events that give it |
+|---|---|---|
+| members | the item has a membership in the run | the membership records: `ledger:memberOf`, `joinedRevision`, `leftRevision` |
+| closed | the item's latest status event at or before `L` is a close | `ledger:StatusEvent`s (close and reopen), by `ledger:itemRevision`. A member joins open (a closed item cannot join), so only status events inside the interval decide it |
+| open | a member that is not closed | the same status events |
+| held | the item's latest `ledger:ClaimEvent` at or before `L` has no `ledger:ReleaseEvent` for it after it and at or before `L` (reason `released`, `closed` or `takeover`; a takeover's own `ClaimEvent` is the later claim) | `ClaimEvent`s and `ReleaseEvent`s. The claim may come from before the join, since an item may join held. A lease that ran out does not free an item (README, `ledger:leaseExpires`), so neither a lapse nor a lease's expiry changes it, and renewals, which write no event, do not need to |
+| awaiting the dispatcher | a hand-back comment at or before `L` that no `ledger:rejects` at or before `L` names, with no close or reopen status event after it and at or before `L` | hand-back comments (`ledger:handBack`, or `ledger:handedBackBy`), the comments that carry `ledger:rejects` (every clearing comment writes one, a dispatcher's comment included), and `StatusEvent`s. The hand-back may come from before the join |
+
+Every one of these reads only records that carry an item revision at or before `L`. None reads
+`ledger:awaiting`, `ledger:claimedBy` or `ledger:status` on the item. A hand-back or a clearing
+written before those terms were typed (before ledger #3071), or a record from before revisions,
+is counted the way history orders it and marked approximate, as below. Those records cannot
+change later either.
 
 Every figure's JSON carries `question`, the IRI of its `urn:iki:ledger:run:question:name:{name}`, so
 a reader can run the query that counted it.
@@ -246,7 +272,8 @@ median does. Records from before revisions existed sort as the README describes,
 approximate in the score as they are in history.
 
 **Usage is its own resource, `run:id:{id}:usage`**, because it reads another graph. It sums the
-session summaries of members (`ledger:sessionItem`) recorded inside their intervals: sessions,
+session summaries of members (`ledger:sessionItem`) whose hand-back (`ledger:handBackEvent`) is
+inside an interval, whenever the summary itself was recorded: sessions,
 `wallClockMs`, and each token category, overall and per model. It is readable under
 `summaries:{ledger}` (with the session graph's store read grant) as well as `read:{ledger}`. It
 names items by number only, never by title, as `sessions` does. It has no cost field. The ledger
@@ -255,49 +282,61 @@ does not price tokens, and pricing stays with gonk, which knows the plan.
 ### Once a run has ended, its score does not change
 
 **Promise: once a run is `ended`, its score never changes, and nothing is stored to make that
-true.** At `ended` every interval is closed (see "Joining and leaving"), and every figure reads
-only events inside an interval, so a write dated after the end has nowhere to land. Each kind
-of write that can still happen, against a former member:
+true.** At `ended` every interval is closed (see "Joining and leaving"). Every figure, the five
+counts above included, reads only records whose item revision is at or before the end of an
+interval. Any later write takes a higher revision on its item, so it has nowhere to land. Each
+kind of write that can still happen against a former member:
 
 | write after `ended` | why it cannot move the score |
 |---|---|
-| a comment, a label | outside every interval; no figure reads a comment or label outside one |
-| a claim, a re-dispatch | a `ClaimEvent` after `leftAt` is outside the interval, so it is not a first claim, not a re-dispatch and not a "who worked it" |
-| a hand-back, a reject | a hand-back comment or a `ledger:rejects` after `leftAt` is outside the interval, so no count and no duration reads it |
-| a close | the close `StatusEvent` is after `leftAt`, so the item has no close inside the interval and keeps the same "not closed" figure |
-| a member held when the run was ended with `force=true`, handed back later | the score already shows it as left while held; the later hand-back is outside the interval and changes nothing |
+| a comment, a label | its revision is after `leftRevision`; no figure reads a comment or a label edit outside an interval |
+| a claim, a re-dispatch | the `ClaimEvent` is after `leftRevision`, so it is not a first claim, not a re-dispatch and not "who worked it", and `held` reads no claim after `L` |
+| a hand-back, a reject | the hand-back comment or the comment carrying `ledger:rejects` is after `leftRevision`, so no count, no duration and no `awaiting the dispatcher` reads it |
+| a close, a reopen | the `StatusEvent` is after `leftRevision`, so `closed` and `open` keep the value they had at `L`, and no time to close reads it |
+| a release | the `ReleaseEvent` is after `leftRevision`, so `held` keeps the value it had at `L` |
+| a lapse of a former member | the dispatcher's sweep writes the `LapseEvent` with its own revision, after `leftRevision`, even when its `ledger:lapsedAt` is earlier. It is outside the interval, and `held` never reads a lapse |
+| a takeover of a former member | its `ClaimEvent` and its `ReleaseEvent` (reason `takeover`) are both after `leftRevision` |
+| a member held when the run was ended with `force=true`, handed back later | it counts as `held` at `L` and is shown as left while held. The later hand-back and release are after `leftRevision` and change nothing |
+| an import dated inside a closed interval | **open**: see "Choices for the owner". Until the owner chooses, the promise does not cover it |
 
-Four writes are **exceptions**, and each is named, not hidden:
+Four writes are **exceptions**, and each is named, not hidden. A delete and a purge are the
+only two that an ordinary caller can make through the ledger's resources. A load and a raw
+update are made at the store.
 
-- **A former member deleted or purged.** This removes the item's memberships, events and wait
-  places together (see "What is stored"), so the figures that counted that item stop counting
-  it. This **does** change an ended run's score. It is the one exception for an ordinary
-  caller: the membership record is not kept, because keeping a node under a purged item would
-  keep the purged item's history, and a purge exists to remove it. The score answer's `members`
-  figure drops by one, and nothing else says why, which is the record of a purge today.
-- **An import principal that records an event dated in the past, inside a closed interval.**
-  This write is **refused** for an item that is a former member of an ended run, as a
-  `Conflict` that names the run and its end. It is not excluded from the score, because an
-  excluded event would sit in the history and be absent from a figure, and the two would
-  disagree. The cost is one clause on the import path only, not on the claim guard. Imports that
-  reach the same item through a store-level load are the next exception.
+- **A former member deleted (recoverably).** A delete moves the item's quads, memberships,
+  events and comments to the ledger's `…:deleted` graph, and the score reads only the ledger's
+  own graph. So **every figure that counted the item stops counting it**: `members` drops by
+  one; `closed`, `open`, `held` or `awaiting the dispatcher`, whichever counted it, drops by
+  one; its samples leave every duration (so a p50, p90 or max can move); its hand-backs,
+  rejects, re-dispatches, lapses, takeovers and releases leave their counts; and its claims
+  leave "who worked it". The score is then what it would be had the item never joined. The
+  ledger has no undelete resource, so bringing the item back is a store-level act, the load or
+  update below.
+- **A former member purged.** On the score, it does the same as a delete, figure for figure.
+  The difference is only that the content is destroyed and cannot be brought back. A purge of
+  an item that was already deleted changes nothing more, because the delete already took it
+  out of the score. The membership record is not kept: keeping a node under a purged item
+  would keep the purged item's history, and a purge exists to remove it. The tombstone is the
+  record of the purge, as it is today. The score does not say why its figures moved.
 - **A store-level load or restore.** It replaces or adds history without going through the
-  guards, so it can change any score, ended or not. It is named as an exception and is the same
-  reach as `LOAD_THREAD` now.
-- **A raw SPARQL update under `UPDATE_THREAD`.** It bypasses the ledger's guards the same way
-  and is excluded for the same reason.
+  guards, so it can change any score, ended or not.
+- **A raw SPARQL update at the store.** It bypasses the ledger's guards in the same way, and
+  is an exception for the same reason.
 
-**Usage is not covered by the promise.** `run:id:{id}:usage` reads session summaries, which are
-sent after a hand-back and so can arrive after the run has ended. A summary for a hand-back
-inside an interval is inside the interval, so it counts, and it can be recorded later. The
-promise would be true only if usage were stored at `ended`, and it is not. Usage's answer
-says `as of` its newest summary and never says it is final.
+**Usage is not covered by the promise.** `run:id:{id}:usage` counts a summary by its hand-back
+(see above). A summary is sent after its hand-back, so it can be recorded after the run has
+ended, and then it counts. The promise would hold for usage only if usage were stored at
+`ended`, and it is not stored. Usage's answer says `as of` its newest summary and never says it
+is final.
 
 **What a reader gets for caching.** An ended run's score may be served with a validator that
-never changes: it depends on the run's end revision, and it declares no golden thread for the
-ledger's graph, only the threads of the exceptions above (a delete or purge of a member, a
-load, and an update). Ordinary writes to the ledger no longer cut it, so the dashboard's poll
-for an ended run answers `304` for as long as the run exists.
+never changes, because the validator is taken from the answer's bytes and the bytes do not
+change. The score's cache entry is still cut as above, by every write to the ledger's graph, so
+it is computed again. What it computes is the same bytes, with the same validator, so a
+dashboard's `If-None-Match` poll for an ended run gets `304`. A delete or a purge of a former
+member is an ordinary write to the ledger's graph. It cuts the same thread, the score computes
+to new bytes, and the validator changes once. A load or an update cuts `LOAD_THREAD` or
+`UPDATE_THREAD`, and the validator changes if, and only if, the bytes do.
 
 ## Capabilities
 
@@ -384,13 +423,27 @@ Each test is named for what it shows, as the existing suite is.
   computed by hand in the test; events before a join and after a leave are not counted; an item
   in two runs one after another splits its events between them; re-dispatch counts a claim
   after a reject and nothing else; the answer is the same at two clock readings with no write
-  between them, and changes after one; refusals are reported as not recorded. After `ended`, each write in the list above (a comment,
-  a label, a claim, a hand-back, a reject, a re-dispatch and a close, and a hand-back of a
-  member held at a forced end) is made against a former member, and the score's bytes are
-  identical before and after, and so is its validator. Each exception has its own test that
-  shows exactly what changes: a purge lowers `members` by one and nothing else moves; an
-  import dated inside a closed interval is refused and writes nothing; a load changes the
-  score and cuts the validator. Usage after a late summary changes, and says `as of`.
+  between them, and changes after one; refusals are reported as not recorded. Each of the five
+  counts is checked as of `L` against the item's current fields made to disagree with it (a
+  member closed, reopened and claimed after the end). After `ended`, each write in the promise's
+  table is made against a former member: a comment, a label, a claim, a re-dispatch, a
+  hand-back, a reject, a close, a reopen, a release, a lapse recorded by the sweep with a
+  `lapsedAt` before the end, a takeover, and the hand-back of a member held at a forced end.
+  The score's bytes are identical before and after each one, and so is its validator. Each
+  exception has its own test that shows exactly what changes:
+  - a recoverable delete of a former member: every figure that counted it stops counting it,
+    so the score's bytes equal those of the same scripted run with that item never joined, and
+    the validator changes once;
+  - a purge of a live former member: the same bytes as after a delete, the same comparison;
+  - a purge of a former member already deleted: the bytes and the validator do not change
+    again;
+  - a load that adds an event inside an interval: the score changes by that event, and the
+    validator changes;
+  - a raw SPARQL update that removes a former member's close `StatusEvent`: `closed` drops by
+    one, `open` rises by one, that item's time to close leaves the durations, and the
+    validator changes.
+  The past-dated import gets the test of the option the owner chooses (see "Choices for the
+  owner"). Usage after a late summary changes, and says `as of`.
 - `run_usage.rs`: under exactly `summaries:{ledger}` and the session graph's read grant, usage
   reads and has no titles, and the run, its members and its score are each `Denied`.
 - `run_at_scale.rs`: a run with 1,000 members and 20,000 events, with the score's cold read
@@ -429,3 +482,73 @@ Each test is named for what it shows, as the existing suite is.
 - **A typed dispatch.** The `Dispatch:` comment is text. A typed dispatch (as decisions and
   notes became typed comments) would let a score time from dispatch rather than from join.
   That is a separate item, and this design does not depend on it.
+
+## Choices for the owner
+
+These are open until the owner decides. The promise for an ended run lists the import as open
+until then.
+
+### An import dated inside an ended run's interval
+
+An import principal (`ledger:Importer`) can write a record whose date lies inside a membership
+interval of a run that has already ended. In the README, every write path that can carry a
+past date on an existing item is:
+
+1. the history Sink, `…:{ledger}:history` (claim, release, edit and status events, history
+   only, with `ledger:eventKey` and **no** item revision);
+2. a comment's `created=`;
+3. a close's `closed-at=`;
+4. `created=` on the link Sink and its Delete, within a ledger and across ledgers;
+5. `created=` on the state Sink;
+6. `created=` on the label and unlabel, defer and resume, about and unabout, item edit and
+   reopen Sinks and the Deletes beside them.
+
+Filing with `created`/`modified` makes a new item, which was never a member, so it is not on
+the list. Paths 2 to 6 change the item and take a revision after `leftRevision`. Path 1 takes
+none. So by the interval rule in "What is stored", none of the six lands inside an ended
+interval today. The choice is whether that is the right answer.
+
+- **(a) Refuse it.** Every one of the six paths gains a check: does the date fall inside a
+  closed interval of a former member of an ended run? That is a second place where a run's
+  state is enforced, beside the claim guard, on six write paths and not on one, and each is
+  tested. Recommendation 3 would then need rewording. The refusal:
+
+  ```text
+  Conflict: acme#12 was in run 01m9… "Night run", which ended at 2026-12-07T08:00:00.000Z, and created=2026-12-07T03:00:00Z falls inside its membership (2026-12-06T22:00:00.000Z to 2026-12-07T08:00:00.000Z), so the ended run's score would change; send the event with a date outside that membership, or leave it in the source's history
+  ```
+
+  The cost is one guarded clause per path, over the item's memberships, and an importer's
+  faithful replay of a source can now be refused for a reason the source never had.
+- **(b) Accept it, and name it as an exception that changes the score, as a load is.** The
+  score would place records by date as well as by revision: a history-only event (path 1) by
+  its `dcterms:created`, which needs a second placement rule in every score question, since
+  such an event has no revision. Any enrolled importer could then change an ended run's score,
+  so the promise has a fifth exception, made through an ordinary resource. The validator
+  changes on such an import.
+- **(c) Exclude it from the score.** The score counts what happened in this ledger during the
+  run, in commit order. That is what the interval rule already gives, so nothing is built. It
+  is the README's own rule for "only what happened in this ledger" (filter on
+  `ledger:eventKey`). The disagreement it brings: an item's history can show an event dated
+  inside the run's dates that the score does not count. The score's answer says so in a fixed
+  sentence ("counts what was recorded during the run; events an importer recorded later with
+  an earlier date are not counted"), so the sentence does not change either.
+
+**Recommended: (c).** It keeps the claim guard as the one place where a run's state is
+enforced, which is what approved recommendation 3 says. It costs nothing to build, and it keeps
+the promise with four exceptions, none of them an import. The test, if the owner chooses (c):
+each of the six paths writes an event dated inside a closed interval of a former member, and
+the score's bytes and validator are identical before and after. For (a): each path is refused
+with the sentence above and writes nothing. For (b): each path changes exactly the figures its
+event falls in, and the validator changes.
+
+### The score's counts: nothing has to be snapshotted
+
+All five counts in the score's first row (members, closed, open, held, awaiting the
+dispatcher) can be derived from recorded events as of the end of an interval. The table under
+"The score: a composition over history" names the events for each count, so no count needs a
+stored snapshot. The derivation rests on one stored fact, which this note now states in "What
+is stored": a membership records the item revision of its join and its leave. With dates only
+(`joinedAt`, `leftAt`), a later write whose clock or claimed date fell inside the interval
+would be counted, and the promise would not hold. If the owner would rather not have the two
+revision terms, the promise has to come out of the note.
+
