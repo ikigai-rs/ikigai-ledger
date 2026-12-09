@@ -24,6 +24,46 @@ scoped update door. It verifies that replay reaches the same RDF state. The spli
 include a separate parse, footprint copy, and commit for each statement, so do not add
 them to estimate the production batch. The real claim still uses one atomic update.
 
+## Before and after the fix
+
+The paired samples below were taken on the same x86-64 Intel i7-11800H machine, with
+Rust/Cargo 1.100.1 and ikigai-store 0.7.2. Both use the command above. For these two
+runs only, the local benchmark was set to replay the six statements at every size; the
+committed benchmark remains unchanged. Each cell is one elapsed sample in milliseconds.
+The separate statement replays include their own setup and are not additive. The baseline
+1,000-item sample overlapped a test compilation, so its absolute times may be inflated.
+
+### Before the fix
+
+| Measurement | 1,000 items | 5,000 items | 10,000 items |
+|---|---:|---:|---:|
+| Claim | 42.696 | 75.384 | 154.350 |
+| 1. Insert claim event | 0.595 | 0.645 | 0.656 |
+| 2. Set claim fields and epoch | 0.691 | 0.700 | 0.701 |
+| 3. Revise claim event | 0.283 | 0.300 | 0.302 |
+| 4. Append transition | 0.804 | 1.828 | 2.959 |
+| 5. Spend offer | 0.293 | 0.270 | 0.269 |
+| 6. Remove place | 11.001 | 54.765 | 115.615 |
+
+### After the fix
+
+| Measurement | 1,000 items | 5,000 items | 10,000 items |
+|---|---:|---:|---:|
+| Claim | 17.215 | 41.866 | 19.320 |
+| 1. Insert claim event | 0.590 | 0.659 | 0.738 |
+| 2. Set claim fields and epoch | 0.677 | 0.691 | 0.730 |
+| 3. Revise claim event | 0.297 | 0.322 | 0.296 |
+| 4. Append transition | 0.782 | 1.809 | 2.942 |
+| 5. Spend offer | 0.280 | 0.263 | 0.224 |
+| 6. Remove place | 0.425 | 0.422 | 0.444 |
+
+The old removal asked the store for every `rdf:type` quad, because the place and type
+were both variables. Items and their events also have types, so the scoped store copied
+more data as the ledger grew. The removal now names `ledger:WaitPlace` as the type to
+delete. All six removal paths use that same narrower pattern. Other queue predicates can
+still cost more when many places exist, but ordinary item growth no longer widens the type
+probe.
+
 ## Why the cleanup grows
 
 The final claim statement in `after_claim_ops` removes any queue place for this item
