@@ -376,7 +376,7 @@ $ sink urn:iki:ledger:close item=12
   close's check in proportion to its item and its parties: measured, 18 quads plus 10 for each
   item party of the store's copy bound (250,000 quads by default). But the check also lists the
   parties in its own text, about 934 bytes each, and a checked close holds the store's write
-  for longer than in proportion to its parties (0.1 s at 100, 0.6 s at 200, 4 s to 6 s at 600, 7 s to 19 s
+  for longer than in proportion to its parties (0.1 s to 0.4 s at 100, 0.6 s to 1.6 s at 200, 4 s to 6 s at 600, 7 s to 19 s
   from 1,000). So the ledger bounds the check at 128 KiB by default: **a condition checks up to 120
   parties** (measured in a release build, `tests/close_condition_query_bound.rs`; a close at 120
   holds the write about half a second). `SpaceConfig::condition_query_bytes` raises it up to

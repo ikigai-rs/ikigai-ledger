@@ -184,7 +184,7 @@ pub fn shipped_evidence_kinds() -> Vec<EvidenceKind> {
 /// the second review of PR 175). The check lists an item's parties and their records, about
 /// 934 bytes a party, so this is what bounds how many parties a condition can check: about
 /// 120. Chosen on the time a checked close holds the store's write, which grows faster than its
-/// parties (in a release build, 0.1 s at 100 parties, 0.6 s at 200, 4 s to 6 s at 600, and 7 s to 19 s
+/// parties (in a release build, 0.1 s to 0.4 s at 100 parties, 0.6 s to 1.6 s at 200, 4 s to 6 s at 600, and 7 s to 19 s
 /// from 1,000 on): `tests/close_condition_query_bound.rs`. A host sets another with
 /// [`crate::SpaceConfig::condition_query_bytes`], up to [`MOST_QUERY_BYTES`].
 pub const DEFAULT_QUERY_BYTES: usize = 128 * 1024;

@@ -486,7 +486,7 @@ impl SpaceConfig {
     /// with more parties than fit is answered in the ledger's own sentence: its detail says the
     /// condition cannot be checked, and a close, `met`, the condition's faces and an
     /// acknowledgment are refused. ⚠ A checked close holds the store's write for longer than in
-    /// proportion to its parties (0.1 s at 100, 0.6 s at 200, 4 s to 6 s at 600, 7 s to 19 s from
+    /// proportion to its parties (0.1 s to 0.4 s at 100, 0.6 s to 1.6 s at 200, 4 s to 6 s at 600, 7 s to 19 s from
     /// 1,000): raise it knowing that every writer waits. ⚠ And past about 1,000 parties a raised
     /// bound meets the store's own query time budget (5 s by default): the read of the check
     /// (`missing.rq`, the second of its two queries) can run past it, and the store's

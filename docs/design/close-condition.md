@@ -383,7 +383,7 @@ the doctor's checks are kept, and test it against the Rust evaluation it is buil
   `MAX_SPARQL_BYTES` (1,048,576) before parsing it: measured in a release build
   (`the_party_ceiling_at_the_store_limit`, `tests/close_condition_query_bound.rs`), a close and
   `met` land with 1,100 parties and are refused at 1,110. And a checked close holds the store's
-  write for longer than in proportion to its parties: 0.12 s at 100, 0.6 s at 200, 4.4 s at 600 (the hub measured 6.1 s),
+  write for longer than in proportion to its parties: 0.1 s to 0.4 s at 100, 0.6 s to 1.6 s at 200, 4.4 s to 6.2 s at 600 (two runs; the hub measured 6.1 s),
   and 7 s to 19 s from 1,000 on (`the_close_hold_by_parties`). So the ledger bounds the check
   itself, at 128 KiB by default (`condition::DEFAULT_QUERY_BYTES`): **a condition checks up to
   120 parties** (refused at 121, `the_party_ceiling_at_the_default_bound`), and a close at that

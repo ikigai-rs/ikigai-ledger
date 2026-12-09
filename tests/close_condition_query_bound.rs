@@ -460,9 +460,10 @@ fn add_party(kernel: &Kernel, parent: &str, n: usize) {
 /// ★ **How long a checked close holds the store's write**, by parties, in a release build: the
 /// close is timed (and reopened) at each count of `TIMED`, at the store's own limit as the bound
 /// (the default bound refuses a close past about 120 parties). What the default bound was chosen
-/// on. Measured 2026-12-09, one run each, so noisy: 0.03 s at 25 parties, 0.07 s at 50, 0.12 s
-/// at 100, 0.6 s at 200, 1.6 s at 300, 2.1 s at 400 and 4.4 s at 600 (the hub measured 6.1 s at
-/// 600), and 7 s to 19 s from 1,000 on (`the_party_ceiling_at_the_store_limit`).
+/// on. Measured 2026-12-09 in two runs, so noisy (first run, then second): 0.03 s and 0.08 s at
+/// 25 parties, 0.07 s and 0.15 s at 50, 0.12 s and 0.43 s at 100, 0.6 s and 1.6 s at 200, 1.6 s
+/// and 3.3 s at 300, 2.1 s and 5.7 s at 400, and 4.4 s and 6.2 s at 600 (the hub measured 6.1 s
+/// at 600); and 7 s to 19 s from 1,000 on (`the_party_ceiling_at_the_store_limit`).
 /// `cargo test --release --test close_condition_query_bound -- --ignored --nocapture`.
 #[test]
 #[ignore = "builds 600 parties; run it in a release build"]
