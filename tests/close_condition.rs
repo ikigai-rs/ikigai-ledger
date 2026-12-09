@@ -385,6 +385,83 @@ fn each_refused_declaration_answers_its_own_sentence() {
     );
 }
 
+/// ★ The six declaration refusals the corpus cannot carry (the validator cannot judge text
+/// that is not Turtle, and finds nothing to check without exactly one condition), each through
+/// the declaring Sink: its sentence, exactly, on `content`, with nothing written (ledger #4825,
+/// the second review of PR 175; `src/condition.rs`, `parse_declaration`).
+#[test]
+fn each_declaration_outside_the_corpus_answers_its_own_sentence() {
+    let head = format!(
+        "@prefix ledger: <{NS}> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+    );
+    let cases: Vec<(&str, String, &str)> = vec![
+        (
+            "not Turtle",
+            "this is not Turtle".to_string(),
+            "the content is not Turtle a close condition can be read from (Parser error at line 1 between columns 1 and 5: this is not a valid \
+             subject or graph name); send one \
+             ledger:Condition with its ledger:requires. Nothing was written.",
+        ),
+        (
+            "no Condition",
+            format!("{head}<urn:test:r> rdfs:label \"x\" ; ledger:partyLink ledger:parent ."),
+            "the content declares no ledger:Condition; give one node of that type with its \
+             ledger:requires. Nothing was written.",
+        ),
+        (
+            "more than one Condition",
+            format!(
+                "{head}<urn:test:a> a ledger:Condition ; ledger:requires <urn:test:r> .\n\
+                 <urn:test:b> a ledger:Condition ; ledger:requires <urn:test:r> .\n\
+                 <urn:test:r> rdfs:label \"x\" ; ledger:partyLink ledger:parent ."
+            ),
+            "the content declares 2 ledger:Condition nodes; an item has one close condition, so \
+             give one. Nothing was written.",
+        ),
+        (
+            "a literal requirement",
+            format!("{head}<urn:test:c> a ledger:Condition ; ledger:requires \"x\" ."),
+            "requirement 1 is a literal; ledger:requires takes a requirement node with its \
+             rdfs:label and its parties. Nothing was written.",
+        ),
+        (
+            "more than one partyLink",
+            format!(
+                "{head}<urn:test:c> a ledger:Condition ; ledger:requires <urn:test:r> .\n\
+                 <urn:test:r> rdfs:label \"x\" ; ledger:partyLink ledger:parent, ledger:blocks ."
+            ),
+            "requirement 1 has 2 ledger:partyLink values; give one of ledger:parent, \
+             ledger:related or ledger:blocks. Nothing was written.",
+        ),
+        (
+            "more than one partyLabel",
+            format!(
+                "{head}<urn:test:c> a ledger:Condition ; ledger:requires <urn:test:r> .\n\
+                 <urn:test:r> rdfs:label \"x\" ; ledger:partyLink ledger:parent ; \
+                 ledger:partyLabel \"a\", \"b\" ."
+            ),
+            "requirement 1 has 2 ledger:partyLabel values; give one. Nothing was written.",
+        ),
+    ];
+    let kernel = host();
+    append(&kernel, "Contract", &[]);
+    let before = graph(&kernel);
+    for (name, turtle, expected) in cases {
+        match try_declare(&kernel, "1", &turtle) {
+            Err(Error::InvalidArgument { name: arg, detail }) => {
+                assert_eq!(arg, "content", "{name}");
+                assert_eq!(detail, expected, "{name}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+    assert_eq!(
+        graph(&kernel),
+        before,
+        "a refused declaration wrote something"
+    );
+}
+
 #[test]
 fn a_declaration_is_refused_in_words_with_nothing_written() {
     let kernel = host();

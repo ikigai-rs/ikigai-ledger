@@ -618,6 +618,10 @@ impl Conditions {
 pub struct ConditionState {
     /// `true` when every requirement holds.
     pub met: bool,
+    /// Why it cannot be checked, in words, when the check would pass the host's bound on one
+    /// query (`met` is then `false`); absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<String>,
 }
 
 /// An item in the graph that nothing here can read, and what is wrong with it.

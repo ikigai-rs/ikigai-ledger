@@ -22,8 +22,24 @@ use std::collections::BTreeMap;
 
 use crate::condition::{self as cond, EvidenceKind, Parties};
 
-/// The kinds this host registers, fixed at boot.
-pub(crate) type Kinds = Arc<Vec<EvidenceKind>>;
+/// What this host checks a condition with, fixed at boot: the kinds it registers and the
+/// bound on one check's text. Reads as the kinds' slice.
+pub(crate) type Kinds = Arc<Checking>;
+
+/// The kinds a host registers and its bound on one check's SPARQL text (ledger #4825).
+#[derive(Debug, Clone)]
+pub(crate) struct Checking {
+    pub(crate) kinds: Vec<EvidenceKind>,
+    pub(crate) query_bytes: usize,
+}
+
+impl std::ops::Deref for Checking {
+    type Target = [EvidenceKind];
+
+    fn deref(&self) -> &[EvidenceKind] {
+        &self.kinds
+    }
+}
 
 /// The release that first checks a close condition: a host older than it closes over one.
 pub(super) const FIRST_CHECKING_RELEASE: &str = "0.27.6";
@@ -210,24 +226,96 @@ pub(super) async fn lists(client: &StoreClient<'_, '_>, item: &str) -> Result<co
     Ok(lists)
 }
 
-/// The missing query's rows for `item`: empty when its condition holds (or it has none). Made
-/// again from fresh lists while something written between the two reads makes them stale.
+/// ★ **A check too large to send** (ledger #4825, the second review of PR 175). The missing
+/// query lists the item's parties and their records in its own text, so an item with very many
+/// parties makes a check longer than the host's bound ([`Checking::query_bytes`], at most the
+/// store's own limit). The ledger measures the text before sending it and answers in its own
+/// sentence, never the store's: the item's detail says the condition cannot be checked, and
+/// everything that needs the answer is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct TooMany {
+    /// The items linked to the item, here or in another ledger.
+    pub(super) linked: usize,
+    /// The host's bound, in bytes.
+    pub(super) bound: usize,
+}
+
+/// What to do about a condition that cannot be checked.
+const TOO_MANY_REMEDY: &str = "Unlink the items that are not its parties, or remove the \
+                               condition under the write grant and check its parties by hand.";
+
+impl TooMany {
+    /// Why, as a clause.
+    fn because(&self) -> String {
+        format!(
+            "the {} {} linked to it and their records are more than one check holds within this \
+             host's bound of {} bytes of SPARQL",
+            self.linked,
+            if self.linked == 1 { "item" } else { "items" },
+            self.bound
+        )
+    }
+
+    /// The refusal of a read that needs the answer: the condition's faces and `met`.
+    pub(super) fn read(&self, short: &str) -> Error {
+        Error::Conflict(format!(
+            "{short}'s close condition cannot be checked: {}. {TOO_MANY_REMEDY}",
+            self.because()
+        ))
+    }
+
+    /// The refusal of an acknowledgment, before anything is written.
+    pub(super) fn acknowledgment(&self, short: &str) -> Error {
+        Error::Conflict(format!(
+            "The acknowledgment on {short} was not recorded: its close condition cannot be \
+             checked, because {}. Nothing was written. {TOO_MANY_REMEDY}",
+            self.because()
+        ))
+    }
+
+    /// The refusal of a `done` close, before anything is written.
+    pub(super) fn close(&self, short: &str) -> Error {
+        Error::Conflict(format!(
+            "{short} was not closed: its close condition cannot be checked, because {}. Nothing \
+             was written. {TOO_MANY_REMEDY}",
+            self.because()
+        ))
+    }
+
+    /// The item detail's line.
+    pub(super) fn line(&self, ledger: &Ledger, item: &Item) -> String {
+        format!(
+            "close condition: cannot be checked, because {}; see {}\n",
+            self.because(),
+            resource_iri(ledger, item)
+        )
+    }
+
+    /// The JSON detail's words, without the remedy.
+    pub(super) fn words(&self) -> String {
+        format!("cannot be checked, because {}", self.because())
+    }
+}
+
+/// The missing query's rows for `item`: empty when its condition holds (or it has none), or
+/// [`TooMany`] when its text would pass the host's bound. Made again from fresh lists while
+/// something written between the two reads makes them stale.
 pub(super) async fn missing(
     client: &StoreClient<'_, '_>,
     item: &str,
-    kinds: &[EvidenceKind],
-) -> Result<Vec<Missing>> {
+    kinds: &Checking,
+) -> Result<std::result::Result<Vec<Missing>, TooMany>> {
     let mut out = Vec::new();
     for _ in 0..LIST_ATTEMPTS {
         let lists = lists(client, item).await?;
-        let rows = client
-            .select(&cond::missing_query(
-                &client.ledger().graph(),
-                item,
-                kinds,
-                &lists,
-            )?)
-            .await?;
+        let text = cond::missing_query(&client.ledger().graph(), item, kinds, &lists)?;
+        if text.len() > kinds.query_bytes {
+            return Ok(Err(TooMany {
+                linked: lists.linked(),
+                bound: kinds.query_bytes,
+            }));
+        }
+        let rows = client.select(&text).await?;
         out = rows
             .iter()
             .filter_map(|row| {
@@ -245,7 +333,7 @@ pub(super) async fn missing(
     }
     out.sort();
     out.dedup();
-    Ok(out)
+    Ok(Ok(out))
 }
 
 /// One party of a requirement, as the faces show it.
@@ -413,13 +501,15 @@ impl Status {
 /// What a condition looks like now: everything the faces and the refusals say.
 pub(super) struct Report {
     pub(super) stored: Stored,
+    /// Set when the check would pass the host's bound: then nothing below is known.
+    pub(super) too_many: Option<TooMany>,
     pub(super) rows: Vec<Missing>,
     pub(super) parties: BTreeMap<String, Vec<(Party, Status)>>,
 }
 
 impl Report {
     pub(super) fn met(&self) -> bool {
-        self.rows.is_empty()
+        self.too_many.is_none() && self.rows.is_empty()
     }
 
     fn requirement_met(&self, req: &StoredRequirement) -> bool {
@@ -450,12 +540,22 @@ impl Report {
 pub(super) async fn report(
     client: &StoreClient<'_, '_>,
     item: &str,
-    kinds: &[EvidenceKind],
+    kinds: &Checking,
 ) -> Result<Option<Report>> {
     let Some(stored) = load(client, item).await? else {
         return Ok(None);
     };
-    let rows = missing(client, item, kinds).await?;
+    let rows = match missing(client, item, kinds).await? {
+        Ok(rows) => rows,
+        Err(too_many) => {
+            return Ok(Some(Report {
+                stored,
+                too_many: Some(too_many),
+                rows: Vec::new(),
+                parties: BTreeMap::new(),
+            }))
+        }
+    };
     let items = item_parties(client, item).await?;
     let acks = acknowledgments(client, item).await?;
     let mut parties = BTreeMap::new();
@@ -506,6 +606,7 @@ pub(super) async fn report(
     }
     Ok(Some(Report {
         stored,
+        too_many: None,
         rows,
         parties,
     }))
@@ -829,6 +930,9 @@ fn turtle_face(report: Option<&Report>) -> Result<Graph> {
 
 /// The item detail's one line, when the item has a close condition.
 pub(super) fn detail_line(ledger: &Ledger, item: &Item, report: &Report) -> String {
+    if let Some(too_many) = &report.too_many {
+        return too_many.line(ledger, item);
+    }
     let total = report.stored.requirements.len();
     let met = report
         .stored
@@ -872,6 +976,9 @@ impl Endpoint for ConditionEndpoint {
                 let want = wanted_face(inv, &READ_FACES)?;
                 let item = require_item(&client, id).await?;
                 let report = report(&client, &item.iri, &self.kinds).await?;
+                if let Some(too_many) = report.as_ref().and_then(|r| r.too_many.as_ref()) {
+                    return Err(too_many.read(&item.short()));
+                }
                 let graph = client.ledger().graph();
                 let repr = if want == JSON {
                     json_repr(
@@ -1177,7 +1284,10 @@ impl Endpoint for MetEndpoint {
             Err(other) => return Err(other),
         };
         let holds = load(&client, &item.iri).await?.is_some()
-            && missing(&client, &item.iri, &self.kinds).await?.is_empty();
+            && missing(&client, &item.iri, &self.kinds)
+                .await?
+                .map_err(|too_many| too_many.read(&item.short()))?
+                .is_empty();
         Ok(cached_in(
             plain(if holds { "true\n" } else { "false\n" }),
             &client.ledger().graph(),
@@ -1567,14 +1677,16 @@ impl AcknowledgmentEndpoint {
             v::REQUIRES,
             req.iri
         );
-        let answer = |missing: &[Missing]| -> Result<Representation> {
+        let answer = |missing: &[Missing], too_many: Option<&TooMany>| -> Result<Representation> {
             let mine: Vec<&Missing> = missing
                 .iter()
                 .filter(|row| {
                     row.requirement == req.iri && row.party.as_deref() == Some(&principal)
                 })
                 .collect();
-            let state = if mine.iter().any(|row| row.why == "not acknowledged") {
+            let state = if let Some(too_many) = too_many {
+                format!("its close condition {}", too_many.words())
+            } else if mine.iter().any(|row| row.why == "not acknowledged") {
                 "this party has not acknowledged".to_string()
             } else {
                 let kinds: Vec<String> = mine.iter().filter_map(|row| row.kind.clone()).collect();
@@ -1615,10 +1727,15 @@ impl AcknowledgmentEndpoint {
                 ),
             }))
         };
+        // ★ Read before the write, so a condition too large to check is refused with nothing
+        // written (ledger #4825, the second review of PR 175).
+        let before = missing(client, &item.iri, &self.kinds)
+            .await?
+            .map_err(|too_many| too_many.acknowledgment(&item.short()))?;
         let record = match token {
             Some(token) => {
                 // The answer the write will give, predicted from the rows with this one in.
-                let mut rows = missing(client, &item.iri, &self.kinds).await?;
+                let mut rows = before;
                 predict(
                     &mut rows,
                     &req,
@@ -1627,7 +1744,7 @@ impl AcknowledgmentEndpoint {
                     &evidence,
                     &self.kinds,
                 );
-                Some(token.triples(&answer(&rows)?, now))
+                Some(token.triples(&answer(&rows, None)?, now))
             }
             None => None,
         };
@@ -1673,8 +1790,12 @@ impl AcknowledgmentEndpoint {
                 resource_iri(client.ledger(), &item)
             )));
         }
-        let rows = missing(client, &item.iri, &self.kinds).await?;
-        answer(&rows)
+        // A party linked between the read and the write can make the check too large now: the
+        // acknowledgment stands, and its answer says the condition cannot be checked.
+        match missing(client, &item.iri, &self.kinds).await? {
+            Ok(rows) => answer(&rows, None),
+            Err(too_many) => answer(&[], Some(&too_many)),
+        }
     }
 
     /// The requirement an acknowledgment named, once `ack` is checked as the caller's own.
@@ -1819,22 +1940,26 @@ impl Gate {
     /// The check the close's first operation carries, from lists read now: the missing query's
     /// body as a `FILTER`, which holds when the item is already closed or nothing is missing.
     /// Empty when nothing is checked. Read again on every attempt, so a close made again after
-    /// a write in flight checks fresh lists.
+    /// a write in flight checks fresh lists. With it, how many items the lists link, for
+    /// [`TooMany`] when the whole update passes the host's bound.
     pub(super) async fn check(
         &self,
         client: &StoreClient<'_, '_>,
         item: &str,
         kinds: &[EvidenceKind],
-    ) -> Result<String> {
+    ) -> Result<(String, usize)> {
         if !self.checked() {
-            return Ok(String::new());
+            return Ok((String::new(), 0));
         }
         let lists = lists(client, item).await?;
-        Ok(format!(
-            "FILTER(EXISTS {{ <{item}> <{}> <{}> }} || NOT EXISTS {{ {} }})",
-            v::STATUS,
-            v::CLOSED,
-            cond::missing_pattern(item, kinds, &lists)?
+        Ok((
+            format!(
+                "FILTER(EXISTS {{ <{item}> <{}> <{}> }} || NOT EXISTS {{ {} }})",
+                v::STATUS,
+                v::CLOSED,
+                cond::missing_pattern(item, kinds, &lists)?
+            ),
+            lists.linked(),
         ))
     }
 
@@ -1984,7 +2109,7 @@ pub(super) async fn gate(
     item: &Item,
     reason: &str,
     override_reason: Option<&str>,
-    kinds: &[EvidenceKind],
+    kinds: &Checking,
 ) -> Result<Gate> {
     let short = item.short();
     if let Some(given) = override_reason {
@@ -2002,6 +2127,9 @@ pub(super) async fn gate(
     } else {
         None
     };
+    if let Some(too_many) = report.as_ref().and_then(|r| r.too_many.as_ref()) {
+        return Err(too_many.close(&short));
+    }
     let Some(report) = report else {
         if override_reason.is_some() {
             return Err(Error::InvalidArgument {
@@ -2089,9 +2217,13 @@ pub(super) fn copy_bound_refusal(short: &str, bound: &str) -> String {
 pub(super) async fn refusal_now(
     client: &StoreClient<'_, '_>,
     item: &Item,
-    kinds: &[EvidenceKind],
+    kinds: &Checking,
 ) -> Result<Option<Error>> {
     Ok(match report(client, &item.iri, kinds).await? {
+        Some(Report {
+            too_many: Some(too_many),
+            ..
+        }) => Some(too_many.close(&item.short())),
         Some(report) if !report.met() => Some(refusal(client.ledger(), item, &report, kinds)),
         _ => None,
     })
@@ -2120,7 +2252,7 @@ pub(super) async fn any(client: &StoreClient<'_, '_>) -> Result<bool> {
 /// The doctor's condition problems.
 pub(super) async fn problems(
     client: &StoreClient<'_, '_>,
-    kinds: &[EvidenceKind],
+    kinds: &Checking,
 ) -> Result<Vec<json::Problem>> {
     let ledger = client.ledger().clone();
     let mut out = Vec::new();
@@ -2161,7 +2293,11 @@ pub(super) async fn problems(
             continue;
         }
         let short = ledger.number(number);
-        let what = missing_sentences(&report, kinds);
+        let what = match &report.too_many {
+            // Closed while it cannot be checked (by an older writer): never counted met.
+            Some(too_many) => format!("its close condition {}.", too_many.words()),
+            None => missing_sentences(&report, kinds),
+        };
         out.push(problem(
             CHECKS[0],
             number,
@@ -2230,4 +2366,123 @@ pub(super) async fn problems(
         ));
     }
     Ok(out)
+}
+
+/// ★ **Each write enforces its own grant, past the kernel** (ledger #4825, the second review of
+/// PR 175). The kernel pre-checks the capability an action DECLARES, so a test through the
+/// kernel cannot tell a declare or remove that enforces `comment:` from one that enforces
+/// `write:`: the declared `write:` refuses a comment grant first. These call the endpoints
+/// directly, as the kernel would after its pre-check, under the grant one step short of the
+/// one each enforces: a weaker check inside lets the call reach the store (which a detached
+/// invocation cannot issue to) and fails with another error, not this denial.
+#[cfg(test)]
+mod enforced_past_the_kernel {
+    use super::*;
+    use ikigai_core::{ArgRef, Bindings, Capability, Iri, Request};
+
+    fn invoke(
+        endpoint: &dyn Endpoint,
+        verb: Verb,
+        iri: &str,
+        bindings: &Bindings,
+        scopes: &[&str],
+    ) -> Result<Representation> {
+        let capability = Capability::scoped(
+            scopes
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<String>>(),
+        )
+        .with_principal("urn:iki:host:gonk:client:owner")
+        .expect("a principal");
+        let request = Request::new(verb, Iri::parse(iri).expect("an IRI"))
+            .with_arg("content", ArgRef::Inline(b"irrelevant".to_vec()))
+            .with_arg("item", ArgRef::Inline(b"#1".to_vec()))
+            .with_arg("requirement", ArgRef::Inline(b"1".to_vec()));
+        let inv = Invocation::detached(&request, bindings, &capability);
+        futures::executor::block_on(endpoint.invoke(&inv))
+    }
+
+    fn denied(result: Result<Representation>, scope: &str, broader: &str) {
+        match result {
+            Err(Error::Denied(denial)) => assert_eq!(
+                denial.to_string(),
+                format!(
+                    "this capability holds neither `{scope}` nor `{broader}`, and this resource \
+                     takes either. A ledger grant names exactly one ledger, and a grant for \
+                     another verb (a worker's claim and comment, say) does not reach this one"
+                )
+            ),
+            Err(other) => panic!("not the endpoint's own denial: {other:?}"),
+            Ok(_) => panic!("allowed"),
+        }
+    }
+
+    #[test]
+    fn declare_and_remove_enforce_write_not_comment() {
+        let endpoint = ConditionEndpoint {
+            kinds: Arc::new(Checking {
+                kinds: Vec::new(),
+                query_bytes: cond::DEFAULT_QUERY_BYTES,
+            }),
+            participants: None,
+        };
+        let mut bindings = Bindings::new();
+        bindings.insert("ledger", "default");
+        bindings.insert("id", "1");
+        let comment = [
+            "urn:cap:ledger:read:default",
+            "urn:cap:ledger:comment:default",
+            "urn:cap:ledger:close:default",
+        ];
+        for verb in [Verb::Sink, Verb::Delete] {
+            let result = invoke(
+                &endpoint,
+                verb,
+                "urn:iki:ledger:default:item:1:condition",
+                &bindings,
+                &comment,
+            );
+            match result {
+                Err(Error::Denied(denial)) => assert_eq!(
+                    denial.to_string(),
+                    "this capability does not hold `urn:cap:ledger:write:default`. A ledger \
+                     grant names exactly one ledger — holding a grant over another ledger \
+                     satisfies the declared family `urn:cap:ledger:write:*` but not this \
+                     resource, which is the point of naming them",
+                    "{verb:?}"
+                ),
+                Err(other) => panic!("{verb:?}: not the endpoint's own denial: {other:?}"),
+                Ok(_) => panic!("{verb:?}: allowed under comment:"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_acknowledgment_enforces_comment_not_read() {
+        let endpoint = AcknowledgmentEndpoint {
+            kinds: Arc::new(Checking {
+                kinds: Vec::new(),
+                query_bytes: cond::DEFAULT_QUERY_BYTES,
+            }),
+            participants: None,
+            tokens: replay::Tokens::new(replay::DEFAULT_WINDOW),
+        };
+        let mut bindings = Bindings::new();
+        bindings.insert("ledger", "default");
+        denied(
+            invoke(
+                &endpoint,
+                Verb::Sink,
+                "urn:iki:ledger:default:acknowledgment",
+                &bindings,
+                &[
+                    "urn:cap:ledger:read:default",
+                    "urn:cap:ledger:close:default",
+                ],
+            ),
+            "urn:cap:ledger:comment:default",
+            "urn:cap:ledger:write:default",
+        );
+    }
 }

@@ -374,8 +374,16 @@ $ sink urn:iki:ledger:close item=12
   `src/condition/lists.rq` for the item first, fill `$GRAPH`, `$ITEM`, `$KINDS` and each list,
   and run it through `urn:iki:store:graph-select` to audit the ledger's answer. The lists keep a
   close's check in proportion to its item and its parties: measured, 18 quads plus 10 for each
-  item party, so about 25,000 parties under the store's default copy bound of 250,000 quads.
-  Past the host's bound the close is refused in words that name the bound, with nothing written. The ready condition (`when=ready`) is not in this release and is refused.
+  item party of the store's copy bound (250,000 quads by default). But the check also lists the
+  parties in its own text, about 934 bytes each, and a checked close holds the store's write
+  for longer than in proportion to its parties (0.9 s at 100, 2.7 s at 200, 18 s and more near
+  1,100). So the ledger bounds the check at 128 KiB by default: **a condition checks up to 120
+  parties** (measured in a release build, `tests/close_condition_query_bound.rs`; a close at 120
+  holds the write about half a second). `SpaceConfig::condition_query_bytes` raises it up to
+  the store's own limit of 1 MiB, about 1,100 parties, or lowers it. Past it the ledger answers
+  in its own words, with nothing written: the item's detail says `close condition: cannot be
+  checked, because …`, and the condition's faces, `met`, an acknowledgment and the close are
+  refused, naming the bound in bytes. The ready condition (`when=ready`) is not in this release and is refused.
 
 ## Ledgers: a name, not a tag and not an argument
 

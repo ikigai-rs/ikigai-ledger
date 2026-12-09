@@ -448,6 +448,7 @@ pub struct SpaceConfig {
     write_shapes: Vec<crate::shapes::WriteShape>,
     resend_window: std::time::Duration,
     evidence_kinds: Vec<crate::condition::EvidenceKind>,
+    condition_query_bytes: usize,
 }
 
 impl Default for SpaceConfig {
@@ -461,6 +462,7 @@ impl Default for SpaceConfig {
             write_shapes: Vec::new(),
             resend_window: replay::DEFAULT_WINDOW,
             evidence_kinds: Vec::new(),
+            condition_query_bytes: crate::condition::DEFAULT_QUERY_BYTES,
         }
     }
 }
@@ -473,6 +475,21 @@ impl SpaceConfig {
     /// `urn:iki:ledger:evidence-kind:name:{name}`, never in a ledger's graph.
     pub fn evidence_kinds(mut self, kinds: Vec<crate::condition::EvidenceKind>) -> Self {
         self.evidence_kinds = kinds;
+        self
+    }
+
+    /// The most SPARQL text, in bytes, one check of a close condition may send (ledger #4825,
+    /// the second review of PR 175): [`crate::condition::DEFAULT_QUERY_BYTES`] (128 KiB, about
+    /// 120 parties) by default, and never more than the store's own limit,
+    /// [`crate::condition::MOST_QUERY_BYTES`] (a larger value is lowered to it; about 1,100
+    /// parties). The check lists an item's parties and their records in its text, so an item
+    /// with more parties than fit is answered in the ledger's own sentence: its detail says the
+    /// condition cannot be checked, and a close, `met`, the condition's faces and an
+    /// acknowledgment are refused. ⚠ A checked close holds the store's write for longer than in
+    /// proportion to its parties (about 1 s at 100, 3 s at 200, 18 s and more near 1,100):
+    /// raise it knowing that every writer waits.
+    pub fn condition_query_bytes(mut self, bytes: usize) -> Self {
+        self.condition_query_bytes = bytes.min(crate::condition::MOST_QUERY_BYTES);
         self
     }
 
@@ -610,7 +627,10 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
     let lapse_routes: lapse::Routes = Arc::new(config.lapse_routes);
     let shapes: crate::shapes::WriteShapes = Arc::new(config.write_shapes);
     let tokens = replay::Tokens::new(config.resend_window);
-    let kinds: condition::Kinds = Arc::new(config.evidence_kinds);
+    let kinds: condition::Kinds = Arc::new(condition::Checking {
+        kinds: config.evidence_kinds,
+        query_bytes: config.condition_query_bytes,
+    });
     // ⚠ **Bind order is resolution order** (`EndpointSpace` takes the first grammar that
     // matches), and the two ledger-less resources go FIRST. `urn:iki:ledger:policy:next`
     // would otherwise be read as the `next` resource of a ledger called `policy` — which
@@ -2902,13 +2922,16 @@ impl Endpoint for ItemEndpoint {
                 let mut item = require_item(&client, id).await?;
                 across::decorate(inv, &client, &mut item).await?;
                 if want == JSON {
-                    let met = condition::report(&client, &item.iri, &self.kinds)
+                    let state = condition::report(&client, &item.iri, &self.kinds)
                         .await?
-                        .map(|report| report.met());
+                        .map(|report| json::ConditionState {
+                            met: report.met(),
+                            unchecked: report.too_many.as_ref().map(|t| t.words()),
+                        });
                     let doc = json::ItemDocument {
                         schema: json::SCHEMA,
                         conditions: json::Conditions {
-                            close: met.map(|met| json::ConditionState { met }),
+                            close: state,
                             ready: None,
                         },
                         ledger: client.ledger().name().to_string(),
@@ -5516,7 +5539,7 @@ impl CloseEndpoint {
             let mut events = counts::StatusEvents::read(client, &item.iri).await?;
             let event_iri = events.mint(now)?;
             let marker = format!("{event_iri}:condition-held");
-            let check = gate.check(client, &item.iri, &self.kinds).await?;
+            let (check, linked) = gate.check(client, &item.iri, &self.kinds).await?;
             let fence = format!(
                 "{} {} {}",
                 fence_clause(&item.iri, epoch),
@@ -5624,6 +5647,21 @@ impl CloseEndpoint {
             } else {
                 format!("{}{}", crate::condition::PREFIXES, batch(&ops))
             };
+            // ★ Measured before it is sent (ledger #4825, the second review of PR 175): a check
+            // past the host's bound, or an update past the store's own limit, is refused in the
+            // ledger's sentence, never the store's, with nothing written. The bound is on the
+            // check, as `met` and the faces measure it, so they agree about which items can be
+            // closed; the close's own operations add about 36 KB beside it.
+            if gate.checked()
+                && (check.len() > self.kinds.query_bytes
+                    || update.len() > crate::condition::MOST_QUERY_BYTES)
+            {
+                return Err(condition::TooMany {
+                    linked,
+                    bound: self.kinds.query_bytes,
+                }
+                .close(&item.short()));
+            }
             match guarded_update(client, &[&item.iri], &update).await {
                 Err(error) if gate.checked() => {
                     return Err(condition::over_the_bound(&item, error))

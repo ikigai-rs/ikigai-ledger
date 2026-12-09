@@ -377,7 +377,26 @@ the doctor's checks are kept, and test it against the Rust evaluation it is buil
   once, with two pieces of evidence) beyond what the same close copies without a condition,
   the same in a ledger of 300 unrelated items as in an empty one
   (`tests/close_condition_at_scale.rs`). Under the store's default bound of 250,000 quads that
-  is about 25,000 parties. Past the bound the close is refused, with nothing written:
+  would be about 25,000 parties, but it is not the bound that binds. **The query-size bound
+  binds first** (the second review of PR 175): the check lists the parties and their records in
+  its own SPARQL text, about 934 bytes a party, and the store refuses any text over
+  `MAX_SPARQL_BYTES` (1,048,576) before parsing it: measured in a release build
+  (`the_party_ceiling_at_the_store_limit`, `tests/close_condition_query_bound.rs`), a close and
+  `met` land with 1,100 parties and are refused at 1,110. And a checked close holds the store's
+  write for longer than in proportion to its parties: 0.9 s at 100, 2.7 s at 200, 12.7 s at 600,
+  and 18 s to 71 s from 1,000 on (`the_close_hold_by_parties`). So the ledger bounds the check
+  itself, at 128 KiB by default (`condition::DEFAULT_QUERY_BYTES`): **a condition checks up to
+  120 parties** (refused at 121, `the_party_ceiling_at_the_default_bound`), and a close at that
+  holds the write for about half a second. A host may raise the bound with
+  `SpaceConfig::condition_query_bytes`, up to the store's limit (about 1,100 parties), knowing
+  every writer waits. The ledger measures each check's text before sending it, and a close also
+  its whole update against the store's limit: past either, the item's detail says `close condition: cannot be checked,
+  because the 121 items linked to it and their records are more than one check holds within
+  this host's bound of 131072 bytes of SPARQL; see …`, and the condition's faces, `met`, an
+  acknowledgment and the close are refused in the ledger's own sentence (`Conflict`), never the
+  store's `InvalidArgument` on `query`; declare, remove and the doctor still land. A host that
+  wants a close's write held shorter lowers that bound. Past the copy bound the close is
+  refused, with nothing written:
   `#12 was not closed: checking its close condition inside the close needs more than this
   host's bound of 2000 quads, because its parties and their records hold more than that.
   Nothing was written. Ask the host to raise that bound, or remove the condition under the write

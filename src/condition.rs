@@ -180,6 +180,19 @@ pub fn shipped_evidence_kinds() -> Vec<EvidenceKind> {
     .collect()
 }
 
+/// The most SPARQL text one check of a close condition sends by default, 128 KiB (ledger #4825,
+/// the second review of PR 175). The check lists an item's parties and their records, about
+/// 934 bytes a party, so this is what bounds how many parties a condition can check: about
+/// 120. Chosen on the time a checked close holds the store's write, which grows faster than its
+/// parties (in a release build, 0.9 s at 100 parties, 2.7 s at 200, and 18 s to 71 s near
+/// [`MOST_QUERY_BYTES`]): `tests/close_condition_query_bound.rs`. A host sets another with
+/// [`crate::SpaceConfig::condition_query_bytes`], up to [`MOST_QUERY_BYTES`].
+pub const DEFAULT_QUERY_BYTES: usize = 128 * 1024;
+
+/// The most a host may set: the store's own limit, past which it refuses any query or update
+/// before parsing it. About 1,100 parties.
+pub const MOST_QUERY_BYTES: usize = ikigai_store::limits::MAX_SPARQL_BYTES;
+
 /// The read that finds the lists the missing query names, as published: `$GRAPH` and `$ITEM`
 /// are filled by [`lists_query`]. One row per IRI, `?list` naming its list.
 pub const LISTS_QUERY: &str = include_str!("condition/lists.rq");
@@ -230,6 +243,12 @@ impl Lists {
     /// How many IRIs all the lists hold together.
     pub fn len(&self) -> usize {
         self.lists.values().map(BTreeSet::len).sum()
+    }
+
+    /// How many items are linked to the item, here or in another ledger: the lists that grow
+    /// with its parties.
+    pub fn linked(&self) -> usize {
+        self.get("parties").count() + self.get("away").count()
     }
 
     /// Whether every list is empty.
