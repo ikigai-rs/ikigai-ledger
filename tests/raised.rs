@@ -77,7 +77,8 @@ fn a_raised_that_is_not_a_date_is_refused_before_anything_is_written() {
 /// ★ The question the predicate exists to answer: the open items, oldest CLAIM first. Items
 /// 1 and 4 are filed by hand; item 2 is filed after 1 but was raised months earlier, so it
 /// leads; item 3 was raised AFTER everything here was filed, so it comes last — the case that
-/// shows the `xsd:date` and the `xsd:dateTime` are compared as times, not ordered apart.
+/// shows the order is by when the claim arose. The query orders by the lexical forms: since
+/// oxigraph 0.5.14 the typed `xsd:date` and `xsd:dateTime` are ordered apart, as SPARQL allows.
 #[test]
 fn the_oldest_open_items_sort_by_when_they_were_raised() {
     let kernel = kernel();
@@ -101,7 +102,7 @@ fn the_oldest_open_items_sort_by_when_they_were_raised() {
                  ?item a ledger:Item ; ledger:number ?number ; dcterms:title ?title ;\n          \
                  ledger:status ledger:open ; dcterms:created ?created .\n    \
                  OPTIONAL { ?item ledger:raised ?raised }\n  }\n}\n\
-                 ORDER BY COALESCE(?raised, ?created)";
+                 ORDER BY COALESCE(STR(?raised), STR(?created))";
     let json: serde_json::Value = serde_json::from_str(&select(&kernel, query)).unwrap();
     let numbers: Vec<&str> = json["results"]["bindings"]
         .as_array()
