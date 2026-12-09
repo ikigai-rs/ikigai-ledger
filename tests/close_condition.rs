@@ -283,6 +283,108 @@ fn the_ledger_and_the_published_shape_agree_on_every_declaration() {
     );
 }
 
+/// What the declaring Sink answers for each refusing case of [`corpus`], exactly: one sentence
+/// that names the requirement, the term and what it accepts, on the argument `content`.
+const CORPUS_REFUSALS: &[(&str, &str)] = &[
+    (
+        "no label",
+        "requirement 1 has no rdfs:label; give its name in words. Nothing was written.",
+    ),
+    (
+        "two labels",
+        "requirement 1 has 2 rdfs:label values; give one. Nothing was written.",
+    ),
+    (
+        "a blank label",
+        "requirement 1's rdfs:label must be a plain string of at least one character; give its \
+         name in words. Nothing was written.",
+    ),
+    (
+        "both kinds of party",
+        "requirement 1 has both ledger:partyLink and ledger:partyPrincipal; give one. Nothing \
+         was written.",
+    ),
+    (
+        "another link",
+        "requirement 1's ledger:partyLink is <https://ikigai-rs.dev/ns/ledger#about>; it accepts \
+         ledger:parent, ledger:related or ledger:blocks. Nothing was written.",
+    ),
+    (
+        "a label without a link",
+        "requirement 1 has ledger:partyLabel without ledger:partyLink; a label only narrows \
+         linked items, so give the link or drop the label. Nothing was written.",
+    ),
+    (
+        "a label outside the grammar",
+        "requirement 1's ledger:partyLabel must be one label: a plain string of the letters A-Z \
+         a-z 0-9 and `.` `_` `:` `-`. Nothing was written.",
+    ),
+    (
+        "a zero minimum",
+        "requirement 1's ledger:minParties must be one positive integer, such as 3. Nothing was \
+         written.",
+    ),
+    (
+        "a minimum beside principals",
+        "requirement 1 has ledger:minParties beside ledger:partyPrincipal; every listed principal \
+         is needed, so give no minimum. Nothing was written.",
+    ),
+    (
+        "a literal kind",
+        "requirement 1's ledger:evidenceKind must be an IRI, such as \
+         urn:iki:ledger:evidence-kind:name:github-pull. Nothing was written.",
+    ),
+    (
+        "a literal principal",
+        "requirement 1's ledger:partyPrincipal must be a principal's IRI, not a literal or a \
+         blank node. Nothing was written.",
+    ),
+    (
+        "overridable not a boolean",
+        "ledger:overridable takes one xsd:boolean, true or false, and defaults to true. Nothing \
+         was written.",
+    ),
+    (
+        "no requirement",
+        "the condition has no requirement; give at least one with ledger:requires. Nothing was \
+         written.",
+    ),
+];
+
+/// ★ Each refusing case of the corpus, through the declaring Sink: its sentence, exactly, on
+/// `content`, with nothing written.
+#[test]
+fn each_refused_declaration_answers_its_own_sentence() {
+    let kernel = host();
+    append(&kernel, "Contract", &[]);
+    let before = graph(&kernel);
+    let mut pinned = 0;
+    for (name, turtle, accepted) in corpus() {
+        if accepted {
+            continue;
+        }
+        let expected = CORPUS_REFUSALS
+            .iter()
+            .find(|(case, _)| *case == name)
+            .map(|(_, sentence)| *sentence)
+            .unwrap_or_else(|| panic!("no pinned sentence for the corpus case {name}"));
+        match try_declare(&kernel, "1", &turtle) {
+            Err(Error::InvalidArgument { name: arg, detail }) => {
+                assert_eq!(arg, "content", "{name}");
+                assert_eq!(detail, expected, "{name}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        pinned += 1;
+    }
+    assert_eq!(pinned, CORPUS_REFUSALS.len());
+    assert_eq!(
+        graph(&kernel),
+        before,
+        "a refused declaration wrote something"
+    );
+}
+
 #[test]
 fn a_declaration_is_refused_in_words_with_nothing_written() {
     let kernel = host();
@@ -383,10 +485,9 @@ fn declaring_names_the_risk_records_an_edit_and_replacing_mints_new_requirements
         "{answer}"
     );
     assert!(
-        answer.ends_with(&format!(
-            "); a host older than {} writing this ledger will close it without checking\n",
-            env!("CARGO_PKG_VERSION")
-        )),
+        answer.ends_with(
+            "); a host older than 0.27.6 writing this ledger will close it without checking\n"
+        ),
         "{answer}"
     );
     let requirements = |kernel: &Kernel| {
@@ -1017,7 +1118,10 @@ impl Endpoint for BeforeUpdate {
         let closing = inv.request.target.as_str() == "urn:iki:store:graph-update"
             && inv
                 .inline_str("content")
-                .map(|u| u.contains("ledger:closeWhen") && u.contains("ledger:status"))
+                .map(|u| {
+                    (u.contains("ledger:closeWhen") && u.contains("ledger:status"))
+                        || u.contains(&format!("<{NS}acknowledges>"))
+                })
                 .unwrap_or(false);
         if closing {
             let first = self.armed.lock().unwrap().take();
@@ -1105,7 +1209,457 @@ fn a_party_reopened_between_the_read_and_the_update_leaves_nothing_written() {
     );
 }
 
+type Racing = (
+    Arc<OnceLock<Kernel>>,
+    Arc<Mutex<Option<Request>>>,
+    Arc<AtomicUsize>,
+);
+
+/// A kernel whose next close update first runs the armed request.
+fn racing() -> Racing {
+    let cell = Arc::new(OnceLock::new());
+    let armed = Arc::new(Mutex::new(None));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>;
+    let space = Fallback::new(vec![
+        Arc::new(Interleave {
+            inner: store,
+            kernel: Arc::clone(&cell),
+            armed: Arc::clone(&armed),
+            fired: Arc::clone(&fired),
+        }) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space_with(config())) as Arc<dyn Space>,
+    ]);
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(TickingClock::default()));
+    assert!(cell.set(kernel).is_ok());
+    (cell, armed, fired)
+}
+
+/// ★ **A list read before the update is checked whole inside it** (ledger #4825, the first
+/// review of PR 175). The close names its parties in `VALUES` lists it reads first, so the
+/// store copies only them; a child linked between that read and the update is in no list, and
+/// the template's last branch finds it, so the update writes nothing and the close is refused
+/// from a fresh read that names it.
+#[test]
+fn a_party_linked_between_the_read_and_the_update_leaves_nothing_written() {
+    let (cell, armed, fired) = racing();
+    let kernel = cell.get().unwrap();
+    append(kernel, "Governed", &[]);
+    append(kernel, "Child", &[]);
+    append(kernel, "Late child", &[]);
+    link(kernel, "#2", "#1", "parent");
+    declare(kernel, "1", ONE_CHILD);
+    sink(kernel, CLOSE, &[("item", "#2")]);
+    assert_eq!(met(kernel, "1"), "true\n");
+    *armed.lock().unwrap() = Some(
+        Request::new(Verb::Sink, Iri::parse("urn:iki:ledger:link").unwrap())
+            .with_arg("item", ArgRef::Inline(b"#3".to_vec()))
+            .with_arg("content", ArgRef::Inline(b"#1".to_vec()))
+            .with_arg("type", ArgRef::Inline(b"parent".to_vec())),
+    );
+    match try_verb(kernel, Verb::Sink, CLOSE, &[("item", "#1")]) {
+        Err(Error::Conflict(why)) => assert_eq!(
+            why,
+            "#1 was not closed: its close condition is not met. Each child is done: #3 is open. \
+             Nothing was written. Read urn:iki:ledger:item:1:condition for what is missing, or \
+             send the close again with override= and the reason."
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        1,
+        "the link ran inside the close"
+    );
+    assert!(
+        status(kernel, "1").contains("open"),
+        "{}",
+        status(kernel, "1")
+    );
+}
+
+/// The same for an acknowledgment withdrawn between the read and the update: the withdrawal is
+/// in no list, the last branch finds it, and the close is refused naming the principal.
+#[test]
+fn a_withdrawal_between_the_read_and_the_update_leaves_nothing_written() {
+    let (cell, armed, fired) = racing();
+    let kernel = cell.get().unwrap();
+    append(kernel, "Contract", &[]);
+    declare(
+        kernel,
+        "1",
+        &format!(
+            "@prefix ledger: <{NS}> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+             [] a ledger:Condition ; ledger:requires [ rdfs:label \"the owner signs off\" ; \
+             ledger:partyPrincipal <{OWNER}> ] ."
+        ),
+    );
+    let owner = worker(OWNER);
+    ack(kernel, &owner, &[("requirement", "1")]).unwrap();
+    assert_eq!(met(kernel, "1"), "true\n");
+    let made: serde_json::Value = serde_json::from_str(&select(
+        kernel,
+        &format!("SELECT ?a WHERE {{ GRAPH ?g {{ ?a a <{NS}Acknowledgment> }} }}"),
+    ))
+    .unwrap();
+    let made = made["results"]["bindings"][0]["a"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The withdrawal must be its maker's, so the armed request carries the owner's grant: it is
+    // issued under root by the interleaving store, which the principal check refuses, so it is
+    // written here as the acknowledgment Sink writes it.
+    *armed.lock().unwrap() = Some(
+        Request::new(Verb::Sink, Iri::parse("urn:iki:store:update").unwrap()).with_arg(
+            "content",
+            ArgRef::Inline(
+                format!(
+                    "INSERT DATA {{ GRAPH <urn:iki:ledger:graph:default> {{ \
+                     <urn:iki:ledger:default:comment:withdrawn-in-flight> \
+                     a <{NS}Comment> ; <{NS}withdraws> <{made}> ; <{NS}committer> <{OWNER}> }} }}"
+                )
+                .into_bytes(),
+            ),
+        ),
+    );
+    match try_verb(kernel, Verb::Sink, CLOSE, &[("item", "#1")]) {
+        Err(Error::Conflict(why)) => assert!(
+            why.starts_with(
+                "#1 was not closed: its close condition is not met. The owner signs off:"
+            ),
+            "{why}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        1,
+        "the withdrawal ran inside the close"
+    );
+    assert!(
+        status(kernel, "1").contains("open"),
+        "{}",
+        status(kernel, "1")
+    );
+}
+
+/// ★ Every refusal of the acknowledgment Sink, the close's `override=`, `when=` and the met
+/// resource's `{use}`, pinned exactly: each one sentence naming what is missing and what to do.
+#[test]
+fn each_condition_refusal_is_pinned_exactly() {
+    let kernel = host();
+    append(&kernel, "Contract", &[]);
+    let owner = worker(OWNER);
+    // No condition: nothing to acknowledge, and nothing to override.
+    match ack(&kernel, &owner, &[("requirement", "1")]) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "item");
+            assert_eq!(
+                detail,
+                "#1 has no close condition, so there is nothing to acknowledge; nothing was \
+                 written."
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    match try_verb(
+        &kernel,
+        Verb::Sink,
+        CLOSE,
+        &[("item", "#1"), ("override", "shipping anyway")],
+    ) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "override");
+            assert_eq!(
+                detail,
+                "#1's close is not checked against a close condition (it has none, it is \
+                 already closed, or the reason is not done), so there is nothing to override; \
+                 send the close without override=. Nothing was written."
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // `when=` and `{use}` that name no condition, and the ready condition on the met resource.
+    match try_verb(
+        &kernel,
+        Verb::Sink,
+        &condition_iri("1"),
+        &[("content", ONE_CHILD), ("when", "soon")],
+    ) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "when");
+            assert_eq!(
+                detail,
+                "`soon` is not a condition's use; send when=close. Nothing was written."
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    match try_verb(
+        &kernel,
+        Verb::Exists,
+        "urn:iki:ledger:item:1:condition:use:soon:met",
+        &[],
+    ) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "use");
+            assert_eq!(detail, "`soon` is not a condition's use; ask about close.");
+        }
+        other => panic!("{other:?}"),
+    }
+    match try_verb(
+        &kernel,
+        Verb::Exists,
+        "urn:iki:ledger:item:1:condition:use:ready:met",
+        &[],
+    ) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "use");
+            assert_eq!(
+                detail,
+                format!(
+                    "the ready condition is not available in this release ({}); ask about the \
+                     close condition, use close, instead.",
+                    env!("CARGO_PKG_VERSION")
+                )
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // A party that is no principal's IRI: a wildcard.
+    match try_declare(
+        &kernel,
+        "1",
+        &SIGN_OFF.replace(
+            "<urn:iki:host:gonk:client:owner>",
+            "<urn:iki:host:gonk:client:*>",
+        ),
+    ) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "content");
+            assert_eq!(
+                detail,
+                "requirement 2's party urn:iki:host:gonk:client:* is not a principal's IRI; give \
+                 the IRI a capability carries as its principal. Nothing was written."
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // A withdrawal of something that is not an acknowledgment, and of one since replaced.
+    declare(&kernel, "1", SIGN_OFF);
+    match ack(
+        &kernel,
+        &owner,
+        &[("withdraw", "urn:iki:ledger:default:comment:nothing")],
+    ) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "withdraw");
+            assert_eq!(
+                detail,
+                "urn:iki:ledger:default:comment:nothing is not an acknowledgment on #1; nothing \
+                 was written."
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    ack(&kernel, &owner, &[("requirement", "2")]).unwrap();
+    let made: serde_json::Value = serde_json::from_str(&select(
+        &kernel,
+        &format!("SELECT ?a WHERE {{ GRAPH ?g {{ ?a a <{NS}Acknowledgment> }} }}"),
+    ))
+    .unwrap();
+    let made = made["results"]["bindings"][0]["a"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    declare(&kernel, "1", SIGN_OFF);
+    match ack(&kernel, &owner, &[("withdraw", &made)]) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "withdraw");
+            assert_eq!(
+                detail,
+                format!(
+                    "{made} acknowledges a requirement of a declaration since replaced, so it \
+                     already counts for nothing; nothing was written."
+                )
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// ★ A declaration replaced while an acknowledgment is in flight: the acknowledgment's write
+/// finds its requirement gone, writes nothing, and says so.
+#[test]
+fn an_acknowledgment_in_flight_over_a_redeclaration_is_refused_in_words() {
+    let (cell, armed, fired) = racing();
+    let kernel = cell.get().unwrap();
+    append(kernel, "Contract", &[]);
+    declare(kernel, "1", SIGN_OFF);
+    *armed.lock().unwrap() = Some(
+        Request::new(Verb::Sink, Iri::parse(condition_iri("1")).unwrap())
+            .with_arg("content", ArgRef::Inline(SIGN_OFF.as_bytes().to_vec())),
+    );
+    match ack(kernel, &worker(OWNER), &[("requirement", "2")]) {
+        Err(Error::Conflict(why)) => assert_eq!(
+            why,
+            "#1's close condition was declared again while this acknowledgment was in flight, \
+             so it was not recorded; read urn:iki:ledger:item:1:condition and acknowledge the \
+             requirement it has now."
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        fired.load(Ordering::SeqCst),
+        1,
+        "the declare ran inside the acknowledgment"
+    );
+    assert_eq!(
+        count(
+            kernel,
+            &format!("SELECT ?a WHERE {{ GRAPH ?g {{ ?a a <{NS}Acknowledgment> }} }}")
+        ),
+        0
+    );
+}
+
 // ------------------------------------------------------------------- the resource
+
+/// A face with its minted IRIs named: the condition `{C}`, items `{I1}`..`{I4}` and the
+/// standing closes `{S2}`, `{S4}`, longest first so no IRI is cut inside another.
+fn named(face: &str, names: &[(&str, String)]) -> String {
+    let mut names = names.to_vec();
+    names.sort_by_key(|(_, iri)| std::cmp::Reverse(iri.len()));
+    let mut out = face.to_string();
+    for (name, iri) in names {
+        out = out.replace(&iri, name);
+    }
+    out
+}
+
+const JSON_FACE: &str = r##"{
+  "close": {
+    "iri": "{C}",
+    "met": false,
+    "overridable": true,
+    "requirements": [
+      {
+        "evidence_kinds": [
+          "urn:iki:ledger:evidence-kind:name:github-actions-run",
+          "urn:iki:ledger:evidence-kind:name:github-pull"
+        ],
+        "iri": "{C}:requirement:1",
+        "label": "each dependent repository moves its pin",
+        "link": "parent",
+        "met": false,
+        "min_parties": 3,
+        "number": 1,
+        "parties": [
+          {
+            "by": [
+              "{S2}"
+            ],
+            "display": "#2",
+            "missing_kinds": [],
+            "party": "{I2}",
+            "status": "done"
+          },
+          {
+            "by": [],
+            "display": "#3",
+            "missing_kinds": [],
+            "party": "{I3}",
+            "status": "open"
+          },
+          {
+            "by": [
+              "{S4}"
+            ],
+            "display": "#4",
+            "missing_kinds": [
+              "urn:iki:ledger:evidence-kind:name:github-actions-run"
+            ],
+            "party": "{I4}",
+            "status": "evidence-missing"
+          }
+        ],
+        "party_label": "pin-move"
+      },
+      {
+        "evidence_kinds": [],
+        "iri": "{C}:requirement:2",
+        "label": "the library's owner signs off",
+        "link": null,
+        "met": false,
+        "min_parties": null,
+        "number": 2,
+        "parties": [
+          {
+            "by": [],
+            "display": "urn:iki:host:gonk:client:owner",
+            "missing_kinds": [],
+            "party": "urn:iki:host:gonk:client:owner",
+            "status": "not-acknowledged"
+          }
+        ],
+        "party_label": null
+      }
+    ]
+  },
+  "item": {
+    "display": "#1",
+    "iri": "{I1}",
+    "number": 1
+  },
+  "ledger": "default",
+  "ready": null,
+  "schema": 1
+}"##;
+
+const TURTLE_FACE: &str = r##"@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix sig: <https://ikigai-rs.dev/ns/sign#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+<{C}:missing:1> a ledger:Missing ;
+	ledger:party <{I3}> ;
+	ledger:requirement <{C}:requirement:1> ;
+	ledger:why "open" .
+<{C}:missing:2> a ledger:Missing ;
+	ledger:evidenceKind <urn:iki:ledger:evidence-kind:name:github-actions-run> ;
+	ledger:party <{I4}> ;
+	ledger:requirement <{C}:requirement:1> ;
+	ledger:why "evidence missing" .
+<{C}:missing:3> a ledger:Missing ;
+	ledger:party <urn:iki:host:gonk:client:owner> ;
+	ledger:requirement <{C}:requirement:2> ;
+	ledger:why "not acknowledged" .
+<{C}:requirement:1> a ledger:Requirement ;
+	<http://www.w3.org/2000/01/rdf-schema#label> "each dependent repository moves its pin" ;
+	ledger:evidenceKind <urn:iki:ledger:evidence-kind:name:github-actions-run> , <urn:iki:ledger:evidence-kind:name:github-pull> ;
+	ledger:minParties 3 ;
+	ledger:partyLabel "pin-move" ;
+	ledger:partyLink ledger:parent .
+<{C}:requirement:2> a ledger:Requirement ;
+	<http://www.w3.org/2000/01/rdf-schema#label> "the library's owner signs off" ;
+	ledger:partyPrincipal <urn:iki:host:gonk:client:owner> .
+<{C}> a ledger:Condition ;
+	ledger:overridable true ;
+	ledger:requires <{C}:requirement:1> , <{C}:requirement:2> .
+"##;
+
+const NO_CONDITION_JSON_FACE: &str = r##"{
+  "close": null,
+  "item": {
+    "display": "#2",
+    "iri": "{I2}",
+    "number": 2
+  },
+  "ledger": "default",
+  "ready": null,
+  "schema": 1
+}"##;
 
 #[test]
 fn the_resource_faces_byte_for_byte() {
@@ -1124,33 +1678,38 @@ fn the_resource_faces_byte_for_byte() {
          requirement 2, the library's owner signs off: not met; 0 of 1 party done.\n\
          \x20 urn:iki:host:gonk:client:owner: has not acknowledged.\n"
     );
-    let json: serde_json::Value = serde_json::from_str(&source(
-        &kernel,
-        &condition_iri("1"),
-        &[("as", "application/json")],
-    ))
-    .unwrap();
-    assert_eq!(json["close"]["met"], false);
-    assert_eq!(json["close"]["overridable"], true);
-    assert_eq!(json["ready"], serde_json::Value::Null);
+    // ★ The JSON and Turtle faces byte for byte, with only the minted IRIs named.
+    let json_text = source(&kernel, &condition_iri("1"), &[("as", "application/json")]);
+    let json: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    let iri = |value: &serde_json::Value| value.as_str().unwrap().to_string();
     let parties = &json["close"]["requirements"][0]["parties"];
-    assert_eq!(parties[0]["status"], "done");
-    assert_eq!(parties[1]["status"], "open");
-    assert_eq!(parties[2]["status"], "evidence-missing");
-    assert_eq!(
-        parties[2]["missing_kinds"][0],
-        "urn:iki:ledger:evidence-kind:name:github-actions-run"
-    );
-    assert_eq!(
-        json["close"]["requirements"][1]["parties"][0]["status"],
-        "not-acknowledged"
-    );
+    let names = [
+        ("{C}", iri(&json["close"]["iri"])),
+        ("{I1}", iri(&json["item"]["iri"])),
+        ("{I2}", iri(&parties[0]["party"])),
+        ("{I3}", iri(&parties[1]["party"])),
+        ("{I4}", iri(&parties[2]["party"])),
+        ("{S2}", iri(&parties[0]["by"][0])),
+        ("{S4}", iri(&parties[2]["by"][0])),
+    ];
+    assert_eq!(named(&json_text, &names), JSON_FACE);
     let turtle = source(&kernel, &condition_iri("1"), &[("as", "text/turtle")]);
-    assert!(turtle.contains("ledger:Missing"), "{turtle}");
-    assert!(turtle.contains("\"not acknowledged\""), "{turtle}");
+    assert_eq!(named(&turtle, &names), TURTLE_FACE);
     assert!(
         !turtle.contains("_:"),
         "skolemized, no blank nodes: {turtle}"
+    );
+    // An item without a condition: `close` is null in JSON, and its Turtle face is empty.
+    assert_eq!(
+        named(
+            &source(&kernel, &condition_iri("2"), &[("as", "application/json")]),
+            &names
+        ),
+        NO_CONDITION_JSON_FACE
+    );
+    assert_eq!(
+        source(&kernel, &condition_iri("2"), &[("as", "text/turtle")]),
+        ""
     );
     // The item's detail gains one labeled line; its JSON says whether it is met.
     let detail = source(&kernel, "urn:iki:ledger:item:1", &[]);
@@ -1181,7 +1740,17 @@ fn the_resource_faces_byte_for_byte() {
         "urn:iki:ledger:item:1:condition:use:ready:met",
         &[],
     ) {
-        Err(Error::InvalidArgument { name, .. }) => assert_eq!(name, "use"),
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "use");
+            assert_eq!(
+                detail,
+                format!(
+                    "the ready condition is not available in this release ({}); ask about the \
+                     close condition, use close, instead.",
+                    env!("CARGO_PKG_VERSION")
+                )
+            );
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -1234,7 +1803,25 @@ fn each_action_takes_its_published_grant_and_no_more() {
     let commenter = principal(&["read", "comment"], OWNER);
     let closer = principal(&["read", "close"], OTHER);
     let writer = principal(&["read", "write"], OTHER);
-    let denied = |r: std::result::Result<String, Error>| matches!(r, Err(Error::Denied(_)));
+    // Each denial, exactly: the kernel's pre-check for the declared `write:`, and the
+    // endpoint's own sentence where the declaration is the ledger family.
+    let refused = |r: std::result::Result<String, Error>| -> String {
+        match r {
+            Err(Error::Denied(why)) => why.to_string(),
+            other => panic!("not denied: {other:?}"),
+        }
+    };
+    let needs_write = "capability does not grant `urn:cap:ledger:write:*` (declared by \
+                       `urn:iki:ledger:item:1:condition`; any grant under \
+                       `urn:cap:ledger:write:` satisfies it)";
+    let needs_comment = "this capability holds neither `urn:cap:ledger:comment:default` nor \
+                         `urn:cap:ledger:write:default`, and this resource takes either. A \
+                         ledger grant names exactly one ledger, and a grant for another verb (a \
+                         worker's claim and comment, say) does not reach this one";
+    let needs_close = "this capability holds neither `urn:cap:ledger:close:default` nor \
+                       `urn:cap:ledger:write:default`, and this resource takes either. A ledger \
+                       grant names exactly one ledger, and a grant for another verb (a worker's \
+                       claim and comment, say) does not reach this one";
     // Read: read: only.
     assert!(try_as(&kernel, &reader, Verb::Source, &condition_iri("1"), &[]).is_ok());
     assert!(try_as(
@@ -1247,20 +1834,20 @@ fn each_action_takes_its_published_grant_and_no_more() {
     .is_ok());
     // Declare and remove: write: only. The worker cannot excuse itself.
     for cap in [&reader, &commenter, &closer, &worker(OWNER)] {
-        assert!(denied(try_as(
-            &kernel,
-            cap,
-            Verb::Sink,
-            &condition_iri("1"),
-            &[("content", SIGN_OFF)]
-        )));
-        assert!(denied(try_as(
-            &kernel,
-            cap,
-            Verb::Delete,
-            &condition_iri("1"),
-            &[]
-        )));
+        assert_eq!(
+            refused(try_as(
+                &kernel,
+                cap,
+                Verb::Sink,
+                &condition_iri("1"),
+                &[("content", SIGN_OFF)]
+            )),
+            needs_write
+        );
+        assert_eq!(
+            refused(try_as(&kernel, cap, Verb::Delete, &condition_iri("1"), &[])),
+            needs_write
+        );
     }
     assert!(try_as(
         &kernel,
@@ -1271,25 +1858,34 @@ fn each_action_takes_its_published_grant_and_no_more() {
     )
     .is_ok());
     // Acknowledge: comment: (or write:); not read: or close: alone.
-    assert!(denied(ack(
-        &kernel,
-        &principal(&["read"], OWNER),
-        &[("requirement", "2")]
-    )));
-    assert!(denied(ack(
-        &kernel,
-        &principal(&["read", "close"], OWNER),
-        &[("requirement", "2")]
-    )));
+    assert_eq!(
+        refused(ack(
+            &kernel,
+            &principal(&["read"], OWNER),
+            &[("requirement", "2")]
+        )),
+        needs_comment
+    );
+    assert_eq!(
+        refused(ack(
+            &kernel,
+            &principal(&["read", "close"], OWNER),
+            &[("requirement", "2")]
+        )),
+        needs_comment
+    );
     assert!(ack(&kernel, &commenter, &[("requirement", "2")]).is_ok());
     // Close over it: close: with override=; the worker cannot.
-    assert!(denied(try_as(
-        &kernel,
-        &worker(OWNER),
-        Verb::Sink,
-        CLOSE,
-        &[("item", "#1"), ("override", "x")]
-    )));
+    assert_eq!(
+        refused(try_as(
+            &kernel,
+            &worker(OWNER),
+            Verb::Sink,
+            CLOSE,
+            &[("item", "#1"), ("override", "x")]
+        )),
+        needs_close
+    );
     assert!(try_as(
         &kernel,
         &closer,
@@ -1420,6 +2016,8 @@ fn rows_of(store: &oxigraph::store::Store, _graph: &str) -> Vec<(String, String,
          OPTIONAL {{ ?m <{NS}party> ?p }} OPTIONAL {{ ?m <{NS}evidenceKind> ?k }} }}"
     );
     let mut out = Vec::new();
+    // `Store::query` is deprecated in the oxigraph this test builds against, in favor of
+    // `SparqlEvaluator`; this reads one local Turtle face and stays on the older, simpler call.
     #[allow(deprecated)]
     if let oxigraph::sparql::QueryResults::Solutions(solutions) =
         store.query(query.as_str()).unwrap()
@@ -1503,15 +2101,42 @@ fn the_published_template_answers_the_rows_the_endpoint_answers() {
         if rng.next(2) == 0 {
             ack(&kernel, &worker(OTHER), &[("requirement", "2")]).unwrap();
         }
+        let reader = Capability::scoped([
+            "urn:cap:store:read:graph:urn:iki:ledger:graph:default".to_string()
+        ]);
+        // The lists first, through the published lists.rq, as an auditor would.
+        let listed = try_as(
+            &kernel,
+            &reader,
+            Verb::Source,
+            "urn:iki:store:graph-select",
+            &[
+                ("graph", "urn:iki:ledger:graph:default"),
+                (
+                    "query",
+                    &condition::lists_query("urn:iki:ledger:graph:default", &item).unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+        let mut lists = condition::Lists::default();
+        for row in listed["results"]["bindings"].as_array().unwrap() {
+            lists
+                .push(
+                    row["list"]["value"].as_str().unwrap(),
+                    row["iri"]["value"].as_str().unwrap(),
+                )
+                .unwrap();
+        }
+        assert!(!lists.is_empty(), "seed {seed}");
         let query = condition::missing_query(
             "urn:iki:ledger:graph:default",
             &item,
             &shipped_evidence_kinds(),
+            &lists,
         )
         .unwrap();
-        let reader = Capability::scoped([
-            "urn:cap:store:read:graph:urn:iki:ledger:graph:default".to_string()
-        ]);
         let answer = try_as(
             &kernel,
             &reader,
@@ -1600,10 +2225,12 @@ fn the_doctor_names_each_condition_problem_with_its_remedy() {
         "{doctor}"
     );
     assert!(
-        doctor.contains(&format!(
-            "remedy for condition-closed-unmet on #1: a writer older than {} is the likely cause: upgrade every host that writes this ledger, then reopen #1 (`sink urn:iki:ledger:reopen item=1`) or record what is missing; see urn:iki:ledger:item:1:condition",
-            env!("CARGO_PKG_VERSION")
-        )),
+        doctor.contains(
+            "remedy for condition-closed-unmet on #1: a writer older than 0.27.6 is the likely \
+             cause: upgrade every host that writes this ledger, then reopen #1 (`sink \
+             urn:iki:ledger:reopen item=1`) or record what is missing; see \
+             urn:iki:ledger:item:1:condition"
+        ),
         "{doctor}"
     );
     assert!(
@@ -1804,10 +2431,12 @@ fn a_ledger_named_acknowledgment_refuses_to_start_until_renamed() {
     );
     let child = source(&kernel, "urn:iki:ledger:acks-renamed:item:2", &[]);
     assert!(child.contains("lane-a"), "the claim moved: {child}");
+    // The link moved with it: the parent line names the parent under the new name.
     assert!(
-        child.contains("acks-renamed#1") || child.contains("parent"),
+        child.contains("\n  parent:   urn:iki:ledger:acks-renamed:item:"),
         "the link moved: {child}"
     );
+    assert!(!child.contains("acknowledgment"), "{child}");
     assert_eq!(
         count(
             &kernel,
@@ -1819,5 +2448,72 @@ fn a_ledger_named_acknowledgment_refuses_to_start_until_renamed() {
     assert_eq!(
         count(&kernel, "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o FILTER(CONTAINS(STR(?s), \"ledger:acknowledgment:\") || CONTAINS(STR(?g), \"graph:acknowledgment\")) } }"),
         0
+    );
+}
+
+/// ★ **What each new action declares, pinned** (the first review of PR 175): the kernel offers
+/// and pre-checks by the declaration, so a lowered one (a Sink declaring only `read:`) would
+/// over-offer in the manifold even while the endpoint's own check still denied. The
+/// acknowledgment Sink takes `comment:` or `write:`, which a declaration can only say as the
+/// ledger family, as the close and the comment Sinks do.
+#[test]
+fn each_new_action_declares_exactly_what_it_enforces() {
+    let space = ikigai_ledger::space_with(config());
+    let declared = |iri: &str| -> Vec<(String, Vec<String>)> {
+        let Resolution::Hit(resolved) = space.resolve(
+            &Request::new(Verb::Meta, Iri::parse(iri).unwrap()),
+            &Scope::empty(),
+        ) else {
+            panic!("{iri} does not resolve");
+        };
+        resolved
+            .endpoint
+            .describe()
+            .action_specs()
+            .iter()
+            .map(|spec| (format!("{:?}", spec.verb), spec.requires.clone()))
+            .collect()
+    };
+    let scopes = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let write = scopes(&[
+        "urn:cap:ledger:write:*",
+        "urn:cap:store:read:graph:*",
+        "urn:cap:store:write:graph:*",
+    ]);
+    assert_eq!(
+        declared("urn:iki:ledger:item:1:condition"),
+        vec![
+            (
+                "Source".to_string(),
+                scopes(&["urn:cap:ledger:read:*", "urn:cap:store:read:graph:*"])
+            ),
+            ("Sink".to_string(), write.clone()),
+            ("Delete".to_string(), write),
+        ]
+    );
+    assert_eq!(
+        declared("urn:iki:ledger:item:1:condition:use:close:met"),
+        vec![(
+            "Exists".to_string(),
+            scopes(&["urn:cap:ledger:read:*", "urn:cap:store:read:graph:*"])
+        )]
+    );
+    assert_eq!(
+        declared("urn:iki:ledger:acknowledgment"),
+        vec![(
+            "Sink".to_string(),
+            scopes(&[
+                "urn:cap:ledger:*",
+                "urn:cap:store:read:graph:*",
+                "urn:cap:store:write:graph:*",
+            ])
+        )]
+    );
+    assert_eq!(
+        declared("urn:iki:ledger:evidence-kind:name:github-pull"),
+        vec![
+            ("Source".to_string(), scopes(&["urn:cap:ledger:read:*"])),
+            ("Exists".to_string(), scopes(&["urn:cap:ledger:read:*"])),
+        ]
     );
 }

@@ -9,10 +9,16 @@ patch (0.27.6), the declaration's rules are checked in Rust and published as
 `ledger:ConditionShape`, only `reason=done` is governed, the shipped kinds are offered and not
 registered by default, a principal party is one principal IRI, `when=ready` is refused, and an
 item party in another ledger counts as missing. The built missing query is
-`src/condition/missing.rq`. It differs from the text below in two ways: it names each link
+`src/condition/missing.rq`. It differs from the text below in three ways. It names each link
 inside its own `UNION` branch, since a `FILTER` on the outer `?link` there runs before `?link` is
-bound (so the reverse `related` branch below never matches), and it adds the parties in another
-ledger. Steps 2 and 3 are not built.
+bound (so the reverse `related` branch below never matches). It adds the parties in another
+ledger. And every pattern in it names a constant of the item or sits beside a `VALUES` list of
+the IRIs it may match (the condition, its requirements, the parties, their status events, the
+item's mirror and link nodes, the acknowledgments and their withdrawals), which the ledger reads
+first through the published `src/condition/lists.rq`; a last branch answers a row for anything
+written since that read the lists would miss, so a stale list fails closed. That keeps a close's
+check in proportion to its item and its parties, never the ledger (see "Cost" below). Steps 2
+and 3 are not built.
 
 ## The claim, reproduced
 
@@ -93,7 +99,7 @@ Every new term lives in `src/vocabulary.ttl` under `ledger:`, like the rest.
 | `rdfs:label` | on a requirement | Its name in words, shown on every face (`each dependent repository moves its pin`). Required. |
 | `ledger:partyLink` | property, requirement to one of `ledger:parent`, `ledger:related`, `ledger:blocks` | The parties are the items linked to the condition's item by this link (see "Item parties"). |
 | `ledger:partyLabel` | property, requirement to a label literal | Optional, at most one, only with `ledger:partyLink`: only linked items holding this label are parties. |
-| `ledger:partyPrincipal` | property, requirement to a principal IRI | Repeatable. The parties are these principals (see "Principal parties"). A requirement has `partyLink` or `partyPrincipal`, never both. |
+| `ledger:partyPrincipal` | property, requirement to a principal IRI | Repeatable. The parties are these principals (see "Principal parties"), each the principal's own IRI, as a capability carries it: the scope form `urn:cap:principal:{iri}` is refused, naming the IRI to give. A requirement has `partyLink` or `partyPrincipal`, never both. |
 | `ledger:evidenceKind` | property, requirement to an evidence kind IRI | Repeatable, possibly none. Every party's part must carry evidence of every kind listed. |
 | `ledger:minParties` | property, requirement to `xsd:positiveInteger` | Optional, default 1. A requirement whose party set is smaller does not hold. For principal parties it is always the number listed. |
 | `ledger:overridable` | property, condition to `xsd:boolean` | Optional, default true. False forbids a close that overrides this condition (see "Override"). Not meaningful on a ready condition, and refused there. |
@@ -129,7 +135,7 @@ are skolemized by the ledger, and the request names no IRI of its own:
        ledger:evidenceKind kind:github-pull, kind:github-actions-run
    ] , [
        rdfs:label "the library's owner signs off" ;
-       ledger:partyPrincipal <urn:cap:principal:urn:iki:host:gonk:client:4f1c…>
+       ledger:partyPrincipal <urn:iki:host:gonk:client:4f1c…>
    ] .
 ```
 
@@ -141,7 +147,7 @@ Stored, it reads (prefixes as above, plus `xsd:` and `dcterms:`):
     ledger:onItem <urn:iki:ledger:default:item:01m…> ;
     ledger:overridable true ;
     ledger:requires <…:condition:close:01n…:requirement:1>, <…:condition:close:01n…:requirement:2> ;
-    ledger:committer <urn:cap:principal:…dispatcher> ;
+    ledger:committer <urn:iki:host:gonk:client:…dispatcher> ;
     ledger:committedAt "2026-12-06T18:00:00.000Z"^^xsd:dateTime ;
     ledger:itemRevision 7 .
 ```
@@ -214,7 +220,7 @@ through a new Sink:
 
 ```text
 $ sink urn:iki:ledger:acknowledgment item=12 requirement=2 evidence=https://github.com/acme/lib/pull/88 <<< "Signed off for the 2.0 contract."
-acknowledged #12 for "the library's owner signs off" as urn:cap:principal:…4f1c: nothing more is needed from this party
+acknowledged #12 for "the library's owner signs off" as urn:iki:host:gonk:client:…4f1c: nothing more is needed from this party
 ```
 
 - **Who made it is the verified committer, and nothing else.** An acknowledgment counts for the
@@ -367,6 +373,16 @@ the doctor's checks are kept, and test it against the Rust evaluation it is buil
   measures that bound. The party set grows as items are linked, so it cannot be bounded at
   declaration; a close whose condition has more parties than one update can check is refused
   in words that say so and name the bound, and is never let through.
+  **Built:** a condition-checked close copies 18 quads plus 10 for each item party (closed
+  once, with two pieces of evidence) beyond what the same close copies without a condition,
+  the same in a ledger of 300 unrelated items as in an empty one
+  (`tests/close_condition_at_scale.rs`). Under the store's default bound of 250,000 quads that
+  is about 25,000 parties. Past the bound the close is refused, with nothing written:
+  `#12 was not closed: checking its close condition inside the close needs more than this
+  host's bound of 2000 quads, because its parties and their records hold more than that.
+  Nothing was written. Ask the host to raise that bound, or remove the condition under the write
+  grant and check its parties by hand.` (`Conflict`), never the store's `InvalidArgument` on
+  `content`.
 
 ## Close
 
@@ -375,7 +391,7 @@ nothing, the close proceeds exactly as today. When it answers rows, the close is
 `Conflict` and nothing is written:
 
 ```text
-#12 was not closed: its close condition is not met. Each dependent repository moves its pin: #15 is open; #14 is closed done without a CI run. The library's owner signs off: urn:cap:principal:…4f1c has not acknowledged. Nothing was written. Read urn:iki:ledger:default:item:12:condition for what is missing, or send the close again with override= and the reason.
+#12 was not closed: its close condition is not met. Each dependent repository moves its pin: #15 is open; #14 is closed done without a CI run. The library's owner signs off: urn:iki:host:gonk:client:…4f1c has not acknowledged. Nothing was written. Read urn:iki:ledger:default:item:12:condition for what is missing, or send the close again with override= and the reason.
 ```
 
 - **The update decides, not the read before it** (as ledger #2764 made a close's status the
@@ -406,7 +422,7 @@ close is, and records on its `ledger:StatusEvent`, in the same update:
 - `ledger:overrodeMissing` each party the missing query named, as an item IRI or principal IRI.
 
 It answers `closed #12 done, overriding its close condition: 2 parties had not done their part
-(#15 is open; urn:cap:principal:…4f1c has not acknowledged). Reason: cli is retired, its pin will
+(#15 is open; urn:iki:host:gonk:client:…4f1c has not acknowledged). Reason: cli is retired, its pin will
 not move.` The item's history names the override and its reason in words, and the doctor does
 not report it.
 
@@ -442,7 +458,7 @@ requirement 1, each dependent repository moves its pin: not met; 2 of 3 parties 
   #15 Move cli's pin: open.
   #16 Move docs' pin: closed done, but without a CI run.
 requirement 2, the library's owner signs off: met.
-  urn:cap:principal:…4f1c: acknowledged at 2026-12-06T18:20:00.000Z, with a pull request.
+  urn:iki:host:gonk:client:…4f1c: acknowledged at 2026-12-06T18:20:00.000Z, with a pull request.
 ```
 
 The first line is the answer a dashboard needs. The JSON face carries the same as
@@ -484,7 +500,7 @@ note recommends no, since an unmet condition is not a `blocks` edge, and the lis
 the evaluation on every page:
 
 ```text
-  not #12: waiting on its ready condition: the library's owner signs off: urn:cap:principal:…4f1c has not acknowledged
+  not #12: waiting on its ready condition: the library's owner signs off: urn:iki:host:gonk:client:…4f1c has not acknowledged
 ```
 
 JSON names it `why: "ready-condition"`, with the first missing row. Only items that carry a
@@ -562,11 +578,11 @@ as the existing notes on IRIs say.
 | close, not met and not overridable | `#12 was not closed: its close condition is not met, and it does not allow an override. {…} Nothing was written. Wait for the missing parts, or remove the condition under the write grant.` (`Conflict`) |
 | override on a condition that holds | `#12's close condition is met, so there is nothing to override; send the close without override=. Nothing was written.` (`InvalidArgument` on `override`) |
 | override with an empty reason | `override= needs a reason in words, which the close records; nothing was written.` (`InvalidArgument`) |
-| acknowledgment from a principal not listed | `#12's requirement "the library's owner signs off" lists urn:cap:principal:…4f1c as its party, not urn:cap:principal:…9a0b, so the acknowledgment was not recorded.` (`Denied`) |
+| acknowledgment from a principal not listed | `#12's requirement "the library's owner signs off" lists urn:iki:host:gonk:client:…4f1c as its party, not urn:iki:host:gonk:client:…9a0b, so the acknowledgment was not recorded.` (`Denied`) |
 | acknowledgment without a principal | `this capability carries no principal, so an acknowledgment could not say who made it; nothing was written.` (`Denied`) |
 | acknowledgment on an item-party requirement | `#12's requirement "each dependent repository moves its pin" is met by closing each party item done with its evidence, not by an acknowledgment; nothing was written.` (`InvalidArgument` on `requirement`) |
 | acknowledgment, unknown requirement | `#12's close condition has requirements 1 and 2, not 3; nothing was written.` (`InvalidArgument`) |
-| withdraw someone else's | `{ack IRI} was made by urn:cap:principal:…, and only its maker may withdraw it; nothing was written.` (`Denied`) |
+| withdraw someone else's | `{ack IRI} was made by urn:iki:host:gonk:client:…, and only its maker may withdraw it; nothing was written.` (`Denied`) |
 | acknowledgment answer, partial | `acknowledged #12 for "{label}" as {principal}: still missing a CI run` |
 | declaration fails the shape | `requirement 1 has both ledger:partyLink and ledger:partyPrincipal; give one. Nothing was written.` (`InvalidArgument` on `content`) |
 | declaration, unknown kind | `requirement 1 names the evidence kind urn:iki:ledger:evidence-kind:name:jenkins-run, which this host does not register; it registers github-pull, github-commit and github-actions-run. Nothing was written.` (`InvalidArgument`) |
@@ -633,8 +649,10 @@ points those tests at it. Then:
   words that name the ledger and the remedy: `the ledger "acknowledgment" has the name of the
   new acknowledgment resource urn:iki:ledger:acknowledgment, so it cannot be served under that
   name. Rename
-  it before upgrading: see the release notes. Nothing was changed.` The doctor reports the same
-  line. It is never served under the Sink's name. The rename is not a graph move: every IRI in
+  it before upgrading: see the release notes. Nothing was changed.` (Built as
+  `ikigai_ledger::condition::preflight`, which a host calls at boot; no host calls it yet. The
+  doctor does not report it: a ledger's doctor reads only its own graph, and cannot list
+  another's.) It is never served under the Sink's name. The rename is not a graph move: every IRI in
   the ledger embeds its name (`urn:iki:ledger:acknowledgment:item:…`), so the build ships the rewrite as a
   documented SPARQL update in the release notes, run on the old release against a backup, which
   moves the graph and rewrites each IRI to the new name. The build must test it on a store with

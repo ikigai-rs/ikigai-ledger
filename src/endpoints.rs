@@ -5516,6 +5516,7 @@ impl CloseEndpoint {
             let mut events = counts::StatusEvents::read(client, &item.iri).await?;
             let event_iri = events.mint(now)?;
             let marker = format!("{event_iri}:condition-held");
+            let check = gate.check(client, &item.iri, &self.kinds).await?;
             let fence = format!(
                 "{} {} {}",
                 fence_clause(&item.iri, epoch),
@@ -5542,7 +5543,7 @@ impl CloseEndpoint {
             let record = client.ledger().comment(&mint_id(now)?);
             let mut ops = vec![
                 // The close condition, checked once, first (ledger #4825).
-                gate.open_op(client, &item.iri, &marker),
+                gate.open_op(client, &item.iri, &marker, &check),
                 // Editing the verdict of an already closed item must not move its close time.
                 event,
                 // An override's three facts, on this close's event once it is written.
@@ -5623,7 +5624,12 @@ impl CloseEndpoint {
             } else {
                 format!("{}{}", crate::condition::PREFIXES, batch(&ops))
             };
-            guarded_update(client, &[&item.iri], &update).await?;
+            match guarded_update(client, &[&item.iri], &update).await {
+                Err(error) if gate.checked() => {
+                    return Err(condition::over_the_bound(&item, error))
+                }
+                other => other?,
+            }
             let here = client
                 .ask(&format!(
                     "ASK {{ {} }}",

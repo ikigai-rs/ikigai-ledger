@@ -370,9 +370,12 @@ $ sink urn:iki:ledger:close item=12
   stay as comments.
 - **A party in another ledger counts as missing** in this release (`… is in the ledger cli; its
   close evidence is not mirrored here`): only a mirror of it is in this ledger.
-- **The check** is one published SPARQL template, `src/condition/missing.rq`: fill `$GRAPH`,
-  `$ITEM` and `$KINDS` and run it through `urn:iki:store:graph-select` to audit the ledger's
-  answer. The ready condition (`when=ready`) is not in this release and is refused.
+- **The check** is one published SPARQL template, `src/condition/missing.rq`: run
+  `src/condition/lists.rq` for the item first, fill `$GRAPH`, `$ITEM`, `$KINDS` and each list,
+  and run it through `urn:iki:store:graph-select` to audit the ledger's answer. The lists keep a
+  close's check in proportion to its item and its parties: measured, 18 quads plus 10 for each
+  item party, so about 25,000 parties under the store's default copy bound of 250,000 quads.
+  Past the host's bound the close is refused in words that name the bound, with nothing written. The ready condition (`when=ready`) is not in this release and is refused.
 
 ## Ledgers: a name, not a tag and not an argument
 

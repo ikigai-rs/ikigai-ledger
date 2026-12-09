@@ -25,13 +25,21 @@ use crate::condition::{self as cond, EvidenceKind, Parties};
 /// The kinds this host registers, fixed at boot.
 pub(crate) type Kinds = Arc<Vec<EvidenceKind>>;
 
-/// The plain reason a ready condition is refused in this release.
+/// The release that first checks a close condition: a host older than it closes over one.
+pub(super) const FIRST_CHECKING_RELEASE: &str = "0.27.6";
+
+/// The plain reason a ready condition is refused in this release: on the Sink and Delete's
+/// `when=`, or on the met resource's `{use}`, each with its own remedy.
 fn ready_refused(name: &str) -> Error {
+    let remedy = if name == "use" {
+        "ask about the close condition, use close, instead"
+    } else {
+        "only when=close can be used, and nothing was written"
+    };
     Error::InvalidArgument {
         name: name.to_string(),
         detail: format!(
-            "the ready condition is not available in this release ({}); only when=close can \
-             be used, and nothing was written.",
+            "the ready condition is not available in this release ({}); {remedy}.",
             env!("CARGO_PKG_VERSION")
         ),
     }
@@ -181,26 +189,60 @@ pub(super) struct Missing {
     pub(super) kind: Option<String>,
 }
 
-/// The missing query's rows for `item`: empty when its condition holds (or it has none).
+/// The `?why` of the missing query's last branch: a list read before it ran is no longer whole.
+pub(super) const CHANGED: &str = "changed since it was read";
+
+/// How many times a read of the missing query is made again when something was written between
+/// its lists and itself.
+const LIST_ATTEMPTS: usize = 4;
+
+/// The lists the missing query names for `item`, read through the published `lists.rq`.
+pub(super) async fn lists(client: &StoreClient<'_, '_>, item: &str) -> Result<cond::Lists> {
+    let rows = client
+        .select(&cond::lists_query(&client.ledger().graph(), item)?)
+        .await?;
+    let mut lists = cond::Lists::default();
+    for row in &rows {
+        if let (Some(list), Some(iri)) = (row.get("list"), row.get("iri")) {
+            lists.push(&list.value, &iri.value)?;
+        }
+    }
+    Ok(lists)
+}
+
+/// The missing query's rows for `item`: empty when its condition holds (or it has none). Made
+/// again from fresh lists while something written between the two reads makes them stale.
 pub(super) async fn missing(
     client: &StoreClient<'_, '_>,
     item: &str,
     kinds: &[EvidenceKind],
 ) -> Result<Vec<Missing>> {
-    let rows = client
-        .select(&cond::missing_query(&client.ledger().graph(), item, kinds)?)
-        .await?;
-    let mut out: Vec<Missing> = rows
-        .iter()
-        .filter_map(|row| {
-            Some(Missing {
-                requirement: row.get("req")?.value.clone(),
-                party: row.get("party").map(|b| b.value.clone()),
-                why: row.get("why")?.value.clone(),
-                kind: row.get("kind").map(|b| b.value.clone()),
+    let mut out = Vec::new();
+    for _ in 0..LIST_ATTEMPTS {
+        let lists = lists(client, item).await?;
+        let rows = client
+            .select(&cond::missing_query(
+                &client.ledger().graph(),
+                item,
+                kinds,
+                &lists,
+            )?)
+            .await?;
+        out = rows
+            .iter()
+            .filter_map(|row| {
+                Some(Missing {
+                    requirement: row.get("req").map(|b| b.value.clone()).unwrap_or_default(),
+                    party: row.get("party").map(|b| b.value.clone()),
+                    why: row.get("why")?.value.clone(),
+                    kind: row.get("kind").map(|b| b.value.clone()),
+                })
             })
-        })
-        .collect();
+            .collect();
+        if !out.iter().any(|row| row.why == CHANGED) {
+            break;
+        }
+    }
     out.sort();
     out.dedup();
     Ok(out)
@@ -915,23 +957,33 @@ impl Endpoint for ConditionEndpoint {
 }
 
 /// Delete `item`'s condition node and its requirements, as operations of a larger update.
-fn removal(client: &StoreClient<'_, '_>, item: &str) -> [String; 2] {
-    [
+///
+/// ★ By the IRIs `lists` read (ledger #4825, the first review of PR 175): the nodes are listed
+/// in a `VALUES` block in the same group as `?node ?p ?o`, so the store's narrow write door
+/// copies those nodes and nothing else, where an unlisted `?r ?p ?o` copied the whole ledger.
+/// The item's own `closeWhen` goes whatever it names, anchored on the item, so a declaration
+/// that lands between the read and this write is unlinked too and the item never holds two.
+fn removal(client: &StoreClient<'_, '_>, item: &str, lists: &cond::Lists) -> Result<Vec<String>> {
+    let listed = |name: &str| -> Result<String> {
+        Ok(lists
+            .get(name)
+            .map(|iri| sparql::iri(iri, name))
+            .collect::<Result<Vec<_>>>()?
+            .join(" "))
+    };
+    let nodes = format!("{} {}", listed("requirements")?, listed("conditions")?);
+    Ok(vec![
         format!(
             "DELETE {{ {} }} WHERE {{ {} }}",
-            client.in_graph("?r ?p ?o"),
-            client.in_graph(&format!(
-                "<{item}> <{}> ?c . ?c <{}> ?r . ?r ?p ?o",
-                v::CLOSE_WHEN,
-                v::REQUIRES
-            ))
+            client.in_graph("?node ?p ?o"),
+            client.in_graph(&format!("VALUES ?node {{ {nodes} }} ?node ?p ?o"))
         ),
         format!(
             "DELETE {{ {} }} WHERE {{ {} }}",
-            client.in_graph(&format!("?c ?p ?o . <{item}> <{}> ?c", v::CLOSE_WHEN)),
-            client.in_graph(&format!("<{item}> <{}> ?c . ?c ?p ?o", v::CLOSE_WHEN))
+            client.in_graph(&format!("<{item}> <{}> ?any", v::CLOSE_WHEN)),
+            client.in_graph(&format!("<{item}> <{}> ?any", v::CLOSE_WHEN))
         ),
-    ]
+    ])
 }
 
 impl ConditionEndpoint {
@@ -1025,14 +1077,20 @@ impl ConditionEndpoint {
                 ));
             }
         }
-        let [requirements, node] = removal(client, &item.iri);
-        let mut ops = vec![
-            edit_event(client, &item.iri, cond::EDIT_CONDITION, &who, now)?,
-            requirements,
-            node,
-            insert_on_live(client, &[&item.iri], &triples),
-            revise(client, &item.iri, &condition),
-        ];
+        let mut ops = vec![edit_event(
+            client,
+            &item.iri,
+            cond::EDIT_CONDITION,
+            &who,
+            now,
+        )?];
+        ops.extend(removal(
+            client,
+            &item.iri,
+            &lists(client, &item.iri).await?,
+        )?);
+        ops.push(insert_on_live(client, &[&item.iri], &triples));
+        ops.push(revise(client, &item.iri, &condition));
         ops.push(touch_dated(client, &item.iri, now, None, ""));
         guarded_update(client, &[&item.iri], &batch(&ops)).await?;
         let n = declaration.requirements.len();
@@ -1045,7 +1103,7 @@ impl ConditionEndpoint {
             } else {
                 "requirements"
             },
-            env!("CARGO_PKG_VERSION")
+            FIRST_CHECKING_RELEASE
         )))
     }
 
@@ -1066,13 +1124,19 @@ impl ConditionEndpoint {
         }
         let who = attribution::resolve(inv, client, self.participants.as_deref(), Dates::None, now)
             .await?;
-        let [requirements, node] = removal(client, &item.iri);
-        let ops = vec![
-            edit_event(client, &item.iri, cond::EDIT_UNCONDITION, &who, now)?,
-            requirements,
-            node,
-            touch_dated(client, &item.iri, now, None, ""),
-        ];
+        let mut ops = vec![edit_event(
+            client,
+            &item.iri,
+            cond::EDIT_UNCONDITION,
+            &who,
+            now,
+        )?];
+        ops.extend(removal(
+            client,
+            &item.iri,
+            &lists(client, &item.iri).await?,
+        )?);
+        ops.push(touch_dated(client, &item.iri, now, None, ""));
         guarded_update(client, &[&item.iri], &batch(&ops)).await?;
         Ok(plain(format!(
             "removed the close condition from {}; its acknowledgments stay as comments\n",
@@ -1736,7 +1800,7 @@ pub(super) enum Gate {
     Free,
     /// The condition held when read; the update checks it again, once, in its first operation,
     /// and every later operation requires that operation's transient marker.
-    Checked { check: String },
+    Checked,
     /// The closer overrode an unmet, overridable condition.
     Override {
         condition: String,
@@ -1749,14 +1813,36 @@ pub(super) enum Gate {
 impl Gate {
     /// Whether the update carries the condition.
     pub(super) fn checked(&self) -> bool {
-        matches!(self, Gate::Checked { .. })
+        matches!(self, Gate::Checked)
+    }
+
+    /// The check the close's first operation carries, from lists read now: the missing query's
+    /// body as a `FILTER`, which holds when the item is already closed or nothing is missing.
+    /// Empty when nothing is checked. Read again on every attempt, so a close made again after
+    /// a write in flight checks fresh lists.
+    pub(super) async fn check(
+        &self,
+        client: &StoreClient<'_, '_>,
+        item: &str,
+        kinds: &[EvidenceKind],
+    ) -> Result<String> {
+        if !self.checked() {
+            return Ok(String::new());
+        }
+        let lists = lists(client, item).await?;
+        Ok(format!(
+            "FILTER(EXISTS {{ <{item}> <{}> <{}> }} || NOT EXISTS {{ {} }})",
+            v::STATUS,
+            v::CLOSED,
+            cond::missing_pattern(item, kinds, &lists)?
+        ))
     }
 
     /// The pattern every operation of the close carries: the marker the first operation wrote
     /// when the condition held (or the item was already closed). Empty when nothing is checked.
     pub(super) fn guard(&self, item: &str, marker: &str) -> String {
         match self {
-            Gate::Checked { .. } => format!("<{item}> <{}> <{marker}> .", v::CONDITION_HELD),
+            Gate::Checked => format!("<{item}> <{}> <{marker}> .", v::CONDITION_HELD),
             _ => String::new(),
         }
     }
@@ -1766,10 +1852,16 @@ impl Gate {
     /// bound), so the first operation evaluates it and writes a transient marker only when it
     /// holds, every later operation requires the marker, and the last removes it. One update is
     /// one transaction under the store's write lock, so no reader ever sees the marker.
-    pub(super) fn open_op(&self, client: &StoreClient<'_, '_>, item: &str, marker: &str) -> String {
-        let Gate::Checked { check } = self else {
+    pub(super) fn open_op(
+        &self,
+        client: &StoreClient<'_, '_>,
+        item: &str,
+        marker: &str,
+        check: &str,
+    ) -> String {
+        if !self.checked() {
             return String::new();
-        };
+        }
         format!(
             "INSERT {{ {} }} WHERE {{ {} }}",
             client.in_graph(&format!("<{item}> <{}> <{marker}> .", v::CONDITION_HELD)),
@@ -1924,15 +2016,7 @@ pub(super) async fn gate(
         return Ok(Gate::Free);
     };
     match (report.met(), override_reason) {
-        (true, None) => Ok(Gate::Checked {
-            check: format!(
-                "FILTER(EXISTS {{ <{}> <{}> <{}> }} || NOT EXISTS {{ {} }})",
-                item.iri,
-                v::STATUS,
-                v::CLOSED,
-                cond::missing_pattern(&item.iri, kinds)?
-            ),
-        }),
+        (true, None) => Ok(Gate::Checked),
         (true, Some(_)) => Err(Error::InvalidArgument {
             name: "override".to_string(),
             detail: format!(
@@ -1965,6 +2049,39 @@ pub(super) async fn gate(
             })
         }
     }
+}
+
+/// ★ **The copy bound** (ledger #4825, the first review of PR 175). The close's check copies its
+/// item, its condition and its parties into the store's private copy, so a condition with very
+/// many parties can still pass the host's bound. The store refuses that as `InvalidArgument` on
+/// `content`, an argument the close does not have: this turns it into the ledger's own sentence,
+/// naming the bound the store's refusal names. Any other error passes through.
+pub(super) fn over_the_bound(item: &Item, error: Error) -> Error {
+    let Error::InvalidArgument { name, detail } = &error else {
+        return error;
+    };
+    if name != "content" {
+        return error;
+    }
+    let Some(bound) = regex::Regex::new(r"copies at most ([0-9]+) quads")
+        .expect("a constant pattern")
+        .captures(detail)
+        .and_then(|found| found.get(1))
+        .map(|bound| bound.as_str().to_string())
+    else {
+        return error;
+    };
+    Error::Conflict(copy_bound_refusal(&item.short(), &bound))
+}
+
+/// The sentence of [`over_the_bound`].
+pub(super) fn copy_bound_refusal(short: &str, bound: &str) -> String {
+    format!(
+        "{short} was not closed: checking its close condition inside the close needs more than \
+         this host's bound of {bound} quads, because its parties and their records hold more \
+         than that. Nothing was written. Ask the host to raise that bound, or remove the \
+         condition under the write grant and check its parties by hand."
+    )
 }
 
 /// After a guarded close wrote nothing and the item is still open: the refusal, from a fresh
@@ -2054,7 +2171,7 @@ pub(super) async fn problems(
                 "a writer older than {} is the likely cause: upgrade every host that writes this \
                  ledger, then reopen {short} (`sink {} item={number}`) or record what is missing; \
                  see {}",
-                env!("CARGO_PKG_VERSION"),
+                FIRST_CHECKING_RELEASE,
                 ledger.resource("reopen"),
                 resource_iri(&ledger, &item)
             ),

@@ -180,15 +180,98 @@ pub fn shipped_evidence_kinds() -> Vec<EvidenceKind> {
     .collect()
 }
 
-/// The missing query for `item` in `graph`, with the host's `kinds` bound.
-pub fn missing_query(graph: &str, item: &str, kinds: &[EvidenceKind]) -> Result<String> {
-    fill(MISSING_QUERY, graph, item, kinds)
+/// The read that finds the lists the missing query names, as published: `$GRAPH` and `$ITEM`
+/// are filled by [`lists_query`]. One row per IRI, `?list` naming its list.
+pub const LISTS_QUERY: &str = include_str!("condition/lists.rq");
+
+/// The IRIs the missing query may read, by list, as [`LISTS_QUERY`] answers them: what keeps a
+/// close's check in proportion to its item and its parties (ledger #4825).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lists {
+    lists: std::collections::BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Lists {
+    /// The list names, each the placeholder `$` and its name in capitals.
+    pub const NAMES: [&'static str; 7] = [
+        "conditions",
+        "requirements",
+        "parties",
+        "events",
+        "away",
+        "acknowledgments",
+        "withdrawals",
+    ];
+
+    /// Put `iri` in the list `list` (one of [`Lists::NAMES`]); any other name is refused.
+    pub fn push(&mut self, list: &str, iri: &str) -> Result<()> {
+        if !Self::NAMES.contains(&list) {
+            return Err(Error::Endpoint(format!(
+                "`{list}` is not one of the missing query's lists"
+            )));
+        }
+        crate::sparql::iri(iri, list)?;
+        self.lists
+            .entry(list.to_string())
+            .or_default()
+            .insert(iri.to_string());
+        Ok(())
+    }
+
+    /// The IRIs of one list.
+    pub fn get(&self, list: &str) -> impl Iterator<Item = &str> {
+        self.lists
+            .get(list)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+    }
+
+    /// How many IRIs all the lists hold together.
+    pub fn len(&self) -> usize {
+        self.lists.values().map(BTreeSet::len).sum()
+    }
+
+    /// Whether every list is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn filled(&self, template: &str) -> Result<String> {
+        let mut out = template.to_string();
+        for name in Self::NAMES {
+            let listed: Vec<String> = self
+                .get(name)
+                .map(|iri| crate::sparql::iri(iri, name))
+                .collect::<Result<_>>()?;
+            out = out.replace(&format!("${}", name.to_uppercase()), &listed.join(" "));
+        }
+        Ok(out)
+    }
+}
+
+/// [`LISTS_QUERY`] for `item` in `graph`.
+pub fn lists_query(graph: &str, item: &str) -> Result<String> {
+    Ok(LISTS_QUERY
+        .replace("$GRAPH", &crate::sparql::iri(graph, "graph")?)
+        .replace("$ITEM", &crate::sparql::iri(item, "item")?))
+}
+
+/// The missing query for `item` in `graph`, with the host's `kinds` and the item's `lists`
+/// bound.
+pub fn missing_query(
+    graph: &str,
+    item: &str,
+    kinds: &[EvidenceKind],
+    lists: &Lists,
+) -> Result<String> {
+    fill(MISSING_QUERY, graph, item, kinds, lists)
 }
 
 /// The template's body, between `#BEGIN` and `#END`, filled, with every variable renamed so
 /// that it can sit inside another update's `WHERE` as a `FILTER NOT EXISTS` without meeting
 /// that update's own variables. Its prefixed names need [`PREFIXES`] ahead of the update.
-pub fn missing_pattern(item: &str, kinds: &[EvidenceKind]) -> Result<String> {
+pub fn missing_pattern(item: &str, kinds: &[EvidenceKind], lists: &Lists) -> Result<String> {
     let start = MISSING_QUERY
         .find("#BEGIN\n")
         .ok_or_else(|| Error::Endpoint("the missing query has no #BEGIN".to_string()))?
@@ -202,6 +285,8 @@ pub fn missing_pattern(item: &str, kinds: &[EvidenceKind]) -> Result<String> {
             Some(at) => &line[..at],
             None => line,
         })
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n");
     let renamed = regex::Regex::new(r"\?([A-Za-z_][A-Za-z0-9_]*)")
@@ -209,14 +294,20 @@ pub fn missing_pattern(item: &str, kinds: &[EvidenceKind]) -> Result<String> {
         .replace_all(&body, "?condition_$1")
         .into_owned();
     // The graph is the update's own: the body sits inside its GRAPH block.
-    fill(&renamed, "", item, kinds)
+    fill(&renamed, "", item, kinds, lists)
 }
 
 /// The prefixes the template's names use, for an update that carries [`missing_pattern`].
 pub const PREFIXES: &str = "PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>\n\
                             PREFIX kind: <urn:iki:ledger:evidence-kind:name:>\n";
 
-fn fill(template: &str, graph: &str, item: &str, kinds: &[EvidenceKind]) -> Result<String> {
+fn fill(
+    template: &str,
+    graph: &str,
+    item: &str,
+    kinds: &[EvidenceKind],
+    lists: &Lists,
+) -> Result<String> {
     let item = crate::sparql::iri(item, "item")?;
     let rows: Vec<String> = kinds
         .iter()
@@ -228,14 +319,25 @@ fn fill(template: &str, graph: &str, item: &str, kinds: &[EvidenceKind]) -> Resu
             )
         })
         .collect();
-    let mut filled = template
+    let mut filled = lists
+        .filled(template)?
         .replace("$ITEM", &item)
         .replace("$KINDS", &rows.join(" "));
     if !graph.is_empty() {
         filled = filled.replace("$GRAPH", &crate::sparql::iri(graph, "graph")?);
     }
-    for placeholder in ["$GRAPH", "$ITEM", "$KINDS"] {
-        if filled.contains(placeholder) && !(placeholder == "$GRAPH" && graph.is_empty()) {
+    let mut placeholders = vec![
+        "$GRAPH".to_string(),
+        "$ITEM".to_string(),
+        "$KINDS".to_string(),
+    ];
+    placeholders.extend(
+        Lists::NAMES
+            .iter()
+            .map(|name| format!("${}", name.to_uppercase())),
+    );
+    for placeholder in placeholders {
+        if filled.contains(&placeholder) && !(placeholder == "$GRAPH" && graph.is_empty()) {
             return Err(Error::Endpoint(format!(
                 "the missing query still carries `{placeholder}` after filling"
             )));
@@ -611,11 +713,16 @@ mod tests {
     #[test]
     fn the_template_is_filled_and_its_pattern_renamed() {
         let kinds = shipped_evidence_kinds();
-        let query = missing_query("urn:iki:ledger:graph:default", "urn:x:item", &kinds).unwrap();
-        for placeholder in ["$GRAPH", "$ITEM", "$KINDS"] {
-            assert!(!query.contains(placeholder), "{query}");
-        }
-        let pattern = missing_pattern("urn:x:item", &kinds).unwrap();
+        let mut lists = Lists::default();
+        lists.push("parties", "urn:x:party").unwrap();
+        assert!(lists.push("elsewhere", "urn:x:party").is_err());
+        let query =
+            missing_query("urn:iki:ledger:graph:default", "urn:x:item", &kinds, &lists).unwrap();
+        let placeholder = regex::Regex::new(r"\$[A-Z]").unwrap();
+        assert!(!placeholder.is_match(&query), "{query}");
+        assert!(query.contains("VALUES ?party { <urn:x:party> }"), "{query}");
+        let pattern = missing_pattern("urn:x:item", &kinds, &lists).unwrap();
+        assert!(!placeholder.is_match(&pattern), "{pattern}");
         assert!(pattern.contains("?condition_req"));
         assert!(!pattern.contains("?req "));
         assert!(!pattern.contains('#'));
