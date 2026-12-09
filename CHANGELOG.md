@@ -1,7 +1,11 @@
 # Changelog
 
-## Unreleased
+## Unreleased (0.27.7)
 
+- **Upgrade every host serving `next` for a ledger before declaring a ready condition.** Older releases ignore `ledger:readyWhen` and can offer a held item. The declaring write names this risk. A 0.27.6 store needs no migration and items without a ready condition keep their existing readiness rules.
+- Ready conditions (ledger #4826, step 2 of the close-condition design) share the condition resource, declaration syntax, evidence kinds and acknowledgment Sink. Use `when=ready` to declare or remove one. Ready conditions do not take `ledger:overridable`; close conditions are independent and unchanged.
+- `next` checks all open ready conditions in one graph-scoped missing query. It excludes unmet items with a reason in words and the first missing row in JSON. The inventory reports the same unfiltered ready count, and item details show what they are waiting for. A ready condition can form a cycle with another ready condition or a blocks link; `next` refuses with the cycle named. Direct claims and `items without=blocked` are unchanged. Cross-ledger parties are missing until their close evidence is mirrored in a later release.
+- Vocabulary 0.27.7 activates `ledger:readyWhen` and documents `ledger:readyCount` on ledger summaries. No terms or grants are added. Redeploy `/ns/ledger` when releasing.
 - The "oldest claim first" query in the README orders by `COALESCE(STR(?raised), STR(?created))`. oxigraph 0.5.14 (spareval 0.2.10) orders an `xsd:date` apart from an `xsd:dateTime`, as SPARQL 1.1 allows, so the typed form put every raised item before every hand-filed one; `tests/raised.rs` failed on any fresh resolve from 2026-12-09. **Upgrade:** a saved query that orders by `COALESCE(?raised, ?created)` should take the `STR` form; nothing stored changes.
 
 ## 0.27.6

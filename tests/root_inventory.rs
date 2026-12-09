@@ -92,12 +92,12 @@ fn root_lists_every_ledger_without_the_broad_store_door() {
     };
     assert_eq!(
         row("acme"),
-        "acme 1 open 2 total urn:iki:ledger:graph:acme",
+        "acme 1 open 1 ready 2 total urn:iki:ledger:graph:acme",
         "{listing}"
     );
     assert_eq!(
         row("bosatsu"),
-        "bosatsu 0 open 0 total urn:iki:ledger:graph:bosatsu",
+        "bosatsu 0 open 0 ready 0 total urn:iki:ledger:graph:bosatsu",
         "a ledger whose only item was deleted still exists: {listing}"
     );
     assert!(!listing.contains(":deleted"), "{listing}");

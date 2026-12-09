@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex};
 #[derive(Default)]
 struct Trace(Mutex<Vec<TraceEvent>>);
 impl Tracer for Trace {
+    fn wants_dependencies(&self) -> bool {
+        true
+    }
+
     fn record(&self, event: TraceEvent) {
         self.0.lock().unwrap().push(event);
     }
@@ -238,4 +242,101 @@ fn a_home_page_load_between_writes_elsewhere_issues_no_store_reads() {
         store, 0,
         "a load recomputed after a write to another ledger"
     );
+}
+
+#[test]
+fn next_with_ready_conditions_depends_on_its_own_graph_and_stays_cached_until_a_write() {
+    let kernel = two_ledgers();
+    let iri = "urn:iki:ledger:alpha:next";
+    let traced = || {
+        let trace = Arc::new(Trace::default());
+        let repr = futures::executor::block_on(kernel.issue_traced(
+            Request::new(Verb::Source, Iri::parse(iri).unwrap()),
+            &Capability::root(),
+            trace.clone(),
+        ))
+        .unwrap();
+        let mut events = trace.0.lock().unwrap();
+        (
+            String::from_utf8(repr.bytes).unwrap(),
+            std::mem::take(&mut *events),
+        )
+    };
+    let threads = |events: &[TraceEvent]| {
+        events
+            .iter()
+            .find(|e| e.parent.is_none())
+            .unwrap()
+            .notes
+            .iter()
+            .filter(|(key, _)| key == ikigai_core::DEPENDS_ON_NOTE)
+            .map(|(_, thread)| thread.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (_, baseline) = traced();
+    let graph = ikigai_store::graph_thread("urn:iki:ledger:graph:alpha");
+    let expected = std::collections::BTreeSet::from([
+        graph,
+        iri.to_string(),
+        "urn:iki:store:graph-select".to_string(),
+        ikigai_store::UPDATE_THREAD.to_string(),
+        ikigai_store::LOAD_THREAD.to_string(),
+    ]);
+    assert_eq!(threads(&baseline), expected);
+
+    let resource = "urn:iki:ledger:alpha:item:1:condition";
+    sink(
+        &kernel,
+        resource,
+        &[
+            ("when", "ready"),
+            (
+                "content",
+                r#"
+        @prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        [] a ledger:Condition ; ledger:requires [
+            rdfs:label "release check" ;
+            ledger:partyPrincipal <urn:iki:host:gonk:client:release-job>
+        ] .
+    "#,
+            ),
+        ],
+    );
+    let (held, cold) = traced();
+    assert!(held.contains("waiting on its ready condition"), "{held}");
+    assert_eq!(threads(&cold), expected, "no added dependency");
+    let (_, warm) = traced();
+    assert_eq!(warm.len(), 1);
+    assert!(warm[0].cache_hit);
+    assert_eq!(threads(&warm), expected);
+    sink(
+        &kernel,
+        "urn:iki:ledger:beta:comment",
+        &[("item", "1"), ("content", "unrelated")],
+    );
+    let (still_held, warm) = traced();
+    assert_eq!(held, still_held);
+    assert_eq!(warm.len(), 1);
+    assert!(warm[0].cache_hit);
+
+    let job = Capability::scoped([
+        "urn:cap:ledger:comment:alpha".to_string(),
+        graph_read("alpha"),
+        graph_write("alpha"),
+    ])
+    .with_principal("urn:iki:host:gonk:client:release-job")
+    .unwrap();
+    try_as(
+        &kernel,
+        &job,
+        Verb::Sink,
+        "urn:iki:ledger:alpha:acknowledgment",
+        &[("item", "1"), ("when", "ready"), ("requirement", "1")],
+    )
+    .unwrap();
+    let (offered, cold) = traced();
+    assert!(offered.contains("ready: 1"), "{offered}");
+    assert!(cold.len() > 1, "acknowledging must invalidate next");
+    assert_eq!(threads(&cold), expected);
 }
