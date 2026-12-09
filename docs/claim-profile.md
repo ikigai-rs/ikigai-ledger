@@ -27,11 +27,12 @@ them to estimate the production batch. The real claim still uses one atomic upda
 ## Before and after the fix
 
 The paired samples below were taken on the same x86-64 Intel i7-11800H machine, with
-Rust/Cargo 1.100.1 and ikigai-store 0.7.2. Both use the command above. For these two
-runs only, the local benchmark was set to replay the six statements at every size; the
-committed benchmark remains unchanged. Each cell is one elapsed sample in milliseconds.
-The separate statement replays include their own setup and are not additive. The baseline
-1,000-item sample overlapped a test compilation, so its absolute times may be inflated.
+Rust/Cargo 1.100.1 and ikigai-store 0.7.2. The 1,000- and 5,000-item per-statement timings came from a locally modified replay.
+The documented command with the committed benchmark replays individual statements only
+at 100 and 10,000 items. Each cell is one elapsed sample in milliseconds. The separate
+statement replays include their own setup and are not additive. The baseline 1,000-item
+sample overlapped a test compilation, so its absolute times may be inflated. The
+41.9 ms claim at 5,000 items after the fix was one noisy sample, not a trend.
 
 ### Before the fix
 
@@ -64,11 +65,11 @@ delete. All six removal paths use that same narrower pattern. Other queue predic
 still cost more when many places exist, but ordinary item growth no longer widens the type
 probe.
 
-## Why the cleanup grows
+## Why the cleanup grew before the fix
 
-The final claim statement in `after_claim_ops` removes any queue place for this item
-and claimant. Its SPARQL below shows the costly part. The full statement also deletes
-the seven other place fields, each with an analogous `OPTIONAL`.
+Before the fix, the final claim statement in `after_claim_ops` removed any queue place
+for the item and claimant using the pattern below. The full statement also deleted the
+seven other place fields, each with an analogous `OPTIONAL`.
 
 ```sparql
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
@@ -89,20 +90,22 @@ WHERE {
 }
 ```
 
-The `waitsOn` join limits which places SPARQL can **delete**, but not which triples
-the scoped door first **copies**. In `ikigai-store` 0.7.2, `confine::footprint` gathers
-probes from each statement's WHERE and DELETE template. In both places,
-`?own rdf:type ?ownF0` has only the predicate bound. The footprint deduplicates
-that probe but does not propagate the join's runtime bindings to it. The copy therefore
-reads every `rdf:type` quad in the ledger graph from RocksDB, even when `waitsOn`
-matches no place. The store inserts those quads into an in-memory scratch store and
-then checks and diffs the scratch result before committing. In this fixture each append
-adds an item type and a filing transition type. In a busy ledger, typed events and other
-typed records can grow the copy even at a fixed item count. The other cleanup probes can
-also copy queue-field quads from unrelated items if those predicates are populated.
+The `waitsOn` join limited which places SPARQL could **delete**, but not which triples
+the scoped door first **copied**. In ikigai-store 0.7.2, `confine::footprint` gathered
+probes from the WHERE and DELETE template. In both places, `?own rdf:type ?ownF0`
+had only the predicate bound. The footprint deduplicated that probe without propagating
+the join's runtime bindings. The scoped door therefore read every `rdf:type` quad in
+the graph from RocksDB even when `waitsOn` matched no place, copied those quads into a
+scratch store, and checked and compared the scratch result before committing. Each
+filing added an item type and a transition type, and typed events could grow the copy
+even at a fixed item count. An empty queue was enough to show the slowdown.
 
-The claim's offer guard is in the earlier statements. An empty queue already shows
-the slowdown. A loaded queue can add other costs independently. The queue read fetches
+“Append transition” still grew slightly in the scoped replay, from 0.78 to 2.94 ms
+after the fix, but the cause was not isolated. Its variable-subject and variable-object
+inserts would trigger broad predicate probes in the unscoped door's triple-term depth
+check when that check runs. The scoped door used here checks only the added quads.
+
+The claim's offer guard is in the earlier statements. A loaded queue can add other costs independently. The queue read fetches
 the target item's places and filters out expiry in the ledger. An ended or missing
 offer that needs settlement can add reads and a separate write before the claim. Writer
 queue time and real host cache invalidation are not measured here.
