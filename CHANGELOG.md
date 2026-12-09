@@ -2,6 +2,8 @@
 
 ## 0.27.5
 
+- A claim and every other removal of a place in a queue no longer cost more as the ledger grows (ledger #4819). **Upgrade:** No stored data changes or migration are needed.
+
 - `items` and `count` accept inclusive `modified_since` and `created_since` date filters, including on a `ledgers=` union (ledger #4738). Filters apply before paging and combine with existing filters. The README explains closes, deletes and back-dated imports.
 
 ## 0.27.4
