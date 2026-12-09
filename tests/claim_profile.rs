@@ -212,10 +212,6 @@ fn profile(items: usize, split: bool) {
     *samples.0.lock().unwrap() = Some(Vec::new());
     let claim = timed(|| claim_item("1"));
     let calls = samples.0.lock().unwrap().take().unwrap();
-    let batch = calls
-        .iter()
-        .find(|call| call.door == "graph-update")
-        .unwrap();
     assert_eq!(calls.iter().filter(|c| c.door == "graph-update").count(), 1);
 
     let label = timed(|| {
