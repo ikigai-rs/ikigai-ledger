@@ -2,14 +2,16 @@
 #
 # One row per thing still missing from an item's close condition: a requirement with too few
 # parties, a party item that is open or not closed done, a party in another ledger (whose close
-# this ledger cannot read), or a party and an evidence kind it has not shown. The empty answer
-# means the condition holds.
+# this ledger cannot read), a party and an evidence kind it has not shown, or a party whose
+# standing close was not by an accepted principal (?closer is the committer, when recorded).
+# The empty answer means the condition holds.
 #
 # The ledger fills these placeholders, never from a caller:
 #   $GRAPH  the ledger's graph, as an IRI;
 #   $ITEM   the item, as an IRI;
 #   $KINDS  one `(kind:{name} "{pattern}")` row per evidence kind the host registers;
-#   $CONDITIONS, $REQUIREMENTS, $PARTIES, $EVENTS, $AWAY, $ACKNOWLEDGMENTS, $WITHDRAWALS
+#   $CONDITIONS, $REQUIREMENTS, $RESTRICTED, $PARTIES, $EVENTS, $AWAY, $ACKNOWLEDGMENTS,
+#   $WITHDRAWALS
 #           the IRIs lists.rq answers for the item, each as `<iri>`, separated by spaces.
 # A kind the host does not register finds no row in $KINDS, so ?pattern stays unbound, REGEX is
 # an error, the inner filter is false and the kind is reported missing: the query fails closed.
@@ -27,7 +29,11 @@
 # are one transaction.
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
 PREFIX kind: <urn:iki:ledger:evidence-kind:name:>
-SELECT ?req ?party ?why ?kind WHERE {
+SELECT ?req ?party ?why ?kind
+#CLOSER-BEGIN
+       ?closer
+#CLOSER-END
+WHERE {
   GRAPH $GRAPH {
 #BEGIN
     {
@@ -92,6 +98,39 @@ SELECT ?req ?party ?why ?kind WHERE {
                 ?req ledger:evidenceKind ?kind .
                 OPTIONAL { VALUES (?kind ?pattern) { $KINDS } }
                 BIND("evidence missing" AS ?why) }
+#CLOSER-BEGIN
+        UNION {
+          # A restriction contributes one candidate, not one per accepted principal.
+          VALUES ?req { $RESTRICTED }
+          FILTER EXISTS { VALUES ?req { $RESTRICTED } ?req ledger:partyClosedBy ?accepted }
+          VALUES ?party { $PARTIES }
+          ?party ledger:status ledger:closed ; ledger:closedReason ledger:done .
+          OPTIONAL {
+            VALUES ?party { $PARTIES } VALUES ?standing { $EVENTS }
+            ?standing a ledger:StatusEvent ; ledger:onItem ?party ; ledger:status ledger:closed ;
+                      ledger:eventSequence ?seq .
+            FILTER NOT EXISTS {
+              VALUES ?party { $PARTIES } VALUES ?later { $EVENTS }
+              ?later a ledger:StatusEvent ; ledger:onItem ?party ; ledger:eventSequence ?after .
+              FILTER(?after > ?seq)
+            }
+            OPTIONAL { VALUES ?standing { $EVENTS } ?standing ledger:committer ?closer }
+          }
+          FILTER(!BOUND(?closer) || NOT EXISTS {
+            VALUES ?req { $REQUIREMENTS } ?req ledger:partyClosedBy ?closer
+          })
+          # Only name the closer once every kind is present on this standing close.
+          FILTER NOT EXISTS {
+            VALUES ?req { $REQUIREMENTS } ?req ledger:evidenceKind ?required .
+            OPTIONAL { VALUES (?required ?expected) { $KINDS } }
+            FILTER(!BOUND(?standing) || NOT EXISTS {
+              VALUES ?standing { $EVENTS } ?standing ledger:evidence ?proof .
+              FILTER(REGEX(STR(?proof), ?expected))
+            })
+          }
+          BIND("closer not accepted" AS ?why)
+        }
+#CLOSER-END
         FILTER(
           (?why = "open"
            && NOT EXISTS { VALUES ?party { $PARTIES } ?party ledger:status ledger:closed })
@@ -114,7 +153,11 @@ SELECT ?req ?party ?why ?kind WHERE {
                   FILTER(?after > ?seq)
                 }
                 FILTER(REGEX(STR(?e), ?pattern))
-              }))
+              })
+#CLOSER-BEGIN
+          || ?why = "closer not accepted"
+#CLOSER-END
+        )
       } UNION {
         # Item parties in another ledger: this ledger holds only a mirror of them, with no
         # close reason and no evidence, so each counts as missing (step 1 of the design).
@@ -167,6 +210,8 @@ SELECT ?req ?party ?why ?kind WHERE {
       { { $ITEM ledger:closeWhen ?party } MINUS { VALUES ?party { $CONDITIONS } } }
       UNION { { VALUES ?condition { $CONDITIONS } ?condition ledger:requires ?party }
               MINUS { VALUES ?party { $REQUIREMENTS } } }
+      UNION { { VALUES ?party { $REQUIREMENTS } ?party ledger:partyClosedBy ?accepted }
+              MINUS { VALUES ?party { $RESTRICTED } } }
       UNION { { { ?party ledger:parent $ITEM } UNION { ?party ledger:blocks $ITEM }
                 UNION { ?party ledger:related $ITEM } UNION { $ITEM ledger:related ?party } }
               MINUS { VALUES ?party { $PARTIES } } }

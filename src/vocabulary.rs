@@ -480,6 +480,8 @@ term! {
     REQUIRES => "requires";
     /// `ledger:partyLink` — a requirement's parties are the items linked by this link.
     PARTY_LINK => "partyLink";
+    /// `ledger:partyClosedBy` — an accepted committer of a linked item's close, repeatable.
+    PARTY_CLOSED_BY => "partyClosedBy";
     /// `ledger:partyLabel` — only linked items holding this label are parties.
     PARTY_LABEL => "partyLabel";
     /// `ledger:partyPrincipal` — a principal party, repeatable.

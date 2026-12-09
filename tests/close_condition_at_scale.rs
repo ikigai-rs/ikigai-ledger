@@ -170,6 +170,44 @@ fn governed(kernel: &Kernel) {
     );
 }
 
+#[test]
+fn a_closer_restriction_reads_no_other_items_in_the_close_update() {
+    let kernel = kernel_bounded(BOUND);
+    governed(&kernel);
+    fill(&kernel, FILLER);
+    let declaration = format!(
+        "@prefix ledger: <{NS}> . @prefix rdfs: <{RDFS}> .
+         [] a ledger:Condition ; ledger:requires [
+           rdfs:label \"checked pin moves\" ; ledger:partyLink ledger:parent ;
+           ledger:partyClosedBy <{OWNER}> ;
+           ledger:evidenceKind <urn:iki:ledger:evidence-kind:name:github-pull>
+         ] .",
+        RDFS = "http://www.w3.org/2000/01/rdf-schema#",
+    );
+    sink(&kernel, &condition("1"), &[("content", &declaration)]);
+    let checker = Capability::scoped([
+        "urn:cap:ledger:close:default".to_string(),
+        graph_read("default"),
+        graph_write("default"),
+    ])
+    .with_principal(OWNER)
+    .unwrap();
+    for child in ["#2", "#3"] {
+        try_as(
+            &kernel,
+            &checker,
+            Verb::Sink,
+            CLOSE,
+            &[("item", child), ("evidence", PULL)],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        sink(&kernel, CLOSE, &[("item", "#1")]),
+        "closed #1 (done)\n"
+    );
+}
+
 /// ★ The declare, the re-declare, an acknowledgment, its withdrawal, the refused and the
 /// checked close and the remove each land in a ledger whose filler is past the bound on every
 /// predicate the condition reads.

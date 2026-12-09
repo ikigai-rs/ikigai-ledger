@@ -207,9 +207,10 @@ pub struct Lists {
 
 impl Lists {
     /// The list names, each the placeholder `$` and its name in capitals.
-    pub const NAMES: [&'static str; 7] = [
+    pub const NAMES: [&'static str; 8] = [
         "conditions",
         "requirements",
+        "restricted",
         "parties",
         "events",
         "away",
@@ -285,21 +286,22 @@ pub fn missing_query(
     kinds: &[EvidenceKind],
     lists: &Lists,
 ) -> Result<String> {
-    fill(MISSING_QUERY, graph, item, kinds, lists)
+    fill(&missing_template(lists), graph, item, kinds, lists)
 }
 
 /// The template's body, between `#BEGIN` and `#END`, filled, with every variable renamed so
 /// that it can sit inside another update's `WHERE` as a `FILTER NOT EXISTS` without meeting
 /// that update's own variables. Its prefixed names need [`PREFIXES`] ahead of the update.
 pub fn missing_pattern(item: &str, kinds: &[EvidenceKind], lists: &Lists) -> Result<String> {
-    let start = MISSING_QUERY
+    let template = missing_template(lists);
+    let start = template
         .find("#BEGIN\n")
         .ok_or_else(|| Error::Endpoint("the missing query has no #BEGIN".to_string()))?
         + "#BEGIN\n".len();
-    let end = MISSING_QUERY
+    let end = template
         .find("#END")
         .ok_or_else(|| Error::Endpoint("the missing query has no #END".to_string()))?;
-    let body: String = MISSING_QUERY[start..end]
+    let body: String = template[start..end]
         .lines()
         .map(|line| match line.find('#') {
             Some(at) => &line[..at],
@@ -315,6 +317,32 @@ pub fn missing_pattern(item: &str, kinds: &[EvidenceKind], lists: &Lists) -> Res
         .into_owned();
     // The graph is the update's own: the body sits inside its GRAPH block.
     fill(&renamed, "", item, kinds, lists)
+}
+
+// Published as one query. The repeated party/event lists in the closer clause would otherwise
+// lower the query-size ceiling even for old conditions. A declaration's requirement IRIs are
+// immutable through the ledger. The stale-list branch still detects restrictions added
+// out of band between the two queries.
+fn missing_template(lists: &Lists) -> std::borrow::Cow<'static, str> {
+    if lists.get("restricted").next().is_some() {
+        return MISSING_QUERY.into();
+    }
+    let mut keep = true;
+    MISSING_QUERY
+        .split_inclusive('\n')
+        .filter(|line| match line.trim_end() {
+            "#CLOSER-BEGIN" => {
+                keep = false;
+                false
+            }
+            "#CLOSER-END" => {
+                keep = true;
+                false
+            }
+            _ => keep,
+        })
+        .collect::<String>()
+        .into()
 }
 
 /// The prefixes the template's names use, for an update that carries [`missing_pattern`].
@@ -398,6 +426,8 @@ pub enum Parties {
         link: String,
         /// `ledger:partyLabel`.
         label: Option<String>,
+        /// The accepted close committers, or empty when any committer counts.
+        closed_by: Vec<String>,
     },
     /// These principals, each of which must acknowledge.
     Principals(Vec<String>),
@@ -517,7 +547,14 @@ pub fn parse_declaration(turtle: &str) -> std::result::Result<Declaration, Strin
         let links = objects(&node, v::PARTY_LINK);
         let principals = objects(&node, v::PARTY_PRINCIPAL);
         let labels = objects(&node, v::PARTY_LABEL);
+        let closers = objects(&node, v::PARTY_CLOSED_BY);
         let minimums = objects(&node, v::MIN_PARTIES);
+        if !closers.is_empty() && (links.is_empty() || !principals.is_empty()) {
+            return Err(format!(
+                "Remove ledger:partyClosedBy from requirement {n} unless its parties are linked items, \
+                 because a principal party already names who acts and nothing was written."
+            ));
+        }
         if !links.is_empty() && !principals.is_empty() {
             return Err(nothing_written(format!(
                 "requirement {n} has both ledger:partyLink and ledger:partyPrincipal; give one."
@@ -600,7 +637,37 @@ pub fn parse_declaration(turtle: &str) -> std::result::Result<Declaration, Strin
                     )))
                 }
             };
-            Parties::Items { link, label }
+            let mut closed_by = Vec::new();
+            for closer in closers {
+                let Term::NamedNode(closer) = closer else {
+                    return Err(format!(
+                        "Give a principal's IRI for requirement {n}'s ledger:partyClosedBy \
+                         instead of a literal or blank node, because nothing was written."
+                    ));
+                };
+                let iri = closer.as_str();
+                if let Some(inner) = iri.strip_prefix(ikigai_core::PRINCIPAL_SCOPE_PREFIX) {
+                    return Err(format!(
+                        "Give the principal's own IRI {inner} for requirement {n}'s \
+                         ledger:partyClosedBy instead of the capability scope {iri}, because \
+                         nothing was written."
+                    ));
+                }
+                if ikigai_core::principal_scope(iri).is_err() {
+                    return Err(format!(
+                        "Give a principal's IRI for requirement {n}'s ledger:partyClosedBy, \
+                         because {iri} is not one and nothing was written."
+                    ));
+                }
+                closed_by.push(iri.to_string());
+            }
+            closed_by.sort();
+            closed_by.dedup();
+            Parties::Items {
+                link,
+                label,
+                closed_by,
+            }
         };
         let min_parties = match minimums.as_slice() {
             [] => None,
