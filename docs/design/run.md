@@ -251,16 +251,35 @@ How each of the five counts is derived, for one membership interval that ends at
 | count | as of `L` | the recorded events that give it |
 |---|---|---|
 | members | the item has a membership in the run | the membership records: `ledger:memberOf`, `joinedRevision`, `leftRevision` |
-| closed | the item's latest status event at or before `L` is a close | `ledger:StatusEvent`s (close and reopen), by `ledger:itemRevision`. A member joins open (a closed item cannot join), so only status events inside the interval decide it |
+| closed | the item's latest status event at or before `L` is a close | `ledger:StatusEvent`s (close and reopen), by `ledger:itemRevision`, never one that carries `ledger:eventKey`. A member joins open (a closed item cannot join), so only status events inside the interval decide it. An imported close or reopen, sent through `…:{ledger}:history` at any time, is not one of them, so it cannot turn a member closed or open as of `L` |
 | open | a member that is not closed | the same status events |
-| held | the item's latest `ledger:ClaimEvent` at or before `L` has no `ledger:ReleaseEvent` for it after it and at or before `L` (reason `released`, `closed` or `takeover`; a takeover's own `ClaimEvent` is the later claim) | `ClaimEvent`s and `ReleaseEvent`s. The claim may come from before the join, since an item may join held. A lease that ran out does not free an item (README, `ledger:leaseExpires`), so neither a lapse nor a lease's expiry changes it, and renewals, which write no event, do not need to |
+| held | the item's latest `ledger:ClaimEvent` at or before `L` has no `ledger:ReleaseEvent` for it after it and at or before `L` (reason `released`, `closed` or `takeover`; a takeover's own `ClaimEvent` is the later claim) | `ClaimEvent`s and `ReleaseEvent`s, never one that carries `ledger:eventKey`. The claim may come from before the join, since an item may join held, and that is exactly where a history-only import would otherwise land: an imported `ClaimEvent` has no revision, sorts before every record that has one, and so would be "the latest claim at or before `L`" for a member never claimed in this ledger, even when an importer sends it after the run ended. The filter keeps it out, so `held` follows only the claims and releases this ledger granted. A lease that ran out does not free an item (README, `ledger:leaseExpires`), so neither a lapse nor a lease's expiry changes it, and renewals, which write no event, do not need to |
 | awaiting the dispatcher | a hand-back comment at or before `L` that no `ledger:rejects` at or before `L` names, with no close or reopen status event after it and at or before `L` | hand-back comments (`ledger:handBack`, or `ledger:handedBackBy`), the comments that carry `ledger:rejects` (every clearing comment writes one, a dispatcher's comment included), and `StatusEvent`s. The hand-back may come from before the join |
 
-Every one of these reads only records that carry an item revision at or before `L`. None reads
-`ledger:awaiting`, `ledger:claimedBy` or `ledger:status` on the item. A hand-back or a clearing
-written before those terms were typed (before ledger #3071), or a record from before revisions,
-is counted the way history orders it and marked approximate, as below. Those records cannot
-change later either.
+Every one of these reads two kinds of record, and no others: records that carry an item
+revision at or before `L`, and the records with no revision that **the ledger itself wrote**
+before revisions existed (before ledger #4199). It never reads a history-only record that an
+import principal sent through `…:{ledger}:history`. Such a record also carries no revision, and
+`ledger:itemRevision` in `src/vocabulary.ttl` lists it before every record that has one, the way
+it lists the ledger's own old records. What tells the two apart is `ledger:eventKey`, which only
+a history batch writes and which touches nothing on the item. So every count, `held` and
+`closed` included, filters out any record that carries `ledger:eventKey`.
+
+The ledger already tells them apart in some queries, but not in the one that orders history.
+The history face (`src/endpoints/history.rs`) marks an event `imported` by `ledger:eventKey`.
+But it orders both kinds together, before every revisioned event, so "at or before `L`" in
+history order would admit an import. The write paths' counts already leave imports out with
+`not_imported` (`src/endpoints.rs`, used by `src/endpoints/counts.rs` and
+`src/endpoints/across.rs`): `FILTER NOT EXISTS { ?event ledger:eventKey ?imported }`. No score
+question exists yet, so **the build must add the same filter to every score question** in
+`src/run/*.rq`, not only to the five counts.
+
+None of them reads `ledger:awaiting`, `ledger:claimedBy` or `ledger:status` on the item. A
+hand-back or a clearing written before those terms were typed (before ledger #3071), or a
+record the ledger wrote before revisions, is counted the way history orders it and marked
+approximate, as below. Those records cannot change later either. Every write the ledger's
+resources make now takes a revision, and the only revision-less records they can still add are
+history-only imports, which the filter leaves out.
 
 Every figure's JSON carries `question`, the IRI of its `urn:iki:ledger:run:question:name:{name}`, so
 a reader can run the query that counted it.
@@ -284,7 +303,8 @@ does not price tokens, and pricing stays with gonk, which knows the plan.
 **Promise: once a run is `ended`, its score never changes, and nothing is stored to make that
 true.** At `ended` every interval is closed (see "Joining and leaving"). Every figure, the five
 counts above included, reads only records whose item revision is at or before the end of an
-interval. Any later write takes a higher revision on its item, so it has nowhere to land. Each
+interval, plus the revision-less records the ledger itself wrote before ledger #4199, and never
+a history-only record an import principal sent (one carrying `ledger:eventKey`). Any later write takes a higher revision on its item, so it has nowhere to land. Each
 kind of write that can still happen against a former member:
 
 | write after `ended` | why it cannot move the score |
@@ -442,7 +462,10 @@ Each test is named for what it shows, as the existing suite is.
   - a raw SPARQL update that removes a former member's close `StatusEvent`: `closed` drops by
     one, `open` rises by one, that item's time to close leaves the durations, and the
     validator changes.
-  The past-dated import gets the test of the option the owner chooses (see "Choices for the
+  After `ended`, a history-only `ClaimEvent` imported through `…:{ledger}:history` for a
+  former member that was never claimed leaves `held` and the score's bytes unchanged; so does
+  an imported close `StatusEvent` for a former member that ended open, which leaves `closed`
+  unchanged. The past-dated import gets the test of the option the owner chooses (see "Choices for the
   owner"). Usage after a late summary changes, and says `as of`.
 - `run_usage.rs`: under exactly `summaries:{ledger}` and the session graph's read grant, usage
   reads and has no titles, and the run, its members and its score are each `Denied`.
@@ -505,7 +528,11 @@ past date on an existing item is:
 
 Filing with `created`/`modified` makes a new item, which was never a member, so it is not on
 the list. Paths 2 to 6 change the item and take a revision after `leftRevision`. Path 1 takes
-none. So by the interval rule in "What is stored", none of the six lands inside an ended
+none, and that alone would not keep it out: a record with no revision sorts before every record
+that has one, so it would land "at or before `L`" in every interval. Path 1 stays out of the
+score because every score question filters out records that carry `ledger:eventKey`, which
+every history-only import carries (see "How each of the five counts is derived"). So by the
+interval rule in "What is stored" and that filter, none of the six lands inside an ended
 interval today. The choice is whether that is the right answer.
 
 - **(a) Refuse it.** Every one of the six paths gains a check: does the date fall inside a
@@ -520,8 +547,8 @@ interval today. The choice is whether that is the right answer.
   The cost is one guarded clause per path, over the item's memberships, and an importer's
   faithful replay of a source can now be refused for a reason the source never had.
 - **(b) Accept it, and name it as an exception that changes the score, as a load is.** The
-  score would place records by date as well as by revision: a history-only event (path 1) by
-  its `dcterms:created`, which needs a second placement rule in every score question, since
+  score would place records by date as well as by revision, and would drop the
+  `ledger:eventKey` filter: a history-only event (path 1) by its `dcterms:created`, which needs a second placement rule in every score question, since
   such an event has no revision. Any enrolled importer could then change an ended run's score,
   so the promise has a fifth exception, made through an ordinary resource. The validator
   changes on such an import.
