@@ -390,6 +390,11 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
                 .binding("use", "close"),
         )
         .fixture(
+            Fixture::new("ledger-condition-stuck", Verb::Exists)
+                .binding("id", "8")
+                .binding("use", "close"),
+        )
+        .fixture(
             Fixture::new("ledger-acknowledgment", Verb::Sink)
                 .capability(acknowledger())
                 .arg("item", "8")
@@ -404,6 +409,7 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
         )
         .cacheable("ledger-condition")
         .cacheable("ledger-condition-met")
+        .cacheable("ledger-condition-stuck")
         .pure("ledger-evidence-kind")
         // What the reads promise.
         .cacheable("ledger-items")
@@ -490,7 +496,7 @@ fn conforms() {
 fn the_walk_reaches_every_resource_this_crate_binds() {
     let (kernel, a, b, c) = seeded();
     let report = suite(&a, &b, &c).run_blocking(&kernel);
-    // `Suite::own("ledger-*")` walks only the thirty THIS crate binds, so the whole of
+    // `Suite::own("ledger-*")` walks only the endpoints this crate binds, so the whole of
     // `walked` is the module; no filter stands between this list and what was checked.
     let mut walked: Vec<&str> = report.walked.iter().map(String::as_str).collect();
     walked.sort_unstable();
@@ -505,6 +511,7 @@ fn the_walk_reaches_every_resource_this_crate_binds() {
             "ledger-comment",
             "ledger-condition",
             "ledger-condition-met",
+            "ledger-condition-stuck",
             "ledger-count",
             "ledger-counts",
             "ledger-decision",
