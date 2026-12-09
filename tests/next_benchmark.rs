@@ -419,3 +419,93 @@ fn measure_query_joins() {
     drop(kernel);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+/// Same 20,000-item durable load and CPU saturation as measure_next, with a close condition
+/// on every 25th item. Use an explicit ledger read grant to time the dashboard path.
+#[test]
+#[ignore]
+fn measure_inventory() {
+    use ikigai_core::{Capability, Verb};
+    let path = std::path::Path::new("target/inventory-bench");
+    let _ = std::fs::remove_dir_all(path);
+    let kernel = kernel_over(ikigai_store::DurableStore::open(path).unwrap());
+    sink(
+        &kernel,
+        "urn:iki:ledger:append",
+        &[("content", "Inventory benchmark")],
+    );
+    let n = 20_000;
+    bulk(&kernel, n);
+    for start in (25..=n).step_by(2500) {
+        let mut data = String::new();
+        for k in (start..(start + 2500).min(n + 1)).step_by(25) {
+            let item = item(k);
+            data.push_str(&format!(
+                "<{item}> ledger:closeWhen <{item}:c> .
+                 <{item}:c> ledger:requires <{item}:r> .
+                 <{item}:r> ledger:partyLink ledger:parent .\n"
+            ));
+        }
+        sink(
+            &kernel,
+            "urn:iki:store:graph-update",
+            &[
+                ("graph", G),
+                (
+                    "content",
+                    &format!("PREFIX ledger: <{NS}> INSERT DATA {{ GRAPH <{G}> {{ {data} }} }}"),
+                ),
+            ],
+        );
+    }
+    let reader = Capability::scoped([
+        "urn:cap:ledger:read:default".to_string(),
+        graph_read("default"),
+    ]);
+    let read = || {
+        try_as(
+            &kernel,
+            &reader,
+            Verb::Source,
+            "urn:iki:ledger:ledgers",
+            &[("as", "application/json")],
+        )
+    };
+    for loaded in [false, true] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let workers: Vec<_> = (0..if loaded {
+            std::thread::available_parallelism().unwrap().get() * 4
+        } else {
+            0
+        })
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut x = 1u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        x = std::hint::black_box(
+                            x.wrapping_mul(6364136223846793005).wrapping_add(1),
+                        );
+                    }
+                })
+            })
+            .collect();
+        for run in 0..3 {
+            sink(&kernel, "urn:iki:store:graph-update", &[("graph", G), ("content", &format!("INSERT DATA {{ GRAPH <{G}> {{ <urn:bench:cache> <urn:bench:run> \"{loaded}-{run}\" }} }}"))]);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let start = Instant::now();
+            let result = read();
+            println!(
+                "inventory loaded={loaded} run={run}: {:?} {result:?}",
+                start.elapsed()
+            );
+            assert!(result.is_ok());
+        }
+        stop.store(true, Ordering::Relaxed);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+    drop(kernel);
+    std::fs::remove_dir_all(path).unwrap();
+}
