@@ -4,7 +4,7 @@
 
 - **Upgrade every writing host before declaring `ledger:partyClosedBy`.** A 0.27.6 host ignores it and can count a close by any principal or by a writer with no verified principal. The declaration warns about this, and conditions without the term need no migration and behave as before.
 - A linked item party can require its standing `done` close to be committed by one of the principals named with `ledger:partyClosedBy` (ledger #4828). The condition still checks only the form of the evidence, and a claimed `author=` does not count as the committer. The plain and RDF faces and the JSON reason explain an unaccepted closer, and an override records that party as missing.
-- Vocabulary 0.27.8 adds `ledger:partyClosedBy` and `ledger:PartyClosedByShape`. Redeploy `/ns/ledger` when releasing.
+- Vocabulary 0.27.8 adds `ledger:partyClosedBy` and `ledger:PartyClosedByShape`. To validate with the ikigai-shacl subset validator, use 0.8.1 or later for the shape's `sh:not`. Redeploy `/ns/ledger` when releasing.
 
 ## 0.27.6
 

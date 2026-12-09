@@ -1231,7 +1231,7 @@ ledger:conditionHeld a rdf:Property ;
 
 ledger:ConditionShape a sh:NodeShape ;
     rdfs:label "Condition shape" ;
-    rdfs:comment "The declaration's published contract: one or more requirements, ledger:overridable at most one boolean. The ledger checks the same rules in Rust before anything is written, and a test holds the two to agreement over one corpus. Two rules need the host and are the ledger's alone: a kind must be registered, and a principal party must be a principal's IRI. A third cannot be said in the SHACL subset this ledger builds against, which has no sh:or: a requirement needs one of ledger:partyLink and ledger:partyPrincipal; the ledger refuses one with neither." ;
+    rdfs:comment "The declaration's published contract: one or more requirements, ledger:overridable at most one boolean. The ledger checks the same rules in Rust before anything is written, and a test holds the two to agreement over one corpus. Two rules need the host and are the ledger's alone: a kind must be registered, and a principal party must be a principal's IRI. The ledger additionally refuses a requirement with neither ledger:partyLink nor ledger:partyPrincipal." ;
     sh:targetClass ledger:Condition ;
     sh:property [ sh:path ledger:requires ; sh:minCount 1 ; sh:nodeKind sh:BlankNodeOrIRI ; sh:node ledger:RequirementShape ] ;
     sh:property [ sh:path ledger:overridable ; sh:maxCount 1 ; sh:datatype xsd:boolean ] .

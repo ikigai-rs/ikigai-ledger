@@ -306,7 +306,7 @@ fn the_ledger_and_the_published_shape_agree_on_every_declaration() {
             "ikigai-shacl on {name}: {shacl:?}"
         );
     }
-    // The one rule the subset cannot say: a requirement with neither kind of party.
+    // The declaration reader also rejects a requirement with neither kind of party.
     let neither = "@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .\n\
                    @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
                    <urn:test:c> a ledger:Condition ; ledger:requires <urn:test:r> .\n\
