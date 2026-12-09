@@ -984,6 +984,31 @@ milliseconds): `items limit=1 as=application/json` 480 ms debug / 55 ms release,
 check alone is 289 / 31 ms; `count as=application/json` 31 / 3.3 ms. Every read here is
 cacheable, so these are the cold reads a consumer pays after each write.
 
+## Filter a listing by date
+
+`items` and `count` accept `modified_since=` and `created_since=` with an
+`xsd:dateTime`, for example `2026-11-01T18:30:00Z`. Each
+selects timestamps at or after the boundary, inclusive. A client should discard
+repeats at the boundary so writes in the same millisecond are not lost. The two
+arguments can be combined with each other, all other listing filters, and
+`ledgers=`. Filtering happens before sorting and paging; `count` answers the
+same filtered total. An item without a comparable timestamp for a requested
+field does not match. Each boundary must include a time zone, such as `Z` or
+`+02:00`; values without a time zone and invalid dates are refused.
+
+```text
+source urn:iki:ledger:items status=all modified_since=2026-11-01T18:30:00Z
+source urn:iki:ledger:count status=all modified_since=2026-11-01T18:30:00Z
+```
+
+A close advances `modified` but removes the item from a `status=open` read. A
+client maintaining an open view should request `status=all` and remove closed
+items itself. A delete never appears in the listing; the revision token's count
+half detects it, so the client must reread. A back-dated import (ledger #2928)
+may not appear after the boundary, the same caveat as for the revision token.
+These filters currently select over the full matching set; they do not yet turn
+the store read into a timestamp range read.
+
 ## Filter a listing by priority
 
 `items` and `count` accept `priority=0,1,none`: a comma-separated list of priorities

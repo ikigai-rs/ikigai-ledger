@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.5
+
+- `items` and `count` accept inclusive `modified_since` and `created_since` date filters, including on a `ledgers=` union (ledger #4738). Filters apply before paging and combine with existing filters. The README explains closes, deletes and back-dated imports.
+
 ## 0.27.4
 
 - `next` binds open subjects before joining readiness fields and decodes store results directly, reducing work under CPU contention (ledger #4761). It retains the previous ranking, exclusions and output; no stored data changes.
