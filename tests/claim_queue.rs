@@ -178,6 +178,74 @@ impl Ledger {
     }
 }
 
+/// Find a stored place even when its lease has expired.
+fn place_for(l: &Ledger, holder: &str) -> String {
+    let text = select(&l.kernel, &format!(
+        "SELECT ?s WHERE {{ GRAPH <urn:iki:ledger:graph:{LEDGER}> {{ ?s <https://ikigai-rs.dev/ns/ledger#waiter> \"{holder}\" }} }}"
+    ));
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let rows = doc["results"]["bindings"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "expected one stored place for {holder}");
+    rows[0]["s"]["value"].as_str().unwrap().to_owned()
+}
+
+fn assert_place_removed(l: &Ledger, place: &str, path: &str) {
+    let text = select(
+        &l.kernel,
+        &format!(
+            "SELECT ?p ?o WHERE {{ GRAPH <urn:iki:ledger:graph:{LEDGER}> {{ <{place}> ?p ?o }} }}"
+        ),
+    );
+    let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(
+        doc["results"]["bindings"].as_array().unwrap().is_empty(),
+        "{path} left quads on {place}: {doc}"
+    );
+}
+
+#[test]
+fn every_place_removal_path_removes_all_subject_quads() {
+    for path in ["claim", "settle", "close", "rejoin", "leave", "lapse"] {
+        let l = held_by_a_with_b_and_c_waiting();
+        let place = place_for(&l, "lane-b");
+        match path {
+            "claim" => {
+                l.at(30);
+                l.release(&worker(A), "lane-a");
+                l.claim(&worker(B), "lane-b").unwrap();
+            }
+            "settle" => {
+                l.at(30);
+                l.release(&worker(A), "lane-a");
+                l.at(181);
+                l.sink(&dispatcher(), "offers", &[]);
+            }
+            "close" => {
+                l.sink(&dispatcher(), "close", &[("item", "1")]);
+            }
+            "rejoin" => {
+                l.at(200);
+                l.join(&worker(B), "lane-b", &[]).unwrap();
+            }
+            "leave" => {
+                l.try_(
+                    &worker(B),
+                    Verb::Delete,
+                    &wait_iri(1),
+                    &[("from", "lane-b")],
+                )
+                .unwrap();
+            }
+            "lapse" => {
+                l.at(200);
+                l.sink(&dispatcher(), "offers", &[]);
+            }
+            _ => unreachable!(),
+        }
+        assert_place_removed(&l, &place, path);
+    }
+}
+
 fn epoch_of(answer: &str) -> u64 {
     answer
         .split("at epoch ")

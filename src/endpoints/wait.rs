@@ -79,18 +79,28 @@ const PLACE_FIELDS: [&str; 8] = [
 /// The three properties an offer writes on its item.
 const OFFER_FIELDS: [&str; 3] = [v::OFFERED_TO, v::OFFER_EXPIRES, v::OFFER_AFTER_EPOCH];
 
-/// A `DELETE` template and the `OPTIONAL`s that bind it, removing every quad of the place bound
+/// A `DELETE` template and the `OPTIONAL`s that bind it, removing the ledger-written quads of the place bound
 /// to `?{var}`. ⚠ Every pattern names its predicate, never `?{var} ?p ?o`: a pattern with no
-/// constant would make the store's scoped door copy the whole graph (ledger #2922).
+/// constant would make the store's scoped door copy the whole graph (ledger #2922). No pattern
+/// may have as its only constant a predicate every item carries, such as `rdf:type`: that copies
+/// every such quad. The fixed class leaves any second type on a place behind; the ledger never
+/// writes one.
 fn place_removal(var: &str) -> (String, String) {
-    let delete = PLACE_FIELDS
+    let fields: String = PLACE_FIELDS
         .iter()
         .enumerate()
+        .filter(|(_, p)| **p != v::ext::TYPE)
         .map(|(n, p)| format!("?{var} <{p}> ?{var}F{n} . "))
         .collect();
+    let delete = format!(
+        "?{var} <{}> <{}> . {fields}",
+        v::ext::TYPE,
+        v::WAIT_PLACE_CLASS
+    );
     let optional = PLACE_FIELDS
         .iter()
         .enumerate()
+        .filter(|(_, p)| **p != v::ext::TYPE)
         .map(|(n, p)| format!("OPTIONAL {{ ?{var} <{p}> ?{var}F{n} }}\n"))
         .collect();
     (delete, optional)
@@ -1594,6 +1604,24 @@ pub(crate) fn exclude_offered(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn place_removal_never_matches_a_variable_type() {
+        let (delete, optional) = place_removal("place");
+        assert!(delete.contains(&format!(
+            "?place <{}> <{}>",
+            v::ext::TYPE,
+            v::WAIT_PLACE_CLASS
+        )));
+        for pattern in [delete, optional] {
+            for part in pattern.split(&format!("<{}>", v::ext::TYPE)).skip(1) {
+                assert!(
+                    !part.trim_start().starts_with('?'),
+                    "variable type object: {part}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_offer_bound_is_the_poll_plus_a_margin_between_a_floor_and_a_ceiling() {
