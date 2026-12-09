@@ -997,6 +997,8 @@ fn fill(
 #[derive(Clone)]
 pub(super) struct DoctorEndpoint {
     pub(super) lifecycles: Arc<Lifecycles>,
+    /// The evidence kinds this host registers, for the condition checks (ledger #4825).
+    pub(super) kinds: super::condition::Kinds,
 }
 
 #[async_trait]
@@ -1203,13 +1205,20 @@ impl Endpoint for DoctorEndpoint {
             }
         }
 
+        // ★ The close-condition checks (ledger #4825) run, and are named, only on a ledger that
+        // holds a condition, so a ledger without one reads exactly as it did.
+        let mut checked: Vec<&str> = CHECKS.iter().map(|(c, _)| *c).collect();
+        if super::condition::any(&client).await? {
+            problems.extend(super::condition::problems(&client, &self.kinds).await?);
+            checked.extend(super::condition::CHECKS);
+        }
         let repr = if want == JSON {
             json_repr(json::render(&json::DoctorDocument {
                 schema: json::SCHEMA,
                 ledger: ledger.name().to_string(),
                 lifecycle: lifecycle.name().to_string(),
                 checked_at: iso8601(now),
-                checks: CHECKS.iter().map(|(c, _)| c.to_string()).collect(),
+                checks: checked.iter().map(|c| c.to_string()).collect(),
                 problems,
             })?)
         } else {
@@ -1234,11 +1243,7 @@ impl Endpoint for DoctorEndpoint {
             }
             text.push_str(&format!(
                 "\nchecked: {} at {}\n",
-                CHECKS
-                    .iter()
-                    .map(|(c, _)| *c)
-                    .collect::<Vec<_>>()
-                    .join(", "),
+                checked.join(", "),
                 iso8601(now)
             ));
             plain(text)

@@ -1,0 +1,2116 @@
+//! **A declared close condition** (ledger #4825, step 1 of `docs/design/close-condition.md`):
+//! its resources, the check a close makes inside its own update, and the doctor's three checks.
+//!
+//! ```text
+//! urn:iki:ledger:{ledger}:item:{id}:condition                Source  read:     what is still missing
+//!                                                            Sink    write:    declare (when=close, Turtle)
+//!                                                            Delete  write:    remove (when=close)
+//! urn:iki:ledger:{ledger}:item:{id}:condition:use:{use}:met  Exists  read:     does it hold?
+//! urn:iki:ledger:{ledger}:acknowledgment                     Sink    comment:  a principal party's part
+//! urn:iki:ledger:evidence-kind:name:{name}                   Source  any read: a kind this host registers
+//!                                                            Exists
+//! ```
+//!
+//! ★ **Every fact the check reads is in the item's ledger graph**: the condition, the links and
+//! labels that pick out item parties, their status events and the acknowledgments. Every read
+//! here is confined to that graph and cached on its thread alone, so a condition adds no
+//! dependency on the clock or on another graph.
+
+use super::*;
+
+use std::collections::BTreeMap;
+
+use crate::condition::{self as cond, EvidenceKind, Parties};
+
+/// The kinds this host registers, fixed at boot.
+pub(crate) type Kinds = Arc<Vec<EvidenceKind>>;
+
+/// The plain reason a ready condition is refused in this release.
+fn ready_refused(name: &str) -> Error {
+    Error::InvalidArgument {
+        name: name.to_string(),
+        detail: format!(
+            "the ready condition is not available in this release ({}); only when=close can \
+             be used, and nothing was written.",
+            env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
+
+/// `when=`: `close` (the default), refusing `ready`.
+fn parse_when(inv: &Invocation<'_>) -> Result<()> {
+    match inv.optional_str("when")?.map(str::trim) {
+        None | Some("") | Some("close") => Ok(()),
+        Some("ready") => Err(ready_refused("when")),
+        Some(other) => Err(Error::InvalidArgument {
+            name: "when".to_string(),
+            detail: format!(
+                "`{other}` is not a condition's use; send when=close. Nothing was written."
+            ),
+        }),
+    }
+}
+
+fn when_arg() -> ArgSpec {
+    ArgSpec::new("when")
+        .summary(
+            "Which condition: `close`, the default. `ready` is refused in this release, since the \
+             ready condition is step 2 of the design.",
+        )
+        .class(v::ext::XSD_STRING)
+        .one_of(["close", "ready"])
+        .default_value("close")
+        .optional()
+}
+
+// ------------------------------------------------------------------------ reading
+
+/// A condition as stored.
+#[derive(Clone, Debug)]
+pub(super) struct Stored {
+    pub(super) iri: String,
+    pub(super) overridable: bool,
+    pub(super) requirements: Vec<StoredRequirement>,
+}
+
+/// One requirement as stored.
+#[derive(Clone, Debug, Default)]
+pub(super) struct StoredRequirement {
+    pub(super) iri: String,
+    pub(super) number: usize,
+    pub(super) label: String,
+    pub(super) link: Option<String>,
+    pub(super) party_label: Option<String>,
+    pub(super) principals: Vec<String>,
+    pub(super) kinds: Vec<String>,
+    pub(super) min: u64,
+}
+
+/// `item`'s close condition, or `None`.
+pub(super) async fn load(client: &StoreClient<'_, '_>, item: &str) -> Result<Option<Stored>> {
+    let rows = client
+        .select(&format!(
+            "SELECT ?c ?over ?r ?label ?link ?plabel ?principal ?kind ?min WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "<{item}> <{close_when}> ?c . OPTIONAL {{ ?c <{over}> ?over }} \
+                 OPTIONAL {{ ?c <{requires}> ?r . \
+                   OPTIONAL {{ ?r <{label}> ?label }} OPTIONAL {{ ?r <{link}> ?link }} \
+                   OPTIONAL {{ ?r <{plabel}> ?plabel }} OPTIONAL {{ ?r <{principal}> ?principal }} \
+                   OPTIONAL {{ ?r <{kind}> ?kind }} OPTIONAL {{ ?r <{min}> ?min }} }}",
+                close_when = v::CLOSE_WHEN,
+                over = v::OVERRIDABLE,
+                requires = v::REQUIRES,
+                label = v::ext::LABEL,
+                link = v::PARTY_LINK,
+                plabel = v::PARTY_LABEL,
+                principal = v::PARTY_PRINCIPAL,
+                kind = v::EVIDENCE_KIND,
+                min = v::MIN_PARTIES,
+            ))
+        ))
+        .await?;
+    let Some(first) = rows.first() else {
+        return Ok(None);
+    };
+    let value = |row: &sparql::Row, name: &str| row.get(name).map(|b| b.value.clone());
+    let mut stored = Stored {
+        iri: value(first, "c").unwrap_or_default(),
+        overridable: true,
+        requirements: Vec::new(),
+    };
+    for row in &rows {
+        if value(row, "over").as_deref() == Some("false") {
+            stored.overridable = false;
+        }
+        let Some(r) = value(row, "r") else { continue };
+        let index = match stored.requirements.iter().position(|req| req.iri == r) {
+            Some(index) => index,
+            None => {
+                let number = r
+                    .rsplit(':')
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or(0);
+                stored.requirements.push(StoredRequirement {
+                    iri: r.clone(),
+                    number,
+                    min: 1,
+                    ..StoredRequirement::default()
+                });
+                stored.requirements.len() - 1
+            }
+        };
+        let req = &mut stored.requirements[index];
+        if let Some(label) = value(row, "label") {
+            req.label = label;
+        }
+        if let Some(link) = value(row, "link") {
+            req.link = Some(link);
+        }
+        if let Some(label) = value(row, "plabel") {
+            req.party_label = Some(label);
+        }
+        if let Some(principal) = value(row, "principal") {
+            if !req.principals.contains(&principal) {
+                req.principals.push(principal);
+            }
+        }
+        if let Some(kind) = value(row, "kind") {
+            if !req.kinds.contains(&kind) {
+                req.kinds.push(kind);
+            }
+        }
+        if let Some(min) = row.get("min").and_then(|b| b.as_i64()) {
+            req.min = min.max(1) as u64;
+        }
+    }
+    stored.requirements.sort_by_key(|req| req.number);
+    for req in &mut stored.requirements {
+        req.principals.sort();
+        req.kinds.sort();
+    }
+    Ok(Some(stored))
+}
+
+/// One row of the missing query.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Missing {
+    pub(super) requirement: String,
+    pub(super) party: Option<String>,
+    pub(super) why: String,
+    pub(super) kind: Option<String>,
+}
+
+/// The missing query's rows for `item`: empty when its condition holds (or it has none).
+pub(super) async fn missing(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    kinds: &[EvidenceKind],
+) -> Result<Vec<Missing>> {
+    let rows = client
+        .select(&cond::missing_query(&client.ledger().graph(), item, kinds)?)
+        .await?;
+    let mut out: Vec<Missing> = rows
+        .iter()
+        .filter_map(|row| {
+            Some(Missing {
+                requirement: row.get("req")?.value.clone(),
+                party: row.get("party").map(|b| b.value.clone()),
+                why: row.get("why")?.value.clone(),
+                kind: row.get("kind").map(|b| b.value.clone()),
+            })
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
+/// One party of a requirement, as the faces show it.
+#[derive(Clone, Debug)]
+pub(super) struct Party {
+    pub(super) iri: String,
+    /// `#14`, `cli`'s IRI, or the principal.
+    pub(super) display: String,
+    pub(super) title: Option<String>,
+    pub(super) reason: Option<String>,
+    /// The ledger it is in, when not this one.
+    pub(super) away: Option<String>,
+    /// The closes and acknowledgments that count.
+    pub(super) by: Vec<String>,
+    /// When the latest standing acknowledgment was made.
+    pub(super) at: Option<String>,
+}
+
+/// Every party of each item-party requirement, by requirement IRI.
+async fn item_parties(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+) -> Result<BTreeMap<String, Vec<Party>>> {
+    let rows = client
+        .select(&format!(
+            "PREFIX ledger: <{ns}> SELECT DISTINCT ?req ?party ?number ?title ?reason ?away ?close WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "<{item}> ledger:closeWhen ?c . ?c ledger:requires ?req . \
+                 {{ ?req ledger:partyLink ?link . OPTIONAL {{ ?req ledger:partyLabel ?label }} \
+                   {{ ?req ledger:partyLink ledger:parent . ?party ledger:parent <{item}> }} \
+                   UNION {{ ?req ledger:partyLink ledger:blocks . ?party ledger:blocks <{item}> }} \
+                   UNION {{ ?req ledger:partyLink ledger:related . ?party ledger:related <{item}> }} \
+                   UNION {{ ?req ledger:partyLink ledger:related . <{item}> ledger:related ?party }} \
+                   FILTER(!BOUND(?label) || EXISTS {{ ?party ledger:label ?label }}) \
+                   OPTIONAL {{ ?party ledger:number ?number }} \
+                   OPTIONAL {{ ?party <{title}> ?title }} \
+                   OPTIONAL {{ ?party ledger:status ledger:closed ; ledger:closedReason ?reason }} \
+                   OPTIONAL {{ ?close a ledger:StatusEvent ; ledger:onItem ?party ; \
+                                 ledger:status ledger:closed ; ledger:eventSequence ?seq . \
+                               FILTER NOT EXISTS {{ ?later a ledger:StatusEvent ; \
+                                 ledger:onItem ?party ; ledger:eventSequence ?after . \
+                                 FILTER(?after > ?seq) }} }} }} \
+                 UNION {{ ?req ledger:partyLink ?link . \
+                   {{ ?m a ledger:Mirror ; ledger:onItem <{item}> ; ledger:linkType ?link ; \
+                        ledger:mirrorOf ?party ; ledger:linkPresent true }} \
+                   UNION {{ ?req ledger:partyLink ledger:related . ?k a ledger:Link ; \
+                        ledger:onItem <{item}> ; ledger:linkType ledger:related ; \
+                        ledger:linkTarget ?party }} \
+                   BIND(true AS ?away) }}",
+                title = v::ext::TITLE,
+            )),
+            ns = v::LEDGER_NS,
+        ))
+        .await?;
+    let ledger = client.ledger();
+    let mut by: BTreeMap<String, Vec<Party>> = BTreeMap::new();
+    for row in &rows {
+        let (Some(req), Some(party)) = (row.get("req"), row.get("party")) else {
+            continue;
+        };
+        let list = by.entry(req.value.clone()).or_default();
+        if list.iter().any(|p| p.iri == party.value) {
+            continue;
+        }
+        let away = row
+            .get("away")
+            .map(|_| Ledger::of_subject(&party.value).map(|l| l.name().to_string()))
+            .map(|name| name.unwrap_or_else(|| "another".to_string()));
+        let display = match row.get("number").and_then(|b| b.as_i64()) {
+            Some(number) if away.is_none() => ledger.number(number),
+            _ => party.value.clone(),
+        };
+        list.push(Party {
+            iri: party.value.clone(),
+            display,
+            title: row.get("title").map(|b| b.value.clone()),
+            reason: row
+                .get("reason")
+                .and_then(|b| v::close_reason_name(&b.value))
+                .map(str::to_string),
+            away,
+            by: row
+                .get("close")
+                .map(|b| b.value.clone())
+                .into_iter()
+                .collect(),
+            at: None,
+        });
+    }
+    for list in by.values_mut() {
+        list.sort_by_key(|p| {
+            (
+                p.away.is_some(),
+                p.display
+                    .trim_start_matches(|c: char| c != '#')
+                    .trim_start_matches('#')
+                    .parse::<i64>()
+                    .unwrap_or(i64::MAX),
+                p.iri.clone(),
+            )
+        });
+    }
+    Ok(by)
+}
+
+/// The standing acknowledgments of each requirement, by `(requirement, committer)`: their IRIs
+/// and the latest one's time.
+async fn acknowledgments(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+) -> Result<BTreeMap<(String, String), (Vec<String>, String)>> {
+    let rows = client
+        .select(&format!(
+            "PREFIX ledger: <{ns}> SELECT ?req ?who ?ack ?at WHERE {{ {} }} ORDER BY ?at ?ack",
+            client.in_graph(&format!(
+                "<{item}> ledger:closeWhen ?c . ?c ledger:requires ?req . \
+                 ?ack a ledger:Acknowledgment ; ledger:acknowledges ?req ; ledger:committer ?who . \
+                 OPTIONAL {{ ?ack ledger:committedAt ?at }} \
+                 FILTER NOT EXISTS {{ ?w ledger:withdraws ?ack ; ledger:committer ?who }}"
+            )),
+            ns = v::LEDGER_NS,
+        ))
+        .await?;
+    let mut by: BTreeMap<(String, String), (Vec<String>, String)> = BTreeMap::new();
+    for row in &rows {
+        let (Some(req), Some(who), Some(ack)) = (row.get("req"), row.get("who"), row.get("ack"))
+        else {
+            continue;
+        };
+        let entry = by
+            .entry((req.value.clone(), who.value.clone()))
+            .or_default();
+        entry.0.push(ack.value.clone());
+        if let Some(at) = row.get("at") {
+            entry.1 = at.value.clone();
+        }
+    }
+    Ok(by)
+}
+
+/// A party's status, as a word.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Status {
+    Done,
+    Open,
+    NotDone,
+    EvidenceMissing(Vec<String>),
+    NotAcknowledged,
+    Away,
+}
+
+impl Status {
+    fn json(&self) -> &'static str {
+        match self {
+            Status::Done => "done",
+            Status::Open => "open",
+            Status::NotDone => "not-done",
+            Status::EvidenceMissing(_) => "evidence-missing",
+            Status::NotAcknowledged => "not-acknowledged",
+            Status::Away => "in-another-ledger",
+        }
+    }
+}
+
+/// What a condition looks like now: everything the faces and the refusals say.
+pub(super) struct Report {
+    pub(super) stored: Stored,
+    pub(super) rows: Vec<Missing>,
+    pub(super) parties: BTreeMap<String, Vec<(Party, Status)>>,
+}
+
+impl Report {
+    pub(super) fn met(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn requirement_met(&self, req: &StoredRequirement) -> bool {
+        !self.rows.iter().any(|row| row.requirement == req.iri)
+    }
+
+    fn too_few(&self, req: &StoredRequirement) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.requirement == req.iri && row.why == "too few parties")
+    }
+
+    /// Each party the missing query named, distinct, in order.
+    pub(super) fn missing_parties(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for req in &self.stored.requirements {
+            for (party, status) in self.parties.get(&req.iri).into_iter().flatten() {
+                if *status != Status::Done && !out.contains(&party.iri) {
+                    out.push(party.iri.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Read `item`'s close condition and what it still misses; `None` when it has none.
+pub(super) async fn report(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    kinds: &[EvidenceKind],
+) -> Result<Option<Report>> {
+    let Some(stored) = load(client, item).await? else {
+        return Ok(None);
+    };
+    let rows = missing(client, item, kinds).await?;
+    let items = item_parties(client, item).await?;
+    let acks = acknowledgments(client, item).await?;
+    let mut parties = BTreeMap::new();
+    for req in &stored.requirements {
+        let mut list = Vec::new();
+        let status_of = |party: &str| -> Status {
+            let mine: Vec<&Missing> = rows
+                .iter()
+                .filter(|row| row.requirement == req.iri && row.party.as_deref() == Some(party))
+                .collect();
+            if mine.iter().any(|row| row.why == "in another ledger") {
+                Status::Away
+            } else if mine.iter().any(|row| row.why == "open") {
+                Status::Open
+            } else if mine.iter().any(|row| row.why == "closed, not done") {
+                Status::NotDone
+            } else if mine.iter().any(|row| row.why == "not acknowledged") {
+                Status::NotAcknowledged
+            } else if mine.iter().any(|row| row.why == "evidence missing") {
+                Status::EvidenceMissing(mine.iter().filter_map(|row| row.kind.clone()).collect())
+            } else {
+                Status::Done
+            }
+        };
+        if req.link.is_some() {
+            for party in items.get(&req.iri).cloned().unwrap_or_default() {
+                let status = status_of(&party.iri);
+                list.push((party, status));
+            }
+        } else {
+            for principal in &req.principals {
+                let standing = acks.get(&(req.iri.clone(), principal.clone()));
+                let party = Party {
+                    iri: principal.clone(),
+                    display: principal.clone(),
+                    title: None,
+                    reason: None,
+                    away: None,
+                    by: standing.map(|(iris, _)| iris.clone()).unwrap_or_default(),
+                    at: standing
+                        .map(|(_, at)| at.clone())
+                        .filter(|at| !at.is_empty()),
+                };
+                list.push((party, status_of(principal)));
+            }
+        }
+        parties.insert(req.iri.clone(), list);
+    }
+    Ok(Some(Report {
+        stored,
+        rows,
+        parties,
+    }))
+}
+
+// ------------------------------------------------------------------------ words
+
+/// A kind in words: its label, or, for one this host does not register, its name and that.
+fn kind_words(kind: &str, kinds: &[EvidenceKind]) -> String {
+    match kinds.iter().find(|k| k.iri() == kind) {
+        Some(k) => k.label().to_string(),
+        None => format!(
+            "evidence of the kind {}, which this host does not register",
+            kind.strip_prefix(cond::KIND_PREFIX).unwrap_or(kind)
+        ),
+    }
+}
+
+fn kinds_words(list: &[String], kinds: &[EvidenceKind]) -> String {
+    // In the host's registration order, unregistered kinds last.
+    let mut list: Vec<&String> = list.iter().collect();
+    list.sort_by_key(|k| {
+        (
+            kinds
+                .iter()
+                .position(|known| &known.iri() == *k)
+                .unwrap_or(usize::MAX),
+            k.to_string(),
+        )
+    });
+    let words: Vec<String> = list.iter().map(|k| kind_words(k, kinds)).collect();
+    cond::in_words(&words.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The first letter in upper case, for a requirement's label opening a sentence.
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
+/// One party's line on the plain face, after its two-space indent.
+fn party_line(
+    req: &StoredRequirement,
+    party: &Party,
+    status: &Status,
+    kinds: &[EvidenceKind],
+) -> String {
+    let name = match &party.title {
+        Some(title) if party.away.is_none() => format!("{} {title}", party.display),
+        _ => party.display.clone(),
+    };
+    let with = if req.kinds.is_empty() {
+        String::new()
+    } else {
+        format!(", with {}", kinds_words(&req.kinds, kinds))
+    };
+    let what = match status {
+        Status::Done if req.link.is_some() => format!("done{with}"),
+        Status::Done => match &party.at {
+            Some(at) => format!("acknowledged at {at}{with}"),
+            None => format!("acknowledged{with}"),
+        },
+        Status::Open => "open".to_string(),
+        Status::NotDone => format!(
+            "closed {}, not done",
+            party.reason.as_deref().unwrap_or("with no reason recorded")
+        ),
+        Status::EvidenceMissing(missing) if req.link.is_some() => {
+            format!("closed done, but without {}", kinds_words(missing, kinds))
+        }
+        Status::EvidenceMissing(missing) => match &party.at {
+            Some(at) => format!(
+                "acknowledged at {at}, but without {}",
+                kinds_words(missing, kinds)
+            ),
+            None => format!("acknowledged, but without {}", kinds_words(missing, kinds)),
+        },
+        Status::NotAcknowledged => "has not acknowledged".to_string(),
+        Status::Away => format!(
+            "in the ledger {}; its close evidence is not mirrored here",
+            party.away.as_deref().unwrap_or("another")
+        ),
+    };
+    format!("{name}: {what}.")
+}
+
+/// What one party still lacks, for a refusal: `#15 is open`.
+fn party_clause(
+    req: &StoredRequirement,
+    party: &Party,
+    status: &Status,
+    kinds: &[EvidenceKind],
+) -> String {
+    let who = &party.display;
+    match status {
+        Status::Done => format!("{who} is done"),
+        Status::Open => format!("{who} is open"),
+        Status::NotDone => format!(
+            "{who} is closed {}, not done",
+            party.reason.as_deref().unwrap_or("with no reason recorded")
+        ),
+        Status::EvidenceMissing(missing) if req.link.is_some() => {
+            format!(
+                "{who} is closed done without {}",
+                kinds_words(missing, kinds)
+            )
+        }
+        Status::EvidenceMissing(missing) => {
+            format!("{who} acknowledged without {}", kinds_words(missing, kinds))
+        }
+        Status::NotAcknowledged => format!("{who} has not acknowledged"),
+        Status::Away => format!(
+            "{who} is in the ledger {}; its close evidence is not mirrored here",
+            party.away.as_deref().unwrap_or("another")
+        ),
+    }
+}
+
+/// The parties count of a requirement: `2 of 3 parties done, at least 3 needed`.
+fn count_words(report: &Report, req: &StoredRequirement) -> String {
+    let list = report
+        .parties
+        .get(&req.iri)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let done = list.iter().filter(|(_, s)| *s == Status::Done).count();
+    let n = list.len();
+    let noun = if n == 1 { "party" } else { "parties" };
+    if req.link.is_some() && report.too_few(req) {
+        format!("{done} of {n} {noun} done, at least {} needed", req.min)
+    } else {
+        format!("{done} of {n} {noun} done")
+    }
+}
+
+/// Every requirement that is not met, and what each lacks: the middle of a refusal.
+pub(super) fn missing_sentences(report: &Report, kinds: &[EvidenceKind]) -> String {
+    let mut out = Vec::new();
+    for req in &report.stored.requirements {
+        if report.requirement_met(req) {
+            continue;
+        }
+        let mut clauses: Vec<String> = Vec::new();
+        if report.too_few(req) {
+            let n = report.parties.get(&req.iri).map(Vec::len).unwrap_or(0);
+            clauses.push(format!(
+                "it has {n} {} and needs at least {}",
+                if n == 1 { "party" } else { "parties" },
+                req.min
+            ));
+        }
+        for (party, status) in report.parties.get(&req.iri).into_iter().flatten() {
+            if *status != Status::Done {
+                clauses.push(party_clause(req, party, status, kinds));
+            }
+        }
+        out.push(format!(
+            "{}: {}.",
+            capitalized(&req.label),
+            clauses.join("; ")
+        ));
+    }
+    out.join(" ")
+}
+
+/// The resource IRI of `item`'s condition: what a refusal says to read.
+pub(super) fn resource_iri(ledger: &Ledger, item: &Item) -> String {
+    ledger.resource(&format!("item:{}:condition", item.number))
+}
+
+/// The plain face.
+fn plain_face(item: &Item, report: Option<&Report>, kinds: &[EvidenceKind]) -> String {
+    let short = item.short();
+    let Some(report) = report else {
+        return format!("{short}: no close condition. No ready condition.\n");
+    };
+    let total = report.stored.requirements.len();
+    let met = report
+        .stored
+        .requirements
+        .iter()
+        .filter(|req| report.requirement_met(req))
+        .count();
+    let mut text = format!(
+        "{short}: close condition {}; {met} of {total} {} met.{} No ready condition.\n",
+        if report.met() { "met" } else { "not met" },
+        if total == 1 {
+            "requirement"
+        } else {
+            "requirements"
+        },
+        if report.stored.overridable {
+            ""
+        } else {
+            " It does not allow an override."
+        }
+    );
+    for req in &report.stored.requirements {
+        text.push_str(&format!(
+            "requirement {}, {}: {}; {}.\n",
+            req.number,
+            req.label,
+            if report.requirement_met(req) {
+                "met"
+            } else {
+                "not met"
+            },
+            count_words(report, req)
+        ));
+        for (party, status) in report.parties.get(&req.iri).into_iter().flatten() {
+            text.push_str(&format!("  {}\n", party_line(req, party, status, kinds)));
+        }
+    }
+    text
+}
+
+fn json_face(item: &Item, ledger: &Ledger, report: Option<&Report>) -> serde_json::Value {
+    let close = report.map(|report| {
+        serde_json::json!({
+            "iri": report.stored.iri,
+            "met": report.met(),
+            "overridable": report.stored.overridable,
+            "requirements": report.stored.requirements.iter().map(|req| serde_json::json!({
+                "number": req.number,
+                "iri": req.iri,
+                "label": req.label,
+                "met": report.requirement_met(req),
+                "link": req.link.as_deref().and_then(|l| v::LINK_TYPES.iter().find(|(_, iri)| *iri == l)).map(|(short, _)| *short),
+                "party_label": req.party_label,
+                "min_parties": req.link.as_ref().map(|_| req.min),
+                "evidence_kinds": req.kinds,
+                "parties": report.parties.get(&req.iri).into_iter().flatten().map(|(party, status)| serde_json::json!({
+                    "party": party.iri,
+                    "display": party.display,
+                    "status": status.json(),
+                    "missing_kinds": match status { Status::EvidenceMissing(k) => k.clone(), _ => Vec::new() },
+                    "by": party.by,
+                })).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        })
+    });
+    serde_json::json!({
+        "schema": json::SCHEMA,
+        "ledger": ledger.name(),
+        "item": json::item_ref(ledger, item.number, &item.iri),
+        "close": close,
+        "ready": null,
+    })
+}
+
+fn turtle_face(report: Option<&Report>) -> Result<Graph> {
+    let mut graph = Graph::new();
+    let Some(report) = report else {
+        return Ok(graph);
+    };
+    let c = named(&report.stored.iri);
+    let t =
+        |s: &oxrdf::NamedNode, p: &str, o: oxrdf::Term| oxrdf::Triple::new(s.clone(), named(p), o);
+    graph.insert(&t(&c, v::ext::TYPE, named(v::CONDITION_CLASS).into()));
+    graph.insert(&t(
+        &c,
+        v::OVERRIDABLE,
+        oxrdf::Literal::from(report.stored.overridable).into(),
+    ));
+    for req in &report.stored.requirements {
+        let r = named(&req.iri);
+        graph.insert(&t(&c, v::REQUIRES, r.clone().into()));
+        graph.insert(&t(&r, v::ext::TYPE, named(v::REQUIREMENT_CLASS).into()));
+        graph.insert(&t(
+            &r,
+            v::ext::LABEL,
+            oxrdf::Literal::new_simple_literal(&req.label).into(),
+        ));
+        if let Some(link) = &req.link {
+            graph.insert(&t(&r, v::PARTY_LINK, named(link).into()));
+            graph.insert(&t(
+                &r,
+                v::MIN_PARTIES,
+                oxrdf::Literal::from(req.min as i64).into(),
+            ));
+        }
+        if let Some(label) = &req.party_label {
+            graph.insert(&t(
+                &r,
+                v::PARTY_LABEL,
+                oxrdf::Literal::new_simple_literal(label).into(),
+            ));
+        }
+        for principal in &req.principals {
+            graph.insert(&t(&r, v::PARTY_PRINCIPAL, named(principal).into()));
+        }
+        for kind in &req.kinds {
+            graph.insert(&t(&r, v::EVIDENCE_KIND, named(kind).into()));
+        }
+    }
+    for (n, row) in report.rows.iter().enumerate() {
+        let m = named(&format!("{}:missing:{}", report.stored.iri, n + 1));
+        graph.insert(&t(&m, v::ext::TYPE, named(v::MISSING_CLASS).into()));
+        graph.insert(&t(
+            &m,
+            v::MISSING_REQUIREMENT,
+            named(&row.requirement).into(),
+        ));
+        graph.insert(&t(
+            &m,
+            v::MISSING_WHY,
+            oxrdf::Literal::new_simple_literal(&row.why).into(),
+        ));
+        if let Some(party) = &row.party {
+            graph.insert(&t(&m, v::MISSING_PARTY, named(party).into()));
+        }
+        if let Some(kind) = &row.kind {
+            graph.insert(&t(&m, v::EVIDENCE_KIND, named(kind).into()));
+        }
+    }
+    Ok(graph)
+}
+
+/// The item detail's one line, when the item has a close condition.
+pub(super) fn detail_line(ledger: &Ledger, item: &Item, report: &Report) -> String {
+    let total = report.stored.requirements.len();
+    let met = report
+        .stored
+        .requirements
+        .iter()
+        .filter(|req| report.requirement_met(req))
+        .count();
+    format!(
+        "close condition: {}, {met} of {total} {}; see {}\n",
+        if report.met() { "met" } else { "not met" },
+        if total == 1 {
+            "requirement"
+        } else {
+            "requirements"
+        },
+        resource_iri(ledger, item)
+    )
+}
+
+// ------------------------------------------------------------------- the resource
+
+/// `urn:iki:ledger:{ledger}:item:{id}:condition`.
+#[derive(Clone)]
+pub(super) struct ConditionEndpoint {
+    pub(super) kinds: Kinds,
+    pub(super) participants: Participants,
+}
+
+#[async_trait]
+impl Endpoint for ConditionEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let need = match inv.request.verb {
+            Verb::Source => Need::Read,
+            Verb::Sink | Verb::Delete => Need::Write,
+            other => return Err(unsupported("ledger-condition", other)),
+        };
+        let client = StoreClient::new(inv, ledger_for(inv, need)?);
+        let id = flight::part_id(inv)?;
+        match inv.request.verb {
+            Verb::Source => {
+                let want = wanted_face(inv, &READ_FACES)?;
+                let item = require_item(&client, id).await?;
+                let report = report(&client, &item.iri, &self.kinds).await?;
+                let graph = client.ledger().graph();
+                let repr = if want == JSON {
+                    json_repr(
+                        serde_json::to_vec_pretty(&json_face(
+                            &item,
+                            client.ledger(),
+                            report.as_ref(),
+                        ))
+                        .map_err(|e| Error::Endpoint(format!("the condition's JSON: {e}")))?,
+                    )
+                } else if want == TURTLE {
+                    uncached_face(String::new(), Some(turtle_face(report.as_ref())?), TURTLE)?
+                } else {
+                    plain(plain_face(&item, report.as_ref(), &self.kinds))
+                };
+                Ok(cached_in(repr, &graph))
+            }
+            Verb::Sink => self.declare(inv, &client, id).await,
+            _ => self.remove(inv, &client, id).await,
+        }
+    }
+
+    fn name(&self) -> &str {
+        "ledger-condition"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("ledger-condition")
+            .title("An item's close condition")
+            .summary(
+                "What done requires of an item: requirements, each a party set (the items linked \
+                 by parent, related or blocks, optionally only those with a label, or a list of \
+                 principals) and the evidence kinds each party's part must carry. `close \
+                 reason=done` checks it inside its own update and fails closed. The ledger checks \
+                 who acknowledged and the FORM of the evidence, never what the evidence says.",
+            )
+            .verb(Verb::Meta)
+            .action(read_action(
+                ikigai_core::ActionSpec::new(Verb::Source)
+                    .summary(
+                        "Each requirement, met or not, each party and what it still lacks. \
+                         Needs `urn:cap:ledger:read:{ledger}`.",
+                    )
+                    .input(ledger_arg("item:{id}:condition"))
+                    .input(flight::item_id_input())
+                    .input(as_arg(&READ_FACES))
+                    .output(PLAIN)
+                    .output(TURTLE)
+                    .output(JSON),
+            ))
+            .action(write_scopes(
+                ikigai_core::ActionSpec::new(Verb::Sink)
+                    .summary(
+                        "Declare the close condition, replacing any: one ledger:Condition in \
+                         Turtle, checked against ledger:ConditionShape before anything is \
+                         written. Needs `urn:cap:ledger:write:{ledger}`. A host older than this \
+                         release writing the same ledger closes the item without checking.",
+                    )
+                    .input(ledger_arg("item:{id}:condition"))
+                    .input(flight::item_id_input())
+                    .input(when_arg())
+                    .input(
+                        ArgSpec::new("content")
+                            .summary("The condition, as Turtle: one ledger:Condition with its ledger:requires.")
+                            .class(v::ext::XSD_STRING),
+                    )
+                    .output(PLAIN),
+                CAP_WRITE,
+            ))
+            .action(write_scopes(
+                ikigai_core::ActionSpec::new(Verb::Delete)
+                    .summary(
+                        "Remove the close condition, recorded as an edit. Needs \
+                         `urn:cap:ledger:write:{ledger}`.",
+                    )
+                    .input(ledger_arg("item:{id}:condition"))
+                    .input(flight::item_id_input())
+                    .input(when_arg())
+                    .output(PLAIN),
+                CAP_WRITE,
+            ))
+    }
+}
+
+/// Delete `item`'s condition node and its requirements, as operations of a larger update.
+fn removal(client: &StoreClient<'_, '_>, item: &str) -> [String; 2] {
+    [
+        format!(
+            "DELETE {{ {} }} WHERE {{ {} }}",
+            client.in_graph("?r ?p ?o"),
+            client.in_graph(&format!(
+                "<{item}> <{}> ?c . ?c <{}> ?r . ?r ?p ?o",
+                v::CLOSE_WHEN,
+                v::REQUIRES
+            ))
+        ),
+        format!(
+            "DELETE {{ {} }} WHERE {{ {} }}",
+            client.in_graph(&format!("?c ?p ?o . <{item}> <{}> ?c", v::CLOSE_WHEN)),
+            client.in_graph(&format!("<{item}> <{}> ?c . ?c ?p ?o", v::CLOSE_WHEN))
+        ),
+    ]
+}
+
+impl ConditionEndpoint {
+    async fn declare(
+        &self,
+        inv: &Invocation<'_>,
+        client: &StoreClient<'_, '_>,
+        id: &str,
+    ) -> Result<Representation> {
+        parse_when(inv)?;
+        let content = inv.inline_str("content")?;
+        let refuse = |detail: String| Error::InvalidArgument {
+            name: "content".to_string(),
+            detail,
+        };
+        let declaration = cond::parse_declaration(content).map_err(refuse)?;
+        cond::check_for_host(&declaration, &self.kinds).map_err(refuse)?;
+        let now = now_ms(inv)?;
+        let item = require_item(client, id).await?;
+        let who = attribution::resolve(inv, client, self.participants.as_deref(), Dates::None, now)
+            .await?;
+        let condition = format!("{}:condition:close:{}", item.iri, mint_id(now)?);
+        let mut triples = format!(
+            "<{item}> <{close_when}> <{condition}> .\n\
+             <{condition}> <{type_}> <{class}> ; <{on}> <{item}> ; <{over}> {overridable} .\n",
+            item = item.iri,
+            close_when = v::CLOSE_WHEN,
+            type_ = v::ext::TYPE,
+            class = v::CONDITION_CLASS,
+            on = v::ON_ITEM,
+            over = v::OVERRIDABLE,
+            overridable = boolean(declaration.overridable.unwrap_or(true)),
+        );
+        if let Some(committer) = &who.committer {
+            triples.push_str(&format!(
+                "<{condition}> <{}> {} .\n",
+                v::COMMITTER,
+                sparql::iri(committer, "committer")?
+            ));
+        }
+        triples.push_str(&format!(
+            "<{condition}> <{}> {} .\n",
+            v::COMMITTED_AT,
+            datetime(now)
+        ));
+        for (index, req) in declaration.requirements.iter().enumerate() {
+            let r = format!("{condition}:requirement:{}", index + 1);
+            triples.push_str(&format!(
+                "<{condition}> <{}> <{r}> .\n<{r}> <{}> <{}> ; <{}> <{}> ; <{}> {} .\n",
+                v::REQUIRES,
+                v::ext::TYPE,
+                v::REQUIREMENT_CLASS,
+                v::ON_ITEM,
+                item.iri,
+                v::ext::LABEL,
+                literal(&req.label)
+            ));
+            match &req.parties {
+                Parties::Items { link, label } => {
+                    triples.push_str(&format!("<{r}> <{}> <{link}> .\n", v::PARTY_LINK));
+                    if let Some(label) = label {
+                        triples.push_str(&format!(
+                            "<{r}> <{}> {} .\n",
+                            v::PARTY_LABEL,
+                            literal(label)
+                        ));
+                    }
+                    if let Some(min) = req.min_parties {
+                        triples.push_str(&format!(
+                            "<{r}> <{}> {} .\n",
+                            v::MIN_PARTIES,
+                            integer(min as i64)
+                        ));
+                    }
+                }
+                Parties::Principals(principals) => {
+                    for principal in principals {
+                        triples.push_str(&format!(
+                            "<{r}> <{}> {} .\n",
+                            v::PARTY_PRINCIPAL,
+                            sparql::iri(principal, "content")?
+                        ));
+                    }
+                }
+            }
+            for kind in &req.kinds {
+                triples.push_str(&format!(
+                    "<{r}> <{}> {} .\n",
+                    v::EVIDENCE_KIND,
+                    sparql::iri(kind, "content")?
+                ));
+            }
+        }
+        let [requirements, node] = removal(client, &item.iri);
+        let mut ops = vec![
+            edit_event(client, &item.iri, cond::EDIT_CONDITION, &who, now)?,
+            requirements,
+            node,
+            insert_on_live(client, &[&item.iri], &triples),
+            revise(client, &item.iri, &condition),
+        ];
+        ops.push(touch_dated(client, &item.iri, now, None, ""));
+        guarded_update(client, &[&item.iri], &batch(&ops)).await?;
+        let n = declaration.requirements.len();
+        Ok(plain(format!(
+            "declared a close condition on {} with {n} {} ({condition}); a host older than {} \
+             writing this ledger will close it without checking\n",
+            item.short(),
+            if n == 1 {
+                "requirement"
+            } else {
+                "requirements"
+            },
+            env!("CARGO_PKG_VERSION")
+        )))
+    }
+
+    async fn remove(
+        &self,
+        inv: &Invocation<'_>,
+        client: &StoreClient<'_, '_>,
+        id: &str,
+    ) -> Result<Representation> {
+        parse_when(inv)?;
+        let now = now_ms(inv)?;
+        let item = require_item(client, id).await?;
+        if load(client, &item.iri).await?.is_none() {
+            return Err(Error::NotFound(format!(
+                "{} has no close condition, so there is nothing to remove; nothing was written.",
+                item.short()
+            )));
+        }
+        let who = attribution::resolve(inv, client, self.participants.as_deref(), Dates::None, now)
+            .await?;
+        let [requirements, node] = removal(client, &item.iri);
+        let ops = vec![
+            edit_event(client, &item.iri, cond::EDIT_UNCONDITION, &who, now)?,
+            requirements,
+            node,
+            touch_dated(client, &item.iri, now, None, ""),
+        ];
+        guarded_update(client, &[&item.iri], &batch(&ops)).await?;
+        Ok(plain(format!(
+            "removed the close condition from {}; its acknowledgments stay as comments\n",
+            item.short()
+        )))
+    }
+}
+
+/// `urn:iki:ledger:{ledger}:item:{id}:condition:use:{use}:met`.
+#[derive(Clone)]
+pub(super) struct MetEndpoint {
+    pub(super) kinds: Kinds,
+}
+
+#[async_trait]
+impl Endpoint for MetEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        if inv.request.verb != Verb::Exists {
+            return Err(unsupported("ledger-condition-met", inv.request.verb));
+        }
+        let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
+        let id = flight::part_id(inv)?;
+        match inv.bindings.get("use").unwrap_or_default() {
+            "close" => {}
+            "ready" => return Err(ready_refused("use")),
+            other => {
+                return Err(Error::InvalidArgument {
+                    name: "use".to_string(),
+                    detail: format!("`{other}` is not a condition's use; ask about close."),
+                })
+            }
+        }
+        let item = match require_item(&client, id).await {
+            Ok(item) => item,
+            Err(Error::NotFound(_)) => {
+                return Ok(cached_in(plain("false\n"), &client.ledger().graph()))
+            }
+            Err(other) => return Err(other),
+        };
+        let holds = load(&client, &item.iri).await?.is_some()
+            && missing(&client, &item.iri, &self.kinds).await?.is_empty();
+        Ok(cached_in(
+            plain(if holds { "true\n" } else { "false\n" }),
+            &client.ledger().graph(),
+        ))
+    }
+
+    fn name(&self) -> &str {
+        "ledger-condition-met"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("ledger-condition-met")
+            .title("Does the item's close condition hold?")
+            .summary(
+                "`true` when the item carries a close condition and it holds now; `false` when it \
+                 does not hold, when the item has none, and when there is no such item. `ready` \
+                 is refused in this release.",
+            )
+            .verb(Verb::Meta)
+            .action(read_action(
+                ikigai_core::ActionSpec::new(Verb::Exists)
+                    .summary("Whether the close condition holds.")
+                    .input(ledger_arg("item:{id}:condition:use:{use}:met"))
+                    .input(flight::item_id_input())
+                    .input(
+                        ArgSpec::new("use")
+                            .summary("`close`. `ready` is refused in this release.")
+                            .class(v::ext::XSD_STRING)
+                            .one_of(["close", "ready"])
+                            .binding(),
+                    )
+                    .output(PLAIN),
+            ))
+    }
+}
+
+/// `urn:iki:ledger:evidence-kind:name:{name}`: a kind this host registers.
+#[derive(Clone)]
+pub(super) struct EvidenceKindEndpoint {
+    pub(super) kinds: Kinds,
+}
+
+#[async_trait]
+impl Endpoint for EvidenceKindEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let name = inv.bindings.get("name").unwrap_or_default();
+        let kind = self.kinds.iter().find(|k| k.name() == name);
+        match inv.request.verb {
+            Verb::Exists => {
+                Ok(plain(if kind.is_some() { "true\n" } else { "false\n" }).cacheable())
+            }
+            Verb::Source => {
+                let want = wanted_face(inv, &FACES)?;
+                let kind = kind.ok_or_else(|| {
+                    Error::NotFound(format!(
+                        "this host registers no evidence kind `{name}`; {}.",
+                        cond::registered_sentence(&self.kinds)
+                    ))
+                })?;
+                if want == TURTLE {
+                    let mut graph = Graph::new();
+                    let k = named(&kind.iri());
+                    graph.insert(&oxrdf::Triple::new(
+                        k.clone(),
+                        named(v::ext::TYPE),
+                        named(v::EVIDENCE_KIND_CLASS),
+                    ));
+                    graph.insert(&oxrdf::Triple::new(
+                        k.clone(),
+                        named(v::ext::LABEL),
+                        oxrdf::Literal::new_simple_literal(kind.label()),
+                    ));
+                    graph.insert(&oxrdf::Triple::new(
+                        k,
+                        named(v::IRI_PATTERN),
+                        oxrdf::Literal::new_simple_literal(kind.pattern()),
+                    ));
+                    return Ok(uncached_face(String::new(), Some(graph), TURTLE)?.cacheable());
+                }
+                Ok(plain(format!(
+                    "{}: {}, an evidence IRI matching {}\n",
+                    kind.iri(),
+                    kind.label(),
+                    kind.pattern()
+                ))
+                .cacheable())
+            }
+            other => Err(unsupported("ledger-evidence-kind", other)),
+        }
+    }
+
+    fn name(&self) -> &str {
+        "ledger-evidence-kind"
+    }
+
+    fn describe(&self) -> Description {
+        let names: Vec<String> = self.kinds.iter().map(|k| k.name().to_string()).collect();
+        let name_input = || {
+            ArgSpec::new("name")
+                .summary("The kind's name.")
+                .class(v::ext::XSD_STRING)
+                .binding()
+        };
+        Description::new("ledger-evidence-kind")
+            .title("An evidence kind")
+            .summary(format!(
+                "A kind of evidence this host registers: its label in words and the pattern an \
+                 evidence IRI of the kind matches. Host configuration, never in a ledger. Only the \
+                 form is checked: a CI run's IRI does not say that the run passed. This host \
+                 registers: {}.",
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                }
+            ))
+            .verb(Verb::Meta)
+            .action(
+                ikigai_core::ActionSpec::new(Verb::Source)
+                    .summary("The kind's label and pattern.")
+                    .requires(CAP_READ)
+                    .input(name_input())
+                    .input(as_arg(&FACES))
+                    .output(PLAIN)
+                    .output(TURTLE),
+            )
+            .action(
+                ikigai_core::ActionSpec::new(Verb::Exists)
+                    .summary("Whether this host registers a kind by that name.")
+                    .requires(CAP_READ)
+                    .input(name_input())
+                    .output(PLAIN),
+            )
+    }
+}
+
+// ----------------------------------------------------------------- acknowledgment
+
+/// `urn:iki:ledger:{ledger}:acknowledgment`: a principal party's part, or its withdrawal.
+#[derive(Clone)]
+pub(super) struct AcknowledgmentEndpoint {
+    pub(super) kinds: Kinds,
+    pub(super) participants: Participants,
+    pub(super) tokens: replay::Tokens,
+}
+
+#[async_trait]
+impl Endpoint for AcknowledgmentEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        if inv.request.verb != Verb::Sink {
+            return Err(unsupported("ledger-acknowledgment", inv.request.verb));
+        }
+        let client = StoreClient::new(inv, ledger_for(inv, Need::Comment)?);
+        // ★ One token scope with comment, note and decision, as they share `key=`.
+        under_token!(inv, &client, "comment", &self.tokens, |token| self
+            .acknowledge(inv, &client, token)
+            .await)
+    }
+
+    fn name(&self) -> &str {
+        "ledger-acknowledgment"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("ledger-acknowledgment")
+            .title("Acknowledge a requirement of a close condition")
+            .summary(
+                "A principal party's part: a comment of its own kind on the condition's item, \
+                 counted for the verified committer only and only when the requirement lists it. \
+                 `withdraw=` takes the caller's own acknowledgment back.",
+            )
+            .verb(Verb::Meta)
+            .action(write_scopes(
+                replay::declare(
+                    ikigai_core::ActionSpec::new(Verb::Sink),
+                    self.tokens.window,
+                    "the acknowledgment",
+                )
+                .input(ledger_arg("acknowledgment"))
+                .summary(
+                    "Acknowledge, or withdraw an acknowledgment. Needs \
+                     `urn:cap:ledger:comment:{ledger}` or `urn:cap:ledger:write:{ledger}`, and a \
+                     capability that carries a principal the requirement lists.",
+                )
+                .input(item_arg("The item whose close condition this is."))
+                .input(
+                    ArgSpec::new("requirement")
+                        .summary("The requirement's number in the condition (`2`) or its IRI.")
+                        .class(v::ext::XSD_STRING)
+                        .optional(),
+                )
+                .input(
+                    ArgSpec::new("evidence")
+                        .summary("Evidence IRIs, separated by spaces: stored as given and never fetched. A party's kinds are the union over its standing acknowledgments.")
+                        .class(v::ext::XSD_STRING)
+                        .list(ListSeparator::Whitespace)
+                        .optional(),
+                )
+                .input(
+                    ArgSpec::new("withdraw")
+                        .summary("The IRI of an acknowledgment of yours to take back.")
+                        .class(v::ext::XSD_STRING)
+                        .optional(),
+                )
+                .input(
+                    ArgSpec::new("content")
+                        .summary("A note in words, recorded as the comment's body.")
+                        .class(v::ext::XSD_STRING)
+                        .optional(),
+                )
+                .input(
+                    ArgSpec::new("key")
+                        .summary("A comment key: a second acknowledgment under the same key is answered with the first.")
+                        .class(v::ext::XSD_STRING)
+                        .optional(),
+                )
+                .input(epoch_arg("the acknowledgment is written"))
+                .input(as_arg(&WRITE_FACES))
+                .output(PLAIN)
+                .output(JSON),
+                CAP_ANY,
+            ))
+    }
+}
+
+impl AcknowledgmentEndpoint {
+    async fn acknowledge(
+        &self,
+        inv: &Invocation<'_>,
+        client: &StoreClient<'_, '_>,
+        token: Option<&replay::Token>,
+    ) -> Result<Representation> {
+        let want = wanted_face(inv, &WRITE_FACES)?;
+        let key = inv.optional_str("key")?.map(model::parse_key).transpose()?;
+        let epoch = parse_epoch(inv)?;
+        let withdraw = inv
+            .optional_str("withdraw")?
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_string);
+        let evidence: Vec<String> = inv
+            .optional_str("evidence")?
+            .unwrap_or("")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        for one in &evidence {
+            sparql::iri(one, "evidence")?;
+        }
+        let now = now_ms(inv)?;
+        // ★ Who made it is the verified committer, and nothing else: a capability without a
+        // principal cannot acknowledge, since the record could not say who made it.
+        let Some(principal) = inv.capability.principal().map(str::to_string) else {
+            return Err(Error::Denied(
+                "this capability carries no principal, so an acknowledgment could not say who \
+                 made it; nothing was written."
+                    .to_string()
+                    .into(),
+            ));
+        };
+        let item = require_item(client, inv.inline_str("item")?).await?;
+        if let Some(token) = token {
+            token.on_item(&item.iri);
+        }
+        let Some(stored) = load(client, &item.iri).await? else {
+            return Err(Error::InvalidArgument {
+                name: "item".to_string(),
+                detail: format!(
+                    "{} has no close condition, so there is nothing to acknowledge; nothing was \
+                     written.",
+                    item.short()
+                ),
+            });
+        };
+        let req =
+            match &withdraw {
+                Some(ack) => {
+                    self.withdrawn(client, &item, &stored, ack, &principal)
+                        .await?
+                }
+                None => {
+                    let asked = inv
+                        .optional_str("requirement")?
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if asked.is_empty() {
+                        return Err(Error::MissingArgument("requirement".to_string()));
+                    }
+                    let found = stored.requirements.iter().find(|req| {
+                        req.iri == asked || asked.parse::<usize>().ok() == Some(req.number)
+                    });
+                    let Some(req) = found else {
+                        let numbers: Vec<String> = stored
+                            .requirements
+                            .iter()
+                            .map(|req| req.number.to_string())
+                            .collect();
+                        return Err(Error::InvalidArgument {
+                            name: "requirement".to_string(),
+                            detail: format!(
+                                "{}'s close condition has {} {}, not {asked}; nothing was written.",
+                                item.short(),
+                                if numbers.len() == 1 {
+                                    "requirement"
+                                } else {
+                                    "requirements"
+                                },
+                                cond::in_words(
+                                    &numbers.iter().map(String::as_str).collect::<Vec<_>>()
+                                )
+                            ),
+                        });
+                    };
+                    if req.link.is_some() {
+                        return Err(Error::InvalidArgument {
+                            name: "requirement".to_string(),
+                            detail: format!(
+                            "{}'s requirement \"{}\" is met by closing each party item done with \
+                             its evidence, not by an acknowledgment; nothing was written.",
+                            item.short(),
+                            req.label
+                        ),
+                        });
+                    }
+                    if !req.principals.contains(&principal) {
+                        return Err(Error::Denied(
+                            format!(
+                            "{}'s requirement \"{}\" lists {} as its {}, not {principal}, so the \
+                             acknowledgment was not recorded.",
+                            item.short(),
+                            req.label,
+                            cond::in_words(
+                                &req.principals.iter().map(String::as_str).collect::<Vec<_>>()
+                            ),
+                            if req.principals.len() == 1 { "party" } else { "parties" }
+                        )
+                            .into(),
+                        ));
+                    }
+                    req.clone()
+                }
+            };
+        check_fence(&item, epoch)?;
+        if let Some(key) = &key {
+            if let Some(found) = model::find_comment_by_key(client, key).await? {
+                return existing_comment(client, want, &found, key).await;
+            }
+        }
+        let who = attribution::resolve(inv, client, self.participants.as_deref(), Dates::None, now)
+            .await?;
+        let body = inv
+            .optional_str("content")?
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match &withdraw {
+                Some(ack) => format!("Withdrew {ack}."),
+                None => format!("Acknowledged \"{}\".", req.label),
+            });
+        let comment = client.ledger().comment(&mint_id(now)?);
+        let mut extra = String::new();
+        match &withdraw {
+            Some(ack) => extra.push_str(&format!("\n<{comment}> <{}> <{ack}> .", v::WITHDRAWS)),
+            None => {
+                extra.push_str(&format!(
+                    "\n<{comment}> <{}> <{}> ; <{}> <{}> .",
+                    v::ext::TYPE,
+                    v::ACKNOWLEDGMENT_CLASS,
+                    v::ACKNOWLEDGES,
+                    req.iri
+                ));
+                for one in &evidence {
+                    extra.push_str(&format!(
+                        "\n<{comment}> <{}> {} .",
+                        v::EVIDENCE,
+                        sparql::iri(one, "evidence")?
+                    ));
+                }
+            }
+        }
+        // ★ Only while the requirement still stands: a declaration made again between the read
+        // and this write mints new requirement IRIs, and the acknowledgment is refused whole.
+        let guard = format!(
+            "{} <{}> <{}> <{}> .",
+            fence_clause(&item.iri, epoch),
+            stored.iri,
+            v::REQUIRES,
+            req.iri
+        );
+        let answer = |missing: &[Missing]| -> Result<Representation> {
+            let mine: Vec<&Missing> = missing
+                .iter()
+                .filter(|row| {
+                    row.requirement == req.iri && row.party.as_deref() == Some(&principal)
+                })
+                .collect();
+            let state = if mine.iter().any(|row| row.why == "not acknowledged") {
+                "this party has not acknowledged".to_string()
+            } else {
+                let kinds: Vec<String> = mine.iter().filter_map(|row| row.kind.clone()).collect();
+                if kinds.is_empty() {
+                    "nothing more is needed from this party".to_string()
+                } else {
+                    format!("still missing {}", kinds_words(&kinds, &self.kinds))
+                }
+            };
+            if want == JSON {
+                let ledger = client.ledger();
+                let mut answer = json::answer(
+                    ledger,
+                    if withdraw.is_some() {
+                        "withdrew"
+                    } else {
+                        "acknowledged"
+                    },
+                    json::item_ref(ledger, item.number, &item.iri),
+                );
+                answer.comment = Some(json::comment(&written(
+                    &comment, &item.iri, &body, &who, now,
+                )));
+                answer.key = key.clone();
+                answer.evidence = evidence.clone();
+                return Ok(json_repr(json::render(&answer)?));
+            }
+            Ok(plain(match &withdraw {
+                Some(ack) => format!(
+                    "withdrew {ack} on {} for \"{}\" as {principal}: {state}\n",
+                    item.short(),
+                    req.label
+                ),
+                None => format!(
+                    "acknowledged {} for \"{}\" as {principal}: {state}\n",
+                    item.short(),
+                    req.label
+                ),
+            }))
+        };
+        let record = match token {
+            Some(token) => {
+                // The answer the write will give, predicted from the rows with this one in.
+                let mut rows = missing(client, &item.iri, &self.kinds).await?;
+                predict(
+                    &mut rows,
+                    &req,
+                    &principal,
+                    withdraw.is_some(),
+                    &evidence,
+                    &self.kinds,
+                );
+                Some(token.triples(&answer(&rows)?, now))
+            }
+            None => None,
+        };
+        let triples = match &record {
+            Some(record) => format!("{record}{extra}"),
+            None => extra.clone(),
+        };
+        let comment = write_keyed_comment(
+            client,
+            &item.iri,
+            &body,
+            &who,
+            now,
+            key.as_deref(),
+            Handback::Unchanged,
+            &guard,
+            &CommentExtra {
+                decision: None,
+                note: None,
+                acks: &[],
+                acks_epoch: 0,
+                acker: note::Acker::of(inv),
+                iri: Some(&comment),
+                replay: Some(&triples),
+            },
+        )
+        .await?;
+        if !comment_written(client, &comment).await? {
+            if let Some(key) = &key {
+                if let Some(found) = model::find_comment_by_key(client, key).await? {
+                    return existing_comment(client, want, &found, key).await;
+                }
+            }
+            if let Some(epoch) = epoch {
+                let now = model::load_item(client, &item.iri).await?.unwrap_or(item);
+                return Err(fence_refusal(&now, epoch));
+            }
+            return Err(Error::Conflict(format!(
+                "{}'s close condition was declared again while this acknowledgment was in \
+                 flight, so it was not recorded; read {} and acknowledge the requirement it \
+                 has now.",
+                item.short(),
+                resource_iri(client.ledger(), &item)
+            )));
+        }
+        let rows = missing(client, &item.iri, &self.kinds).await?;
+        answer(&rows)
+    }
+
+    /// The requirement an acknowledgment named, once `ack` is checked as the caller's own.
+    async fn withdrawn(
+        &self,
+        client: &StoreClient<'_, '_>,
+        item: &Item,
+        stored: &Stored,
+        ack: &str,
+        principal: &str,
+    ) -> Result<StoredRequirement> {
+        let iri = sparql::iri(ack, "withdraw")?;
+        let rows = client
+            .select(&format!(
+                "SELECT ?req ?who WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "{iri} <{}> <{}> ; <{}> <{}> ; <{}> ?req . OPTIONAL {{ {iri} <{}> ?who }}",
+                    v::ext::TYPE,
+                    v::ACKNOWLEDGMENT_CLASS,
+                    v::ON_ITEM,
+                    item.iri,
+                    v::ACKNOWLEDGES,
+                    v::COMMITTER
+                ))
+            ))
+            .await?;
+        let Some(row) = rows.first() else {
+            return Err(Error::InvalidArgument {
+                name: "withdraw".to_string(),
+                detail: format!(
+                    "{ack} is not an acknowledgment on {}; nothing was written.",
+                    item.short()
+                ),
+            });
+        };
+        let maker = row.get("who").map(|b| b.value.clone()).unwrap_or_default();
+        if maker != principal {
+            return Err(Error::Denied(
+                format!(
+                    "{ack} was made by {}, and only its maker may withdraw it; nothing was \
+                     written.",
+                    if maker.is_empty() {
+                        "nobody recorded"
+                    } else {
+                        &maker
+                    }
+                )
+                .into(),
+            ));
+        }
+        let req = row.get("req").map(|b| b.value.clone()).unwrap_or_default();
+        stored
+            .requirements
+            .iter()
+            .find(|r| r.iri == req)
+            .cloned()
+            .ok_or_else(|| Error::InvalidArgument {
+                name: "withdraw".to_string(),
+                detail: format!(
+                    "{ack} acknowledges a requirement of a declaration since replaced, so it \
+                     already counts for nothing; nothing was written."
+                ),
+            })
+    }
+}
+
+/// The missing rows as they will be once this acknowledgment (or withdrawal) lands, for the
+/// answer a request token records before the write.
+fn predict(
+    rows: &mut Vec<Missing>,
+    req: &StoredRequirement,
+    principal: &str,
+    withdraw: bool,
+    evidence: &[String],
+    kinds: &[EvidenceKind],
+) {
+    let mine =
+        |row: &Missing| row.requirement == req.iri && row.party.as_deref() == Some(principal);
+    if withdraw {
+        // A withdrawal leaves what the others stand for; a fresh read after the write is the
+        // authority, and a token replays only the shape of this answer.
+        return;
+    }
+    rows.retain(|row| !(mine(row) && row.why == "not acknowledged"));
+    let already: Vec<String> = rows
+        .iter()
+        .filter(|row| mine(row))
+        .filter_map(|row| row.kind.clone())
+        .collect();
+    let had_any = !rows.iter().any(|row| mine(row));
+    rows.retain(|row| {
+        !(mine(row)
+            && row.kind.as_ref().is_some_and(|kind| {
+                kinds
+                    .iter()
+                    .find(|k| &k.iri() == kind)
+                    .is_some_and(|k| evidence.iter().any(|e| k.matches(e)))
+            }))
+    });
+    if had_any && already.is_empty() {
+        for kind in &req.kinds {
+            let shown = kinds
+                .iter()
+                .find(|k| &k.iri() == kind)
+                .is_some_and(|k| evidence.iter().any(|e| k.matches(e)));
+            if !shown {
+                rows.push(Missing {
+                    requirement: req.iri.clone(),
+                    party: Some(principal.to_string()),
+                    why: "evidence missing".to_string(),
+                    kind: Some(kind.clone()),
+                });
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------- the close
+
+/// What a close must do about its item's condition.
+pub(super) enum Gate {
+    /// No condition governs this close.
+    Free,
+    /// The condition held when read; the update checks it again, once, in its first operation,
+    /// and every later operation requires that operation's transient marker.
+    Checked { check: String },
+    /// The closer overrode an unmet, overridable condition.
+    Override {
+        condition: String,
+        reason: String,
+        missing: Vec<String>,
+        said: String,
+    },
+}
+
+impl Gate {
+    /// Whether the update carries the condition.
+    pub(super) fn checked(&self) -> bool {
+        matches!(self, Gate::Checked { .. })
+    }
+
+    /// The pattern every operation of the close carries: the marker the first operation wrote
+    /// when the condition held (or the item was already closed). Empty when nothing is checked.
+    pub(super) fn guard(&self, item: &str, marker: &str) -> String {
+        match self {
+            Gate::Checked { .. } => format!("<{item}> <{}> <{marker}> .", v::CONDITION_HELD),
+            _ => String::new(),
+        }
+    }
+
+    /// ★ **The check, once, first** (ledger #4825): the missing query is far too large to repeat
+    /// in each of the close's twenty operations (the store refuses an update past its algebra
+    /// bound), so the first operation evaluates it and writes a transient marker only when it
+    /// holds, every later operation requires the marker, and the last removes it. One update is
+    /// one transaction under the store's write lock, so no reader ever sees the marker.
+    pub(super) fn open_op(&self, client: &StoreClient<'_, '_>, item: &str, marker: &str) -> String {
+        let Gate::Checked { check } = self else {
+            return String::new();
+        };
+        format!(
+            "INSERT {{ {} }} WHERE {{ {} }}",
+            client.in_graph(&format!("<{item}> <{}> <{marker}> .", v::CONDITION_HELD)),
+            client.in_graph(&format!("{} {check}", live(item)))
+        )
+    }
+
+    /// The last operation: the marker goes.
+    pub(super) fn close_op(
+        &self,
+        client: &StoreClient<'_, '_>,
+        item: &str,
+        marker: &str,
+    ) -> String {
+        if !self.checked() {
+            return String::new();
+        }
+        let triple = format!("<{item}> <{}> <{marker}>", v::CONDITION_HELD);
+        format!(
+            "DELETE {{ {} }} WHERE {{ {} }}",
+            client.in_graph(&triple),
+            client.in_graph(&triple)
+        )
+    }
+
+    /// The override's three facts, on the close's status event, once it is written.
+    pub(super) fn override_op(&self, client: &StoreClient<'_, '_>, event: &str) -> String {
+        let Gate::Override {
+            condition,
+            reason,
+            missing,
+            ..
+        } = self
+        else {
+            return String::new();
+        };
+        let mut triples = format!(
+            "<{event}> <{}> <{condition}> ; <{}> {} .",
+            v::OVERRODE_CONDITION,
+            v::OVERRIDE_REASON,
+            literal(reason)
+        );
+        for party in missing {
+            triples.push_str(&format!(" <{event}> <{}> <{party}> .", v::OVERRODE_MISSING));
+        }
+        format!(
+            "INSERT {{ {} }} WHERE {{ {} }}",
+            client.in_graph(&triples),
+            client.in_graph(&format!(
+                "<{event}> <{}> <{}> .",
+                v::ext::TYPE,
+                v::STATUS_EVENT_CLASS
+            ))
+        )
+    }
+
+    /// The override's three facts as triples, for the write shapes.
+    pub(super) fn override_triples(&self, event: &oxrdf::NamedNode) -> Vec<oxrdf::Triple> {
+        let Gate::Override {
+            condition,
+            reason,
+            missing,
+            ..
+        } = self
+        else {
+            return Vec::new();
+        };
+        let mut out = vec![
+            oxrdf::Triple::new(
+                event.clone(),
+                named(v::OVERRODE_CONDITION),
+                named(condition),
+            ),
+            oxrdf::Triple::new(
+                event.clone(),
+                named(v::OVERRIDE_REASON),
+                oxrdf::Literal::new_simple_literal(reason),
+            ),
+        ];
+        for party in missing {
+            out.push(oxrdf::Triple::new(
+                event.clone(),
+                named(v::OVERRODE_MISSING),
+                named(party),
+            ));
+        }
+        out
+    }
+}
+
+/// The refusal of a close whose condition is not met, from `report`.
+pub(super) fn refusal(
+    ledger: &Ledger,
+    item: &Item,
+    report: &Report,
+    kinds: &[EvidenceKind],
+) -> Error {
+    let short = item.short();
+    let missing = missing_sentences(report, kinds);
+    if report.stored.overridable {
+        Error::Conflict(format!(
+            "{short} was not closed: its close condition is not met. {missing} Nothing was \
+             written. Read {} for what is missing, or send the close again with override= and \
+             the reason.",
+            resource_iri(ledger, item)
+        ))
+    } else {
+        Error::Conflict(format!(
+            "{short} was not closed: its close condition is not met, and it does not allow an \
+             override. {missing} Nothing was written. Wait for the missing parts, or remove the \
+             condition under the write grant."
+        ))
+    }
+}
+
+/// Decide what a close of `item` with reason `reason` must do about its condition, before
+/// anything is written. Only `done` on an open item is governed.
+pub(super) async fn gate(
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    reason: &str,
+    override_reason: Option<&str>,
+    kinds: &[EvidenceKind],
+) -> Result<Gate> {
+    let short = item.short();
+    if let Some(given) = override_reason {
+        if given.trim().is_empty() {
+            return Err(Error::InvalidArgument {
+                name: "override".to_string(),
+                detail: "override= needs a reason in words, which the close records; nothing \
+                         was written."
+                    .to_string(),
+            });
+        }
+    }
+    let report = if reason == "done" && item.open {
+        report(client, &item.iri, kinds).await?
+    } else {
+        None
+    };
+    let Some(report) = report else {
+        if override_reason.is_some() {
+            return Err(Error::InvalidArgument {
+                name: "override".to_string(),
+                detail: format!(
+                    "{short}'s close is not checked against a close condition (it has none, it \
+                     is already closed, or the reason is not done), so there is nothing to \
+                     override; send the close without override=. Nothing was written."
+                ),
+            });
+        }
+        return Ok(Gate::Free);
+    };
+    match (report.met(), override_reason) {
+        (true, None) => Ok(Gate::Checked {
+            check: format!(
+                "FILTER(EXISTS {{ <{}> <{}> <{}> }} || NOT EXISTS {{ {} }})",
+                item.iri,
+                v::STATUS,
+                v::CLOSED,
+                cond::missing_pattern(&item.iri, kinds)?
+            ),
+        }),
+        (true, Some(_)) => Err(Error::InvalidArgument {
+            name: "override".to_string(),
+            detail: format!(
+                "{short}'s close condition is met, so there is nothing to override; send the \
+                 close without override=. Nothing was written."
+            ),
+        }),
+        (false, None) => Err(refusal(client.ledger(), item, &report, kinds)),
+        (false, Some(_)) if !report.stored.overridable => {
+            Err(refusal(client.ledger(), item, &report, kinds))
+        }
+        (false, Some(reason)) => {
+            let missing = report.missing_parties();
+            let n = missing.len();
+            let said = format!(
+                ", overriding its close condition: {} ({}). Reason: {}",
+                match n {
+                    0 => "a requirement had too few parties".to_string(),
+                    1 => "1 party had not done its part".to_string(),
+                    n => format!("{n} parties had not done their part"),
+                },
+                missing_sentences(&report, kinds).trim_end_matches('.'),
+                reason.trim()
+            );
+            Ok(Gate::Override {
+                condition: report.stored.iri.clone(),
+                reason: reason.trim().to_string(),
+                missing,
+                said,
+            })
+        }
+    }
+}
+
+/// After a guarded close wrote nothing and the item is still open: the refusal, from a fresh
+/// read, or `None` when the condition holds now and the close should be made again.
+pub(super) async fn refusal_now(
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    kinds: &[EvidenceKind],
+) -> Result<Option<Error>> {
+    Ok(match report(client, &item.iri, kinds).await? {
+        Some(report) if !report.met() => Some(refusal(client.ledger(), item, &report, kinds)),
+        _ => None,
+    })
+}
+
+// ---------------------------------------------------------------------- the doctor
+
+/// The doctor's three condition checks, in the order they report.
+pub(super) const CHECKS: [&str; 3] = [
+    "condition-closed-unmet",
+    "condition-unknown-kind",
+    "condition-empty",
+];
+
+/// Whether the ledger holds any close condition: the doctor runs its condition checks, and
+/// names them, only then, so a ledger without one reads exactly as before.
+pub(super) async fn any(client: &StoreClient<'_, '_>) -> Result<bool> {
+    client
+        .ask(&format!(
+            "ASK {{ {} }}",
+            client.in_graph(&format!("?item <{}> ?c", v::CLOSE_WHEN))
+        ))
+        .await
+}
+
+/// The doctor's condition problems.
+pub(super) async fn problems(
+    client: &StoreClient<'_, '_>,
+    kinds: &[EvidenceKind],
+) -> Result<Vec<json::Problem>> {
+    let ledger = client.ledger().clone();
+    let mut out = Vec::new();
+    let fill = |query: &str| -> Result<String> {
+        let list: Vec<String> = kinds.iter().map(|k| format!("<{}>", k.iri())).collect();
+        Ok(query
+            .replace("$GRAPH", &format!("<{}>", ledger.graph()))
+            .replace("$KINDS", &list.join(", ")))
+    };
+    let problem =
+        |check: &str, number: i64, iri: &str, detail: String, remedy: String| json::Problem {
+            check: check.to_string(),
+            item: json::item_ref(&ledger, number, iri),
+            detail,
+            remedy,
+            holder: None,
+            states: Vec::new(),
+            expires: None,
+        };
+    // condition-closed-unmet: closed done, no override recorded, and the condition misses.
+    let rows = client
+        .select(&fill(include_str!("../doctor/condition_closed_unmet.rq"))?)
+        .await?;
+    for row in &rows {
+        let (Some(iri), Some(number)) = (
+            row.get("item").map(|b| b.value.clone()),
+            row.get("number").and_then(|b| b.as_i64()),
+        ) else {
+            continue;
+        };
+        let Some(item) = model::load_item(client, &iri).await? else {
+            continue;
+        };
+        let Some(report) = report(client, &iri, kinds).await? else {
+            continue;
+        };
+        if report.met() {
+            continue;
+        }
+        let short = ledger.number(number);
+        let what = missing_sentences(&report, kinds);
+        out.push(problem(
+            CHECKS[0],
+            number,
+            &iri,
+            format!("{short} closed with its condition unmet: {what}"),
+            format!(
+                "a writer older than {} is the likely cause: upgrade every host that writes this \
+                 ledger, then reopen {short} (`sink {} item={number}`) or record what is missing; \
+                 see {}",
+                env!("CARGO_PKG_VERSION"),
+                ledger.resource("reopen"),
+                resource_iri(&ledger, &item)
+            ),
+        ));
+    }
+    let rows = client
+        .select(&fill(include_str!("../doctor/condition_unknown_kind.rq"))?)
+        .await?;
+    for row in &rows {
+        let (Some(iri), Some(number), Some(kind)) = (
+            row.get("item").map(|b| b.value.clone()),
+            row.get("number").and_then(|b| b.as_i64()),
+            row.get("kind").map(|b| b.value.clone()),
+        ) else {
+            continue;
+        };
+        let short = ledger.number(number);
+        out.push(problem(
+            CHECKS[1],
+            number,
+            &iri,
+            format!(
+                "{short}'s close condition names the evidence kind {kind}, which this host does \
+                 not register, so it can never hold"
+            ),
+            format!(
+                "register the kind on every host that writes this ledger, or declare the \
+                 condition again without it (`sink {} content=<Turtle>`); {}",
+                ledger.resource(&format!("item:{number}:condition")),
+                cond::registered_sentence(kinds)
+            ),
+        ));
+    }
+    let rows = client
+        .select(&fill(include_str!("../doctor/condition_empty.rq"))?)
+        .await?;
+    for row in &rows {
+        let (Some(iri), Some(number), Some(label)) = (
+            row.get("item").map(|b| b.value.clone()),
+            row.get("number").and_then(|b| b.as_i64()),
+            row.get("label").map(|b| b.value.clone()),
+        ) else {
+            continue;
+        };
+        let short = ledger.number(number);
+        out.push(problem(
+            CHECKS[2],
+            number,
+            &iri,
+            format!("{short}'s close requirement \"{label}\" has no parties, so it does not hold"),
+            format!(
+                "link the party items to {short} (`sink {} item=<party> content={short} \
+                 type=<link>`), or declare the condition again",
+                ledger.resource("link")
+            ),
+        ));
+    }
+    Ok(out)
+}

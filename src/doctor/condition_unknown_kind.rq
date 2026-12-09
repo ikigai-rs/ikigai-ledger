@@ -1,0 +1,12 @@
+# condition-unknown-kind: a close condition naming an evidence kind this host does not register
+# ($KINDS lists the ones it does). Such a condition can never hold.
+PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
+SELECT DISTINCT ?item ?number ?kind WHERE {
+  GRAPH $GRAPH {
+    ?item ledger:closeWhen ?condition ; ledger:number ?number .
+    ?condition ledger:requires ?req .
+    ?req ledger:evidenceKind ?kind .
+    FILTER(?kind NOT IN ($KINDS))
+  }
+}
+ORDER BY ?number ?kind

@@ -1,0 +1,127 @@
+# The missing query (docs/design/close-condition.md, "The check: one SPARQL template").
+#
+# One row per thing still missing from an item's close condition: a requirement with too few
+# parties, a party item that is open or not closed done, a party in another ledger (whose close
+# this ledger cannot read), or a party and an evidence kind it has not shown. The empty answer
+# means the condition holds.
+#
+# The ledger fills three placeholders, never from a caller and never from the graph:
+#   $GRAPH  the ledger's graph, as an IRI;
+#   $ITEM   the item, as an IRI;
+#   $KINDS  one `(kind:{name} "{pattern}")` row per evidence kind the host registers.
+# A kind the host does not register finds no row in $KINDS, so ?pattern stays unbound, REGEX is
+# an error, the inner filter is false and the kind is reported missing: the query fails closed.
+#
+# To audit the ledger's answer, fill the three by hand and run it through
+# urn:iki:store:graph-select under the ledger's graph read grant. The close's own update
+# carries the lines between BEGIN and END as a FILTER NOT EXISTS, so the check and the write
+# are one transaction.
+PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
+PREFIX kind: <urn:iki:ledger:evidence-kind:name:>
+SELECT ?req ?party ?why ?kind WHERE {
+  GRAPH $GRAPH {
+#BEGIN
+    VALUES ?item { $ITEM }
+    ?item ledger:closeWhen ?condition .
+    ?condition ledger:requires ?req .
+    {
+      # Item parties: too few of them. The subquery finds its item through the condition,
+      # since a subquery does not see the outer ?item. A party in another ledger counts here.
+      ?req ledger:partyLink ?link .
+      OPTIONAL { ?req ledger:minParties ?declared }
+      {
+        SELECT ?req (COUNT(DISTINCT ?p) AS ?n) WHERE {
+          ?c ledger:requires ?req ; ledger:onItem ?it .
+          ?req ledger:partyLink ?l1 .
+          OPTIONAL { ?req ledger:partyLabel ?label1 }
+          OPTIONAL {
+            { ?req ledger:partyLink ledger:parent . ?p ledger:parent ?it }
+            UNION { ?req ledger:partyLink ledger:blocks . ?p ledger:blocks ?it }
+            UNION { ?req ledger:partyLink ledger:related . ?p ledger:related ?it }
+            UNION { ?req ledger:partyLink ledger:related . ?it ledger:related ?p }
+            UNION { ?m a ledger:Mirror ; ledger:onItem ?it ; ledger:linkType ?l1 ;
+                       ledger:mirrorOf ?p ; ledger:linkPresent true .
+                    BIND(true AS ?away) }
+            UNION { ?req ledger:partyLink ledger:related .
+                    ?k a ledger:Link ; ledger:onItem ?it ; ledger:linkType ledger:related ;
+                       ledger:linkTarget ?p .
+                    BIND(true AS ?away) }
+            FILTER(BOUND(?away) || !BOUND(?label1) || EXISTS { ?p ledger:label ?label1 })
+          }
+        } GROUP BY ?req
+      }
+      FILTER(?n < COALESCE(?declared, 1))
+      BIND("too few parties" AS ?why)
+    } UNION {
+      # Item parties in this ledger: each one, and what it lacks. The link is named inside
+      # each branch, since a FILTER there would run before the outer ?link is bound.
+      ?req ledger:partyLink ?link .
+      OPTIONAL { ?req ledger:partyLabel ?label }
+      { ?req ledger:partyLink ledger:parent . ?party ledger:parent ?item }
+      UNION { ?req ledger:partyLink ledger:blocks . ?party ledger:blocks ?item }
+      UNION { ?req ledger:partyLink ledger:related . ?party ledger:related ?item }
+      UNION { ?req ledger:partyLink ledger:related . ?item ledger:related ?party }
+      FILTER(!BOUND(?label) || EXISTS { ?party ledger:label ?label })
+      # One candidate row per way to fall short; the FILTER below, which sees ?party bound,
+      # keeps the ones that hold.
+      { BIND("open" AS ?why) } UNION { BIND("closed, not done" AS ?why) }
+      UNION { ?req ledger:evidenceKind ?kind .
+              OPTIONAL { VALUES (?kind ?pattern) { $KINDS } }
+              BIND("evidence missing" AS ?why) }
+      FILTER(
+        (?why = "open" && NOT EXISTS { ?party ledger:status ledger:closed })
+        # Closed, and not done: another reason, or none recorded at all.
+        || (?why = "closed, not done" && EXISTS { ?party ledger:status ledger:closed }
+            && NOT EXISTS { ?party ledger:closedReason ledger:done })
+        # Closed done, and the standing close (no status event after it) carries no evidence
+        # of this kind. A close with no status event has no evidence, so it lacks every kind.
+        || (?why = "evidence missing"
+            && EXISTS { ?party ledger:status ledger:closed ; ledger:closedReason ledger:done }
+            && NOT EXISTS {
+              ?close a ledger:StatusEvent ; ledger:onItem ?party ; ledger:status ledger:closed ;
+                     ledger:eventSequence ?seq ; ledger:evidence ?e .
+              FILTER NOT EXISTS {
+                ?later a ledger:StatusEvent ; ledger:onItem ?party ; ledger:eventSequence ?after .
+                FILTER(?after > ?seq)
+              }
+              FILTER(REGEX(STR(?e), ?pattern))
+            }))
+    } UNION {
+      # Item parties in another ledger: this ledger holds only a mirror of them, with no close
+      # reason and no evidence, so each counts as missing (step 1 of the design).
+      { ?m a ledger:Mirror ; ledger:onItem ?item ; ledger:linkType ?link ;
+           ledger:mirrorOf ?party ; ledger:linkPresent true .
+        ?req ledger:partyLink ?link }
+      UNION { ?req ledger:partyLink ledger:related .
+              ?k a ledger:Link ; ledger:onItem ?item ; ledger:linkType ledger:related ;
+                 ledger:linkTarget ?party }
+      BIND("in another ledger" AS ?why)
+    } UNION {
+      # Principal parties: no acknowledgment standing, or a kind none of them shows. Only the
+      # maker's own withdrawal takes an acknowledgment back.
+      ?req ledger:partyPrincipal ?party .
+      { BIND("not acknowledged" AS ?why) }
+      UNION { ?req ledger:evidenceKind ?kind .
+              OPTIONAL { VALUES (?kind ?pattern) { $KINDS } }
+              BIND("evidence missing" AS ?why) }
+      FILTER(
+        (?why = "not acknowledged" && NOT EXISTS {
+          ?ack a ledger:Acknowledgment ; ledger:acknowledges ?req ; ledger:committer ?party .
+          FILTER NOT EXISTS { ?w ledger:withdraws ?ack ; ledger:committer ?party }
+        })
+        || (?why = "evidence missing"
+            && EXISTS {
+              ?any a ledger:Acknowledgment ; ledger:acknowledges ?req ; ledger:committer ?party .
+              FILTER NOT EXISTS { ?w0 ledger:withdraws ?any ; ledger:committer ?party }
+            }
+            && NOT EXISTS {
+              ?ack a ledger:Acknowledgment ; ledger:acknowledges ?req ; ledger:committer ?party ;
+                   ledger:evidence ?e .
+              FILTER NOT EXISTS { ?w ledger:withdraws ?ack ; ledger:committer ?party }
+              FILTER(REGEX(STR(?e), ?pattern))
+            }))
+    }
+#END
+  }
+}
+ORDER BY ?req ?party ?kind

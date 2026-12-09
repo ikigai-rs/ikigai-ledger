@@ -1,0 +1,23 @@
+# condition-empty: a requirement over item parties whose party set is empty, in this ledger and
+# in the mirrors of other ledgers. It does not hold, since its minimum is at least 1.
+PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+SELECT DISTINCT ?item ?number ?label WHERE {
+  GRAPH $GRAPH {
+    ?item ledger:closeWhen ?condition ; ledger:number ?number .
+    ?condition ledger:requires ?req .
+    ?req ledger:partyLink ?link ; rdfs:label ?label .
+    OPTIONAL { ?req ledger:partyLabel ?partyLabel }
+    FILTER NOT EXISTS {
+      { ?req ledger:partyLink ledger:parent . ?p ledger:parent ?item }
+      UNION { ?req ledger:partyLink ledger:blocks . ?p ledger:blocks ?item }
+      UNION { ?req ledger:partyLink ledger:related . ?p ledger:related ?item }
+      UNION { ?req ledger:partyLink ledger:related . ?item ledger:related ?p }
+      FILTER(!BOUND(?partyLabel) || EXISTS { ?p ledger:label ?partyLabel })
+    }
+    FILTER NOT EXISTS {
+      ?m a ledger:Mirror ; ledger:onItem ?item ; ledger:linkType ?link ; ledger:linkPresent true .
+    }
+  }
+}
+ORDER BY ?number ?label

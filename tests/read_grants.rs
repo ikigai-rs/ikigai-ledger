@@ -67,7 +67,8 @@ fn concrete(pattern: &str) -> String {
         .replace("{id}", "1")
         .replace("{name}", "leverage")
         .replace("{value}", "filed")
-        .replace("{holder}", "none");
+        .replace("{holder}", "none")
+        .replace("{use}", "close");
     assert!(
         !iri.contains('{'),
         "`{pattern}` has a template variable this test cannot expand"

@@ -51,7 +51,9 @@ fn seeded() -> (Kernel, String, String, String) {
     let space = Fallback::new(vec![
         Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>,
         Arc::new(ikigai_ledger::space_with(
-            SpaceConfig::default().participants(PARTICIPANTS),
+            SpaceConfig::default()
+                .participants(PARTICIPANTS)
+                .evidence_kinds(ikigai_ledger::condition::shipped_evidence_kinds()),
         )) as Arc<dyn Space>,
     ]);
     let kernel =
@@ -108,6 +110,16 @@ fn seeded() -> (Kernel, String, String, String) {
         &[("item", "6"), ("content", "the conformance worker")],
     )
     .expect("the note fixture is claimed");
+    // #7 and #8 carry close conditions (ledger #4825): #7's is declared, read and removed by
+    // the walk; #8's second requirement lists the acknowledging principal, and is never removed.
+    for n in ["7", "8"] {
+        append_iri(&kernel, "A close condition fixture", &[]);
+        sink(
+            &kernel,
+            &format!("urn:iki:ledger:item:{n}:condition"),
+            &[("content", CONDITION)],
+        );
+    }
     let id = |iri: &str| {
         iri.rsplit(':')
             .next()
@@ -115,6 +127,28 @@ fn seeded() -> (Kernel, String, String, String) {
             .to_string()
     };
     (kernel, id(&a), id(&b), id(&c))
+}
+
+/// A close condition with an item-party and a principal-party requirement.
+const CONDITION: &str = "@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+[] a ledger:Condition ;
+   ledger:requires [ rdfs:label \"each child is done\" ; ledger:partyLink ledger:parent ;
+                     ledger:evidenceKind kind:github-pull ] ,
+                   [ rdfs:label \"the walk signs off\" ;
+                     ledger:partyPrincipal <urn:conformance:acknowledger> ] .";
+
+/// The principal party of #8's condition: the comment grant, with a principal.
+fn acknowledger() -> Capability {
+    Capability::scoped(vec![
+        "urn:cap:ledger:read:default".to_string(),
+        "urn:cap:ledger:comment:default".to_string(),
+        graph_read("default"),
+        graph_write("default"),
+    ])
+    .with_principal("urn:conformance:acknowledger")
+    .unwrap()
 }
 
 /// The holder of #6's claim, a principal, who reads the notes to it.
@@ -342,6 +376,35 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
                 .binding("id", "6")
                 .arg("from", "the conformance walk"),
         )
+        // A declared close condition (ledger #4825), on #7 and #8.
+        .fixture(Fixture::new("ledger-condition", Verb::Source).binding("id", "7"))
+        .fixture(
+            Fixture::new("ledger-condition", Verb::Sink)
+                .binding("id", "7")
+                .arg("content", CONDITION),
+        )
+        .fixture(Fixture::new("ledger-condition", Verb::Delete).binding("id", "7"))
+        .fixture(
+            Fixture::new("ledger-condition-met", Verb::Exists)
+                .binding("id", "8")
+                .binding("use", "close"),
+        )
+        .fixture(
+            Fixture::new("ledger-acknowledgment", Verb::Sink)
+                .capability(acknowledger())
+                .arg("item", "8")
+                .arg("requirement", "2")
+                .arg("content", "signed off by the conformance walk"),
+        )
+        .fixture(
+            Fixture::new("ledger-evidence-kind", Verb::Source).binding("name", "github-pull"),
+        )
+        .fixture(
+            Fixture::new("ledger-evidence-kind", Verb::Exists).binding("name", "github-pull"),
+        )
+        .cacheable("ledger-condition")
+        .cacheable("ledger-condition-met")
+        .pure("ledger-evidence-kind")
         // What the reads promise.
         .cacheable("ledger-items")
         .cacheable("ledger-count")
@@ -434,16 +497,20 @@ fn the_walk_reaches_every_resource_this_crate_binds() {
     assert_eq!(
         walked,
         vec![
+            "ledger-acknowledgment",
             "ledger-append",
             "ledger-backfill-closed-at",
             "ledger-claim",
             "ledger-close",
             "ledger-comment",
+            "ledger-condition",
+            "ledger-condition-met",
             "ledger-count",
             "ledger-counts",
             "ledger-decision",
             "ledger-defer",
             "ledger-doctor",
+            "ledger-evidence-kind",
             "ledger-history",
             "ledger-item",
             "ledger-item-about",

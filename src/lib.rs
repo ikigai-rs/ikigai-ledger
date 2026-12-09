@@ -143,6 +143,7 @@
 pub mod alias;
 pub mod attribution;
 pub mod claim;
+pub mod condition;
 pub mod endpoints;
 pub mod json;
 pub mod ledger;

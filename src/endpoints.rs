@@ -401,6 +401,7 @@ macro_rules! under_token {
 }
 
 mod across;
+mod condition;
 mod counts;
 mod evidence;
 mod flight;
@@ -446,6 +447,7 @@ pub struct SpaceConfig {
     lapse_routes: std::collections::BTreeMap<String, String>,
     write_shapes: Vec<crate::shapes::WriteShape>,
     resend_window: std::time::Duration,
+    evidence_kinds: Vec<crate::condition::EvidenceKind>,
 }
 
 impl Default for SpaceConfig {
@@ -458,11 +460,22 @@ impl Default for SpaceConfig {
             lapse_routes: std::collections::BTreeMap::new(),
             write_shapes: Vec::new(),
             resend_window: replay::DEFAULT_WINDOW,
+            evidence_kinds: Vec::new(),
         }
     }
 }
 
 impl SpaceConfig {
+    /// The evidence kinds a close condition may require (ledger #4825), replacing any given
+    /// before. None by default: the crate OFFERS three in
+    /// [`crate::condition::shipped_evidence_kinds`], and a host registers them, as it registers
+    /// policies. A kind is host configuration, served at
+    /// `urn:iki:ledger:evidence-kind:name:{name}`, never in a ledger's graph.
+    pub fn evidence_kinds(mut self, kinds: Vec<crate::condition::EvidenceKind>) -> Self {
+        self.evidence_kinds = kinds;
+        self
+    }
+
     /// The ordering policies `next` offers. **The first is the default.**
     pub fn policies(mut self, policies: Vec<Arc<dyn OrderingPolicy>>) -> Self {
         self.policies = policies;
@@ -597,6 +610,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
     let lapse_routes: lapse::Routes = Arc::new(config.lapse_routes);
     let shapes: crate::shapes::WriteShapes = Arc::new(config.write_shapes);
     let tokens = replay::Tokens::new(config.resend_window);
+    let kinds: condition::Kinds = Arc::new(config.evidence_kinds);
     // ⚠ **Bind order is resolution order** (`EndpointSpace` takes the first grammar that
     // matches), and the two ledger-less resources go FIRST. `urn:iki:ledger:policy:next`
     // would otherwise be read as the `next` resource of a ledger called `policy` — which
@@ -608,6 +622,13 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             UriTemplate::parse("urn:iki:ledger:policy:{name}").expect("a constant template"),
             PolicyEndpoint {
                 policies: Arc::clone(&policies),
+            },
+        )
+        .bind(
+            UriTemplate::parse("urn:iki:ledger:evidence-kind:name:{name}")
+                .expect("a constant template"),
+            condition::EvidenceKindEndpoint {
+                kinds: Arc::clone(&kinds),
             },
         )
         .bind(
@@ -662,6 +683,27 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
         )
         .bind(ItemPartGrammar::part("history"), history::HistoryEndpoint)
         .bind(
+            ItemPartGrammar::part("condition"),
+            condition::ConditionEndpoint {
+                kinds: Arc::clone(&kinds),
+                participants: participants.clone(),
+            },
+        )
+        .bind(
+            ItemPartGrammar::with_value_then("condition:use", "use", "met"),
+            condition::MetEndpoint {
+                kinds: Arc::clone(&kinds),
+            },
+        )
+        .bind(
+            LedgerGrammar::action(crate::condition::ACKNOWLEDGMENT),
+            condition::AcknowledgmentEndpoint {
+                kinds: Arc::clone(&kinds),
+                participants: participants.clone(),
+                tokens: tokens.clone(),
+            },
+        )
+        .bind(
             LedgerGrammar::action("transition"),
             transition::TransitionFeedEndpoint,
         )
@@ -686,6 +728,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             LedgerGrammar::with_id("item"),
             ItemEndpoint {
                 participants: participants.clone(),
+                kinds: Arc::clone(&kinds),
             },
         )
         .bind(
@@ -719,6 +762,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
                 participants: participants.clone(),
                 shapes: Arc::clone(&shapes),
                 tokens: tokens.clone(),
+                kinds: Arc::clone(&kinds),
             },
         )
         .bind(
@@ -764,6 +808,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             LedgerGrammar::action("doctor"),
             flight::DoctorEndpoint {
                 lifecycles: Arc::clone(&lifecycles),
+                kinds: Arc::clone(&kinds),
             },
         )
         .bind(
@@ -2827,6 +2872,7 @@ fn split_labels(value: Option<&str>) -> Vec<String> {
 #[derive(Clone)]
 struct ItemEndpoint {
     participants: Participants,
+    kinds: condition::Kinds,
 }
 
 #[async_trait]
@@ -2856,8 +2902,15 @@ impl Endpoint for ItemEndpoint {
                 let mut item = require_item(&client, id).await?;
                 across::decorate(inv, &client, &mut item).await?;
                 if want == JSON {
+                    let met = condition::report(&client, &item.iri, &self.kinds)
+                        .await?
+                        .map(|report| report.met());
                     let doc = json::ItemDocument {
                         schema: json::SCHEMA,
+                        conditions: json::Conditions {
+                            close: met.map(|met| json::ConditionState { met }),
+                            ready: None,
+                        },
                         ledger: client.ledger().name().to_string(),
                         item: json::items(
                             &client,
@@ -2881,6 +2934,11 @@ impl Endpoint for ItemEndpoint {
                     return face(String::new(), Some(graph), want);
                 }
                 let mut text = item.detail();
+                // One labeled line, only for an item that carries a close condition (ledger
+                // #4825): every other item's detail is byte for byte what it was.
+                if let Some(report) = condition::report(&client, &item.iri, &self.kinds).await? {
+                    text.push_str(&condition::detail_line(client.ledger(), &item, &report));
+                }
                 if !comments.is_empty() {
                     text.push_str(&format!("\n{} comment(s):\n", comments.len()));
                     for comment in &comments {
@@ -5302,6 +5360,7 @@ struct CloseEndpoint {
     participants: Participants,
     shapes: crate::shapes::WriteShapes,
     tokens: replay::Tokens,
+    kinds: condition::Kinds,
 }
 
 #[async_trait]
@@ -5363,6 +5422,12 @@ impl CloseEndpoint {
         evidence::refuse_without_a_close_event(client, &item, &causes, "causedBy").await?;
         // A holder's fenced close (ledger #3205) closes only under the claim it names.
         check_fence(&item, epoch)?;
+        // ★ THE ITEM'S CLOSE CONDITION (ledger #4825), for `done` on an open item: refused here,
+        // with nothing written, when it does not hold and no override is sent; when it holds,
+        // its missing query rides in every operation of the update below, so a party reopened
+        // or an acknowledgment withdrawn between this read and the write leaves nothing written.
+        let override_reason = inv.optional_str("override")?;
+        let gate = condition::gate(client, &item, name, override_reason, &self.kinds).await?;
         // The configured write shapes (ledger #3724), on the close's would-be status event.
         crate::shapes::check(
             inv,
@@ -5396,6 +5461,8 @@ impl CloseEndpoint {
                         named(&cause.iri),
                     ));
                 }
+                // A shape sees an override's three facts, so a host can warn on every one.
+                triples.extend(gate.override_triples(&event));
                 crate::shapes::ntriples(&triples)
             },
         )
@@ -5448,7 +5515,13 @@ impl CloseEndpoint {
             let places = wait::place_iris(client, &item.iri).await?;
             let mut events = counts::StatusEvents::read(client, &item.iri).await?;
             let event_iri = events.mint(now)?;
-            let fence = format!("{} {}", fence_clause(&item.iri, epoch), events.unchanged());
+            let marker = format!("{event_iri}:condition-held");
+            let fence = format!(
+                "{} {} {}",
+                fence_clause(&item.iri, epoch),
+                events.unchanged(),
+                gate.guard(&item.iri, &marker)
+            );
             let still_open = format!(
                 "FILTER NOT EXISTS {{ <{}> <{}> <{}> }} {fence}",
                 item.iri,
@@ -5468,8 +5541,12 @@ impl CloseEndpoint {
             );
             let record = client.ledger().comment(&mint_id(now)?);
             let mut ops = vec![
+                // The close condition, checked once, first (ledger #4825).
+                gate.open_op(client, &item.iri, &marker),
                 // Editing the verdict of an already closed item must not move its close time.
                 event,
+                // An override's three facts, on this close's event once it is written.
+                gate.override_op(client, &event_iri),
                 replace_one_when(
                     client,
                     &item.iri,
@@ -5539,7 +5616,14 @@ impl CloseEndpoint {
                     .chain([&v::CLAIMED_BY])
                     .map(|field| retract_when(client, &item.iri, field, &fence)),
             );
-            guarded_update(client, &[&item.iri], &batch(&ops)).await?;
+            ops.push(gate.close_op(client, &item.iri, &marker));
+            // The check's names are prefixed, so the update declares them once, ahead.
+            let update = if !gate.checked() {
+                batch(&ops)
+            } else {
+                format!("{}{}", crate::condition::PREFIXES, batch(&ops))
+            };
+            guarded_update(client, &[&item.iri], &update).await?;
             let here = client
                 .ask(&format!(
                     "ASK {{ {} }}",
@@ -5547,6 +5631,27 @@ impl CloseEndpoint {
                 ))
                 .await?;
             records.push(record);
+            // ★ A close the condition's guard refused wrote nothing and left the item open:
+            // refused from a fresh read, or made again when the condition holds now.
+            if !here
+                && gate.checked()
+                && !client
+                    .ask(&format!(
+                        "ASK {{ {} }}",
+                        client.in_graph(&format!("<{}> <{}> <{}>", item.iri, v::STATUS, v::CLOSED))
+                    ))
+                    .await?
+            {
+                if let Some(refusal) = condition::refusal_now(client, &item, &self.kinds).await? {
+                    return Err(refusal);
+                }
+                if epoch.is_none() {
+                    if attempt == STATUS_ATTEMPTS {
+                        return Err(status_kept_changing(&item, "close"));
+                    }
+                    continue;
+                }
+            }
             if here || !events.changed(client).await? {
                 break here;
             }
@@ -5599,6 +5704,15 @@ impl CloseEndpoint {
                 answer.already_closed = (!closed_here).then_some(true);
                 evidence::answer(&mut answer, name, &evidence);
                 answer.caused_by = causes.iter().map(|cause| cause.iri.clone()).collect();
+                if let condition::Gate::Override {
+                    reason, missing, ..
+                } = &gate
+                {
+                    if closed_here {
+                        answer.override_reason = Some(reason.clone());
+                        answer.overrode_missing = missing.clone();
+                    }
+                }
                 return Ok(json_repr(json::render(&answer)?));
             }
             let mut head = evidence::receipt(&item, name, &evidence);
@@ -5611,6 +5725,11 @@ impl CloseEndpoint {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ));
+            }
+            if let condition::Gate::Override { said, .. } = &gate {
+                if closed_here {
+                    head.push_str(said);
+                }
             }
             let mut said = match (&released, closed_here) {
                 (Some(holder), _) => format!("{head}, released {holder}\n"),
@@ -5711,6 +5830,14 @@ impl CloseEndpoint {
                             )
                             .class(v::ext::XSD_STRING)
                             .list(ListSeparator::Whitespace)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("override")
+                            .summary(
+                                "A reason in words for closing `done` over an unmet close condition (ledger #4825). Recorded on the close's status event with the condition and each party still missing. Refused when the condition holds, when it has none, and when it does not allow an override.",
+                            )
+                            .class(v::ext::XSD_STRING)
                             .optional(),
                     )
                     .input(epoch_arg("the close is written"))

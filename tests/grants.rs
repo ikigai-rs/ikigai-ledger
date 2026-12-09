@@ -99,7 +99,8 @@ fn concrete(pattern: &str) -> String {
         .replace("{id}", "1")
         .replace("{name}", "leverage")
         .replace("{value}", "filed")
-        .replace("{holder}", "none");
+        .replace("{holder}", "none")
+        .replace("{use}", "close");
     assert!(
         !iri.contains('{'),
         "`{pattern}` has a template variable this test cannot expand; teach `concrete` \
@@ -166,6 +167,12 @@ fn step(
     }
 }
 
+/// A close condition whose one party is the import principal.
+const CONDITION: &str = "@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+[] a ledger:Condition ; ledger:requires [ rdfs:label \"the importer signs off\" ;
+   ledger:partyPrincipal <urn:iki:gonk:client:grants-importer> ] .";
+
 /// [`step`], as the import principal.
 fn importer_step(
     endpoint: &'static str,
@@ -208,6 +215,51 @@ fn script() -> Vec<Step> {
         step("ledger-transition", Verb::Source, at("transition"), &[]),
         step("ledger-item", Verb::Source, at("item:1"), &[]),
         step("ledger-item", Verb::Exists, at("item:1"), &[]),
+        // A close condition on #2 (ledger #4825): declared and removed under write:, read
+        // under read:, and acknowledged by its principal party under the comment grant (the
+        // import principal here, the one principal this script's grants carry).
+        step(
+            "ledger-condition",
+            Verb::Sink,
+            at("item:2:condition"),
+            &[("content", CONDITION)],
+        ),
+        step(
+            "ledger-condition",
+            Verb::Source,
+            at("item:2:condition"),
+            &[],
+        ),
+        step(
+            "ledger-condition-met",
+            Verb::Exists,
+            at("item:2:condition:use:close:met"),
+            &[],
+        ),
+        importer_step(
+            "ledger-acknowledgment",
+            Verb::Sink,
+            at("acknowledgment"),
+            &[("item", "#2"), ("requirement", "1")],
+        ),
+        step(
+            "ledger-condition",
+            Verb::Delete,
+            at("item:2:condition"),
+            &[],
+        ),
+        step(
+            "ledger-evidence-kind",
+            Verb::Source,
+            "urn:iki:ledger:evidence-kind:name:github-pull".to_string(),
+            &[],
+        ),
+        step(
+            "ledger-evidence-kind",
+            Verb::Exists,
+            "urn:iki:ledger:evidence-kind:name:github-pull".to_string(),
+            &[],
+        ),
         step(
             "ledger-item",
             Verb::Sink,
@@ -520,7 +572,9 @@ fn the_published_grant_list_is_sufficient_for_every_action_this_crate_binds() {
     let space = Fallback::new(vec![
         Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>,
         Arc::new(ikigai_ledger::space_with(
-            SpaceConfig::default().participants(PARTICIPANTS),
+            SpaceConfig::default()
+                .participants(PARTICIPANTS)
+                .evidence_kinds(ikigai_ledger::condition::shipped_evidence_kinds()),
         )) as Arc<dyn Space>,
     ]);
     let kernel =

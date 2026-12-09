@@ -1,9 +1,18 @@
 # Design: a declared condition, for close and for readiness
 
-Status: **proposed** (ledger #4754, a design spike). It changes no ledger behavior. Brian
-approved the spike on 2026-12-06 as a design note only, and asked that it design the condition
-language once, for the readiness condition ("hold until a condition holds") too. Nothing here is
-built until that approval is given for a build.
+Status: **approved; step 1 built** (ledger #4825, in 0.27.6). The spike was ledger #4754. Brian
+approved the spike on 2026-12-06 as a design note only, asked that it design the condition
+language once, for the readiness condition ("hold until a condition holds") too, and then
+approved the build. Step 1, the close condition in one ledger, is built as the Recommendation
+lists it, with the decisions ledger #4825 settled: the Sink is `acknowledgment`, the release is a
+patch (0.27.6), the declaration's rules are checked in Rust and published as
+`ledger:ConditionShape`, only `reason=done` is governed, the shipped kinds are offered and not
+registered by default, a principal party is one principal IRI, `when=ready` is refused, and an
+item party in another ledger counts as missing. The built missing query is
+`src/condition/missing.rq`. It differs from the text below in two ways: it names each link
+inside its own `UNION` branch, since a `FILTER` on the outer `?link` there runs before `?link` is
+bound (so the reverse `related` branch below never matches), and it adds the parties in another
+ledger. Steps 2 and 3 are not built.
 
 ## The claim, reproduced
 
@@ -204,7 +213,7 @@ When a requirement has `ledger:partyPrincipal`, each party is a principal, and r
 through a new Sink:
 
 ```text
-$ sink urn:iki:ledger:ack item=12 requirement=2 evidence=https://github.com/acme/lib/pull/88 <<< "Signed off for the 2.0 contract."
+$ sink urn:iki:ledger:acknowledgment item=12 requirement=2 evidence=https://github.com/acme/lib/pull/88 <<< "Signed off for the 2.0 contract."
 acknowledged #12 for "the library's owner signs off" as urn:cap:principal:…4f1c: nothing more is needed from this party
 ```
 
@@ -220,7 +229,7 @@ acknowledged #12 for "the library's owner signs off" as urn:cap:principal:…4f1
 - **Evidence is optional and joins up.** An acknowledgment may carry some of the kinds; a party's
   kinds are the union over its acknowledgments that nobody withdrew. So a PR now and the CI run
   later is two acknowledgments, and the answer says what remains.
-- **Withdrawing.** `ack item=12 withdraw=<ack IRI>` writes a comment (not an acknowledgment)
+- **Withdrawing.** `acknowledgment item=12 withdraw=<acknowledgment IRI>` writes a comment (not an acknowledgment)
   with `ledger:withdraws` that IRI. Only the principal that made it may withdraw it, and the
   missing query also counts a withdrawal only from that principal, so a record written around
   the ledger cannot withdraw another party's part. Comments are append-only, so nothing is
@@ -537,8 +546,8 @@ acknowledges in the condition's ledger, so it needs that ledger's comment grant 
 | close over an unmet condition | `close:{ledger}` or `write:{ledger}` with `override=` | The dispatcher is the closer. The override is recorded, and the condition can forbid it. |
 | read an evidence kind | any `read:*` | Host configuration, as policies and lifecycles are. |
 
-Every row also needs the store's per-graph grant for the ledger's graph, as today. `ack` becomes
-a reserved ledger name, as `note` and `sessions` did.
+Every row also needs the store's per-graph grant for the ledger's graph, as today. `acknowledgment`
+becomes a reserved ledger name, as `note` and `sessions` did.
 
 ## Refusals and answers, in words
 
@@ -553,12 +562,12 @@ as the existing notes on IRIs say.
 | close, not met and not overridable | `#12 was not closed: its close condition is not met, and it does not allow an override. {…} Nothing was written. Wait for the missing parts, or remove the condition under the write grant.` (`Conflict`) |
 | override on a condition that holds | `#12's close condition is met, so there is nothing to override; send the close without override=. Nothing was written.` (`InvalidArgument` on `override`) |
 | override with an empty reason | `override= needs a reason in words, which the close records; nothing was written.` (`InvalidArgument`) |
-| ack from a principal not listed | `#12's requirement "the library's owner signs off" lists urn:cap:principal:…4f1c as its party, not urn:cap:principal:…9a0b, so the acknowledgment was not recorded.` (`Denied`) |
-| ack without a principal | `this capability carries no principal, so an acknowledgment could not say who made it; nothing was written.` (`Denied`) |
-| ack on an item-party requirement | `#12's requirement "each dependent repository moves its pin" is met by closing each party item done with its evidence, not by an acknowledgment; nothing was written.` (`InvalidArgument` on `requirement`) |
-| ack, unknown requirement | `#12's close condition has requirements 1 and 2, not 3; nothing was written.` (`InvalidArgument`) |
+| acknowledgment from a principal not listed | `#12's requirement "the library's owner signs off" lists urn:cap:principal:…4f1c as its party, not urn:cap:principal:…9a0b, so the acknowledgment was not recorded.` (`Denied`) |
+| acknowledgment without a principal | `this capability carries no principal, so an acknowledgment could not say who made it; nothing was written.` (`Denied`) |
+| acknowledgment on an item-party requirement | `#12's requirement "each dependent repository moves its pin" is met by closing each party item done with its evidence, not by an acknowledgment; nothing was written.` (`InvalidArgument` on `requirement`) |
+| acknowledgment, unknown requirement | `#12's close condition has requirements 1 and 2, not 3; nothing was written.` (`InvalidArgument`) |
 | withdraw someone else's | `{ack IRI} was made by urn:cap:principal:…, and only its maker may withdraw it; nothing was written.` (`Denied`) |
-| ack answer, partial | `acknowledged #12 for "{label}" as {principal}: still missing a CI run` |
+| acknowledgment answer, partial | `acknowledged #12 for "{label}" as {principal}: still missing a CI run` |
 | declaration fails the shape | `requirement 1 has both ledger:partyLink and ledger:partyPrincipal; give one. Nothing was written.` (`InvalidArgument` on `content`) |
 | declaration, unknown kind | `requirement 1 names the evidence kind urn:iki:ledger:evidence-kind:name:jenkins-run, which this host does not register; it registers github-pull, github-commit and github-actions-run. Nothing was written.` (`InvalidArgument`) |
 
@@ -612,20 +621,21 @@ points those tests at it. Then:
   graph says which release wrote a triple. The note does not claim a check the ledger cannot
   make. The operator confirms every writer by hand before declaring, and the release notes say
   this first. The declaring write names the risk in its answer: `declared a close condition on
-  #12; a host older than 0.28.0 writing this ledger will close it without checking`. After the
+  #12; a host older than 0.27.6 writing this ledger will close it without checking`. After the
   fact, the doctor's `condition-closed-unmet` lists each item closed while its condition did not
   hold, with the remedy line: `#12 closed with its condition unmet: still missing a CI run from
-  acme/web. A writer older than 0.28.0 is the likely cause: upgrade every host that writes this
+  acme/web. A writer older than 0.27.6 is the likely cause: upgrade every host that writes this
   ledger, then reopen #12 or record the missing acknowledgment.` A close that carries an
   override is not listed, since its reason is its record.
-- **New reserved ledger name**: `ack`. Today a ledger named after a reserved word is silently
+- **New reserved ledger name**: `acknowledgment`. Today a ledger named after a reserved word is silently
   unreachable through the short forms (README, `wait` and `offers`). This release does not
-  repeat that. A store that holds a ledger named `ack` makes the host refuse to start, in words
-  that name the ledger and the remedy: `the ledger "ack" has the name of the new
-  acknowledgment resource urn:iki:ledger:ack, so it cannot be served under that name. Rename
+  repeat that. A store that holds a ledger named `acknowledgment` makes the host refuse to start, in
+  words that name the ledger and the remedy: `the ledger "acknowledgment" has the name of the
+  new acknowledgment resource urn:iki:ledger:acknowledgment, so it cannot be served under that
+  name. Rename
   it before upgrading: see the release notes. Nothing was changed.` The doctor reports the same
   line. It is never served under the Sink's name. The rename is not a graph move: every IRI in
-  the ledger embeds its name (`urn:iki:ledger:ack:item:…`), so the build ships the rewrite as a
+  the ledger embeds its name (`urn:iki:ledger:acknowledgment:item:…`), so the build ships the rewrite as a
   documented SPARQL update in the release notes, run on the old release against a backup, which
   moves the graph and rewrites each IRI to the new name. The build must test it on a store with
   items, links, claims and sessions.
@@ -635,8 +645,7 @@ points those tests at it. Then:
 - **Write shapes**: a close's would-be graph gains the override triples when an override is
   sent. Shapes on `ledger:StatusEvent` that use `sh:closed` must add those terms to
   `sh:ignoredProperties`.
-- **Version**: a minor release (0.28.0), since it adds resources, terms and a refusal on
-  existing items that opt in.
+- **Version**: a patch release, 0.27.6, as ledger #4825 decided: the change is additive.
 
 ## Alternatives considered
 
@@ -667,7 +676,7 @@ points those tests at it. Then:
 Build it, in three steps, each its own item and pull request:
 
 1. **The close condition, in one ledger.** The vocabulary, `item:{id}:condition` (Source, Sink,
-   Delete, and the `met` Exists), `ack`, the shipped evidence kinds, the check inside the close's
+   Delete, and the `met` Exists), `acknowledgment`, the shipped evidence kinds, the check inside the close's
    update, `override=` and `overridable`, the doctor's three checks, and the published template.
    This removes the hand check from the dispatcher script for the release cascade, whose party
    items all live in one ledger today.
@@ -686,8 +695,8 @@ Build it, in three steps, each its own item and pull request:
   to change for it.
 - Whether the shipped kinds should be registered by default, or only offered for a host to
   register. The default here is offered, as the policies are registered by `space_with_policies`.
-- **The version.** Reading one: a minor, 0.28.0, because the reserved name `ack` can make an
-  existing store refuse to start. Reading two: everything else in the note is additive, so a
+- **The version.** Decided by ledger #4825: a patch, 0.27.6. Reading one had been a minor,
+  because the reserved name can make an existing store refuse to start. Reading two: everything else in the note is additive, so a
   patch would do; but under 0.x a minor moves every consumer's pin, and a patch does not. Not
   decided here.
 - **Where the declaration's rules live.** They exist twice: as `ledger:ConditionShape` and
@@ -695,7 +704,6 @@ Build it, in three steps, each its own item and pull request:
   SHACL validator in the process, that refuses the declaration when the shape cannot be loaded.
   That removes the second copy and the test, at the cost of tying a declaration to the
   validator's availability. Not decided here.
-- **The Sink's name `ack`.** It is an abbreviation, and a short word to reserve among ledger
-  names; `acknowledgment` is the class's own word. Not decided here.
+- **The Sink's name.** Decided by ledger #4825: `acknowledgment`, the class's own word.
 - **Which item "the readiness item" is.** This note cannot give a number. Its title is "hold
   until a condition holds": a declared readiness condition on an item.

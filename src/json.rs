@@ -588,6 +588,36 @@ pub struct ItemDocument {
     pub ledger: String,
     /// The item.
     pub item: Item,
+    /// The item's conditions (ledger #4825), `null` for each it does not carry. Added in
+    /// 0.27.6, and present only on an item that carries one, so every other item's document
+    /// is byte for byte what it was.
+    #[serde(default, skip_serializing_if = "Conditions::is_none")]
+    pub conditions: Conditions,
+}
+
+/// An item's conditions, on its JSON detail (ledger #4825).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Conditions {
+    /// The close condition, or `null`.
+    pub close: Option<ConditionState>,
+    /// The ready condition: always `null` in this release.
+    pub ready: Option<ConditionState>,
+}
+
+impl Conditions {
+    /// Neither condition.
+    pub fn is_none(&self) -> bool {
+        self.close.is_none() && self.ready.is_none()
+    }
+}
+
+/// Whether a condition holds now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ConditionState {
+    /// `true` when every requirement holds.
+    pub met: bool,
 }
 
 /// An item in the graph that nothing here can read, and what is wrong with it.
@@ -827,6 +857,13 @@ pub struct Answer {
     /// filed either way. Added by ledger #4058.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub differs: Option<bool>,
+    /// The reason a `done` close gave for overriding its unmet close condition (`close` with
+    /// `override=` only). Added in 0.27.6 (ledger #4825).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_reason: Option<String>,
+    /// Each party the overridden condition still missed (`close` with `override=` only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrode_missing: Vec<String>,
 }
 
 /// `…:item:{id}:state` — read, or the answer of a transition.
@@ -947,6 +984,9 @@ pub struct HistoryEvent {
     /// Items or pull requests that introduced the defect.
     #[serde(default, rename = "causedBy", skip_serializing_if = "Vec::is_empty")]
     pub caused_by: Vec<String>,
+    /// A close's reason for overriding its unmet close condition (ledger #4825), in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_reason: Option<String>,
     /// The epoch of the claim a `lapse` recorded; absent for a claim taken before epochs.
     /// Added with lapse events (ledger #3709).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1605,5 +1645,7 @@ pub(crate) fn answer(ledger: &Ledger, outcome: &str, item: ItemRef) -> Answer {
         recorded: None,
         already_recorded: None,
         differs: None,
+        override_reason: None,
+        overrode_missing: Vec::new(),
     }
 }

@@ -57,7 +57,8 @@ pub const DEFAULT: &str = "default";
 /// has to mean *the default ledger's listing* rather than *a ledger called `items`*, and
 /// only one of those can be true. Reserving is the cheaper half: a ledger can be called
 /// almost anything, and the refusal says which word it must not use.
-pub const RESERVED: [&str; 31] = [
+pub const RESERVED: [&str; 32] = [
+    "acknowledgment",
     "append",
     "backfill-closed-at",
     "claim",
@@ -178,6 +179,14 @@ impl Ledger {
         match bindings.get("ledger") {
             Some(name) => Ledger::parse(name),
             None => Ok(Ledger::default()),
+        }
+    }
+
+    /// A ledger by a name [`Ledger::parse`] would refuse: only to compute the graph of a reserved
+    /// name an older release may have stored (ledger #4825).
+    pub(crate) fn default_with_name_unchecked(name: &str) -> Ledger {
+        Ledger {
+            name: name.to_string(),
         }
     }
 
@@ -568,12 +577,18 @@ pub(crate) struct ItemPartGrammar {
     part: &'static str,
     /// The variable a trailing value is captured as, when the part takes one.
     value: Option<&'static str>,
+    /// A fixed segment after the value, when the part has one.
+    suffix: Option<&'static str>,
 }
 
 impl ItemPartGrammar {
     /// `…:item:{id}:{part}`.
     pub(crate) fn part(part: &'static str) -> Self {
-        ItemPartGrammar { part, value: None }
+        ItemPartGrammar {
+            part,
+            value: None,
+            suffix: None,
+        }
     }
 
     /// `…:item:{id}:{part}:{var}`, where the value is the rest of the IRI (it may contain
@@ -582,6 +597,21 @@ impl ItemPartGrammar {
         ItemPartGrammar {
             part,
             value: Some(var),
+            suffix: None,
+        }
+    }
+
+    /// `…:item:{id}:{part}:{var}:{suffix}`: a value with a fixed segment after it, as
+    /// `condition:use:{use}:met` (ledger #4825). The value holds no `:`.
+    pub(crate) fn with_value_then(
+        part: &'static str,
+        var: &'static str,
+        suffix: &'static str,
+    ) -> Self {
+        ItemPartGrammar {
+            part,
+            value: Some(var),
+            suffix: Some(suffix),
         }
     }
 
@@ -599,8 +629,11 @@ impl ItemPartGrammar {
             None if rest.is_empty() => {}
             None => return None,
             Some(var) => {
-                let value = rest.strip_prefix(':')?;
-                if value.is_empty() {
+                let mut value = rest.strip_prefix(':')?;
+                if let Some(suffix) = self.suffix {
+                    value = value.strip_suffix(suffix)?.strip_suffix(':')?;
+                }
+                if value.is_empty() || (self.suffix.is_some() && value.contains(':')) {
                     return None;
                 }
                 bindings.insert(var, value);
@@ -628,7 +661,13 @@ impl Grammar for ItemPartGrammar {
     fn pattern(&self) -> String {
         match self.value {
             None => format!("{PREFIX}{{ledger}}:item:{{id}}:{}", self.part),
-            Some(var) => format!("{PREFIX}{{ledger}}:item:{{id}}:{}:{{{var}}}", self.part),
+            Some(var) => match self.suffix {
+                None => format!("{PREFIX}{{ledger}}:item:{{id}}:{}:{{{var}}}", self.part),
+                Some(suffix) => format!(
+                    "{PREFIX}{{ledger}}:item:{{id}}:{}:{{{var}}}:{suffix}",
+                    self.part
+                ),
+            },
         }
     }
 }
