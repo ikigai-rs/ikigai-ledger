@@ -1,0 +1,20 @@
+# condition-closed-unmet: an item closed done that carries a close condition and whose standing
+# close records no override. Each candidate is then checked with the missing query; one that
+# misses something is reported. Only a write around the ledger, or a host older than the release
+# that checks conditions, leaves one.
+PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
+SELECT ?item ?number WHERE {
+  GRAPH $GRAPH {
+    ?item ledger:closeWhen ?condition ; ledger:status ledger:closed ;
+          ledger:closedReason ledger:done ; ledger:number ?number .
+    FILTER NOT EXISTS {
+      ?close a ledger:StatusEvent ; ledger:onItem ?item ; ledger:status ledger:closed ;
+             ledger:eventSequence ?seq ; ledger:overrodeCondition ?any .
+      FILTER NOT EXISTS {
+        ?later a ledger:StatusEvent ; ledger:onItem ?item ; ledger:eventSequence ?after .
+        FILTER(?after > ?seq)
+      }
+    }
+  }
+}
+ORDER BY ?number

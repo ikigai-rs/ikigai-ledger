@@ -470,6 +470,52 @@ term! {
     LINK_PRESENT => "linkPresent";
     /// `ledger:mirrorVersion` — the subject's event count the mirror was written from.
     MIRROR_VERSION => "mirrorVersion";
+    /// `ledger:Condition` — a declared close condition on one item (ledger #4825).
+    CONDITION_CLASS => "Condition";
+    /// `ledger:closeWhen` — an item's close condition, at most one.
+    CLOSE_WHEN => "closeWhen";
+    /// `ledger:Requirement` — one part of a condition.
+    REQUIREMENT_CLASS => "Requirement";
+    /// `ledger:requires` — from a condition to each requirement; every one must hold.
+    REQUIRES => "requires";
+    /// `ledger:partyLink` — a requirement's parties are the items linked by this link.
+    PARTY_LINK => "partyLink";
+    /// `ledger:partyLabel` — only linked items holding this label are parties.
+    PARTY_LABEL => "partyLabel";
+    /// `ledger:partyPrincipal` — a principal party, repeatable.
+    PARTY_PRINCIPAL => "partyPrincipal";
+    /// `ledger:evidenceKind` — a kind every party's part must carry.
+    EVIDENCE_KIND => "evidenceKind";
+    /// `ledger:minParties` — the fewest item parties a requirement holds with.
+    MIN_PARTIES => "minParties";
+    /// `ledger:overridable` — false forbids a close that overrides the condition.
+    OVERRIDABLE => "overridable";
+    /// `ledger:Acknowledgment` — a principal party's part, a comment of its own kind.
+    ACKNOWLEDGMENT_CLASS => "Acknowledgment";
+    /// `ledger:acknowledges` — the requirement an acknowledgment is for.
+    ACKNOWLEDGES => "acknowledges";
+    /// `ledger:withdraws` — a party taking back its own acknowledgment.
+    WITHDRAWS => "withdraws";
+    /// `ledger:EvidenceKind` — a host-registered kind of evidence.
+    EVIDENCE_KIND_CLASS => "EvidenceKind";
+    /// `ledger:iriPattern` — the pattern an evidence IRI of a kind matches.
+    IRI_PATTERN => "iriPattern";
+    /// `ledger:overrodeCondition` — on a close's status event, the condition it overrode.
+    OVERRODE_CONDITION => "overrodeCondition";
+    /// `ledger:overrideReason` — the closer's reason for the override, in words.
+    OVERRIDE_REASON => "overrideReason";
+    /// `ledger:overrodeMissing` — each party still missing when the override closed it.
+    OVERRODE_MISSING => "overrodeMissing";
+    /// `ledger:Missing` — on the condition resource's Turtle face, one thing still missing.
+    MISSING_CLASS => "Missing";
+    /// `ledger:requirement` — the requirement a `ledger:Missing` is about.
+    MISSING_REQUIREMENT => "requirement";
+    /// `ledger:party` — the party a `ledger:Missing` is about, when it names one.
+    MISSING_PARTY => "party";
+    /// `ledger:why` — what is missing, in words.
+    MISSING_WHY => "why";
+    /// `ledger:conditionHeld` — transient, inside one close's update only: never stored.
+    CONDITION_HELD => "conditionHeld";
 }
 
 /// The `@prefix` header every Turtle face this module emits carries.
@@ -483,7 +529,7 @@ pub const PREFIXES: &str = concat!(
 
 /// This crate's own classes other than [`ITEM_CLASS`] — the bookkeeping a ledger keeps
 /// about itself. None of them is a LEVEL of item, so `append kind=` refuses them.
-pub const STRUCTURAL_CLASSES: [&str; 27] = [
+pub const STRUCTURAL_CLASSES: [&str; 32] = [
     COMMENT_CLASS,
     REPLAY_CLASS,
     DISPATCH_NOTE_CLASS,
@@ -511,6 +557,11 @@ pub const STRUCTURAL_CLASSES: [&str; 27] = [
     LINK_CLASS,
     MIRROR_CLASS,
     TRANSITION_CLASS,
+    CONDITION_CLASS,
+    REQUIREMENT_CLASS,
+    ACKNOWLEDGMENT_CLASS,
+    EVIDENCE_KIND_CLASS,
+    MISSING_CLASS,
 ];
 
 /// The close reasons, as `(short name, IRI)` — the `one_of` an ArgSpec declares and the

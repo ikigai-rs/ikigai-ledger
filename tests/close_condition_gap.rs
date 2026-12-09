@@ -1,11 +1,12 @@
-//! **The close-condition gap** (ledger #4754, a design spike): what the ledger does today when
-//! an item is done only once several parties have each confirmed their part.
-//!
-//! The design is in `docs/design/close-condition.md`. These tests change no behavior. They pin
-//! the gap the note answers, so the build that follows can turn each one around:
+//! **The close-condition gap, turned around** (ledger #4754 pinned it; ledger #4825 builds step 1
+//! of `docs/design/close-condition.md`).
 //!
 //! - a parent whose child is still open, and whose other child was closed with no pull request,
-//!   closes `done` all the same: nothing in the item says what "done" requires;
+//!   closed `done` all the same before the build: nothing in the item said what "done" required.
+//!   With a close condition declared, that close is now refused, naming `#3` as open and `#2` as
+//!   closed without its evidence, and nothing is written;
+//!
+//! The write-shape tests below still hold, and are why the condition is not a write shape:
 //! - the strongest check that can be configured today, a refusing write shape, sees only the
 //!   close's would-be status event and none of the store. A shape that asks for the closed
 //!   item's title refuses a close of an item that has one, because the item's title is not in
@@ -15,11 +16,11 @@
 //!   refuses an inverse path). A shape that cannot be loaded refuses nothing, so the close
 //!   lands with a child still open, and only the trace says why.
 //!
-//! The last two tests check the note itself: its missing query, read out of the note and run
-//! against a real store with a condition written in the proposed vocabulary by hand, names every
-//! gap it promises to (too few parties, an open party, a party closed but not done, a kind not
-//! shown, an unregistered kind, a principal who withdrew), and answers nothing for a condition
-//! that holds. The vocabulary is not built, so the condition is written straight to the graph.
+//! The last two tests run the published missing query, `src/condition/missing.rq` (the note's
+//! query, moved there by the build), against a real store with a condition written in the
+//! vocabulary by hand: it names every gap it promises to (too few parties, an open party, a party
+//! closed but not done, a kind not shown, an unregistered kind, a principal who withdrew), and
+//! answers nothing for a condition that holds.
 
 mod common;
 
@@ -141,20 +142,44 @@ fn status(kernel: &Kernel, number: &str) -> String {
 }
 
 #[test]
-fn a_parent_closes_done_while_a_child_is_open_and_another_has_no_evidence() {
-    let kernel = kernel();
+fn a_parent_with_a_close_condition_is_not_closed_while_a_child_is_open_or_lacks_evidence() {
+    let kernel = kernel_with(
+        SpaceConfig::default().evidence_kinds(ikigai_ledger::condition::shipped_evidence_kinds()),
+    );
     cascade(&kernel);
     assert!(
         status(&kernel, "3").contains("open"),
         "{}",
         status(&kernel, "3")
     );
+    sink(
+        &kernel,
+        "urn:iki:ledger:item:1:condition",
+        &[(
+            "content",
+            "@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             @prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+             [] a ledger:Condition ; ledger:requires [ rdfs:label \"each follow-up lands\" ;
+                ledger:partyLink ledger:parent ; ledger:evidenceKind kind:github-pull ] .",
+        )],
+    );
 
-    let answer = sink(&kernel, CLOSE, &[("item", "#1")]);
+    let error = try_verb(&kernel, Verb::Sink, CLOSE, &[("item", "#1")])
+        .expect_err("the condition is not met");
 
-    assert!(answer.starts_with("closed #1"), "{answer}");
+    match error {
+        Error::Conflict(why) => assert_eq!(
+            why,
+            "#1 was not closed: its close condition is not met. Each follow-up lands: #2 is \
+             closed done without a pull request; #3 is open. Nothing was written. Read \
+             urn:iki:ledger:item:1:condition for what is missing, or send the close again with \
+             override= and the reason."
+        ),
+        other => panic!("{other:?}"),
+    }
     assert!(
-        status(&kernel, "1").contains("closed"),
+        status(&kernel, "1").contains("open"),
         "{}",
         status(&kernel, "1")
     );
@@ -223,22 +248,33 @@ fn a_shape_over_the_children_cannot_be_loaded_and_so_refuses_nothing() {
     );
 }
 
-// ------------------------------------------------------------- the note's missing query
+// --------------------------------------------------------- the published missing query
 
-const NOTE: &str = include_str!("../docs/design/close-condition.md");
-const PLACEHOLDER: &str = "<urn:iki:ledger:default:item:01m…>";
-
-/// The note's missing query, for `item`.
-fn missing_query(item: &str) -> String {
-    let fence = "```sparql\nPREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>\nPREFIX kind:";
-    let start = NOTE.find(fence).expect("the note holds the missing query") + "```sparql\n".len();
-    let end = start + NOTE[start..].find("```").expect("the query's fence closes");
-    let query = &NOTE[start..end];
-    assert!(
-        query.contains(PLACEHOLDER),
-        "the query names its item by the placeholder"
-    );
-    query.replace(PLACEHOLDER, &format!("<{item}>"))
+/// The published missing query, `src/condition/missing.rq`, for `item`, with the kinds the note
+/// names (a pull request and a CI run) as the host's: `jenkins-run` is registered by nobody.
+/// Its lists first, through the published `src/condition/lists.rq`.
+fn missing_query(kernel: &Kernel, item: &str) -> String {
+    let kinds: Vec<_> = ikigai_ledger::condition::shipped_evidence_kinds()
+        .into_iter()
+        .filter(|kind| kind.name() != "github-commit")
+        .collect();
+    let graph = "urn:iki:ledger:graph:default";
+    let listed: serde_json::Value = serde_json::from_str(&select(
+        kernel,
+        &ikigai_ledger::condition::lists_query(graph, item).expect("the lists query fills"),
+    ))
+    .expect("SPARQL JSON results");
+    let mut lists = ikigai_ledger::condition::Lists::default();
+    for row in listed["results"]["bindings"].as_array().expect("bindings") {
+        lists
+            .push(
+                row["list"]["value"].as_str().expect("a list"),
+                row["iri"]["value"].as_str().expect("an IRI"),
+            )
+            .expect("a listed IRI");
+    }
+    ikigai_ledger::condition::missing_query(graph, item, &kinds, &lists)
+        .expect("the template fills")
 }
 
 /// A raw write to the default ledger's graph, in the proposed vocabulary.
@@ -261,7 +297,8 @@ fn raw(kernel: &Kernel, triples: &str) {
 /// each item party named by its number in `iris` and each kind by its name.
 fn missing(kernel: &Kernel, item: &str, iris: &[String]) -> Vec<(String, String, String, String)> {
     let answer: serde_json::Value =
-        serde_json::from_str(&select(kernel, &missing_query(item))).expect("SPARQL JSON results");
+        serde_json::from_str(&select(kernel, &missing_query(kernel, item)))
+            .expect("SPARQL JSON results");
     let value = |row: &serde_json::Value, name: &str| {
         row[name]["value"].as_str().unwrap_or_default().to_string()
     };

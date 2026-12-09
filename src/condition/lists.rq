@@ -1,0 +1,60 @@
+# The lists the missing query names (docs/design/close-condition.md, "The check: one SPARQL
+# template"; ledger #4825).
+#
+# One row per IRI the missing query may read, by the list it goes in:
+#   conditions       the item's close condition (one, unless a write is in flight);
+#   requirements     that condition's requirements;
+#   parties          the items linked to the item (parent, blocks, related both ways);
+#   events           the status events of those parties;
+#   away             the item's mirror and cross-ledger link nodes;
+#   acknowledgments  the acknowledgments of those requirements;
+#   withdrawals      the withdrawals of those acknowledgments.
+#
+# The ledger fills two placeholders: $GRAPH, the ledger's graph, and $ITEM, the item, each as
+# an IRI. To audit the ledger's answer, run this through urn:iki:store:graph-select under the
+# ledger's graph read grant, put each list's IRIs (as `<iri>`, separated by spaces) into
+# missing.rq's placeholder of the same name in capitals, and run that.
+#
+# Why lists: the store's narrow write door copies the quads an update's patterns can match,
+# found by their constants and by the IRIs a VALUES block in the same group lists. A pattern
+# whose only constant is a widely used predicate copies that predicate across the whole ledger,
+# and past the host's bound the close is refused. With the lists, a close's check copies its
+# item, its condition and its parties, and nothing more (ledger #3256, #4819).
+PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
+SELECT DISTINCT ?list ?iri WHERE {
+  GRAPH $GRAPH {
+    {
+      $ITEM ledger:closeWhen ?iri .
+      BIND("conditions" AS ?list)
+    } UNION {
+      $ITEM ledger:closeWhen ?c . ?c ledger:requires ?iri .
+      BIND("requirements" AS ?list)
+    } UNION {
+      { ?iri ledger:parent $ITEM } UNION { ?iri ledger:blocks $ITEM }
+      UNION { ?iri ledger:related $ITEM } UNION { $ITEM ledger:related ?iri }
+      BIND("parties" AS ?list)
+    } UNION {
+      { ?p ledger:parent $ITEM } UNION { ?p ledger:blocks $ITEM }
+      UNION { ?p ledger:related $ITEM } UNION { $ITEM ledger:related ?p }
+      ?iri ledger:onItem ?p .
+      FILTER(STRSTARTS(STR(?iri), CONCAT(STR(?p), ":status:"))
+             || EXISTS { ?iri a ledger:StatusEvent })
+      BIND("events" AS ?list)
+    } UNION {
+      ?iri ledger:onItem $ITEM .
+      FILTER(STRSTARTS(STR(?iri), CONCAT(STR($ITEM), ":mirror:"))
+             || STRSTARTS(STR(?iri), CONCAT(STR($ITEM), ":link:"))
+             || EXISTS { ?iri a ledger:Mirror } || EXISTS { ?iri a ledger:Link })
+      BIND("away" AS ?list)
+    } UNION {
+      $ITEM ledger:closeWhen ?c . ?c ledger:requires ?r . ?iri ledger:acknowledges ?r .
+      BIND("acknowledgments" AS ?list)
+    } UNION {
+      $ITEM ledger:closeWhen ?c . ?c ledger:requires ?r . ?a ledger:acknowledges ?r .
+      ?iri ledger:withdraws ?a .
+      BIND("withdrawals" AS ?list)
+    }
+    FILTER(isIRI(?iri))
+  }
+}
+ORDER BY ?list ?iri

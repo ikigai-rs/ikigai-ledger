@@ -263,6 +263,10 @@ called `default`. The capability column names the grant for **that** ledger.
 | `…:{ledger}:sessions` | Source | every session summary in the ledger, newest first, paged; item ids only | `summaries:{ledger}` or `read:{ledger}` |
 | `…:{ledger}:sessions` | Sink | `plan` or `move` the summaries an earlier version left in the ledger graph into the session graph | `write:{ledger}` |
 | `…:{ledger}:item:{id}:history` | Source | every event on the item, in commit order, with what each edit changed | `read:{ledger}` |
+| `…:{ledger}:item:{id}:condition` | Source · Sink · Delete | the item's close condition: what each requirement and party still lacks / declare it (Turtle, `when=close`) / remove it | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
+| `…:{ledger}:item:{id}:condition:use:close:met` | Exists | whether the close condition holds now | `read:{ledger}` |
+| `…:{ledger}:acknowledgment` | Sink | a principal party's part of a close condition, or its withdrawal | `comment:{ledger}` or `write:{ledger}`, with a principal the requirement lists |
+| `urn:iki:ledger:evidence-kind:name:{name}` | Source · Exists | an evidence kind this host registers: its label and IRI pattern | any `read:*` |
 | `…:{ledger}:history` | Sink | an import principal's past claim, release, edit and status events for one item; history only | `write:{ledger}`, and enrolled as `ledger:Importer` |
 | `urn:iki:ledger:ledgers` | Source | which ledgers exist | any `read:*` |
 | `urn:iki:ledger:policy:{name}` | Source · Exists | what a policy weighs | any `read:*` |
@@ -287,6 +291,102 @@ and so do the answers of `append`, `comment`, `close` and `link` — see "The JS
 below. `count` is the exception: a number is not a graph, so it serves `text/plain` (the bare
 number, which pipes) and `application/json`, and no Turtle. An `as=` this module cannot
 answer in is **refused**, never substituted.
+
+## A close condition: what done requires
+
+Some work is done only when several parties have each done their part: a change lands in a
+shared library, each repository that depends on it moves its pin and reports its own CI run,
+and only then is the change done. An item can say so itself (ledger #4825; the design is
+`docs/design/close-condition.md`), and `close reason=done` checks it inside its own update,
+refusing with `Conflict` and writing nothing while it does not hold.
+
+> ⚠ **The ledger checks who acknowledged and the FORM of the evidence, never what the evidence
+> says.** An evidence kind is an IRI pattern: a merge commit cannot be told from any other
+> commit by its IRI, and a CI run's IRI does not say the run was green. That it passed is what
+> the party asserts, and the verified committer is who is accountable for it. A host that needs
+> the run to have passed checks it before the party closes or acknowledges.
+
+> ⚠ **Upgrade every host that writes a ledger before declaring the first condition there.** A
+> host on an older release ignores the condition and closes over it; the doctor's
+> `condition-closed-unmet` lists what closed that way.
+
+A host registers the evidence kinds a condition may name, as it registers policies. The crate
+offers three and registers none by default:
+
+```rust,ignore
+use ikigai_ledger::{condition::shipped_evidence_kinds, space_with, SpaceConfig};
+let space = space_with(SpaceConfig::default().evidence_kinds(shipped_evidence_kinds()));
+// At boot, before serving: refuse a store that holds a ledger named `acknowledgment`.
+ikigai_ledger::condition::preflight(&kernel).await?;
+```
+
+The release case. `#12` changes the contract; `#14`, `#15` and `#16` move each dependent
+repository's pin, each a `parent`-child of `#12` labeled `pin-move`; and the library's owner
+signs off. The dispatcher who files `#12` declares, under `write:{ledger}`:
+
+```text
+$ sink urn:iki:ledger:item:12:condition <<'EOF'
+@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+[] a ledger:Condition ;
+   ledger:requires [ rdfs:label "each dependent repository moves its pin" ;
+                     ledger:partyLink ledger:parent ; ledger:partyLabel "pin-move" ;
+                     ledger:minParties 3 ;
+                     ledger:evidenceKind kind:github-pull, kind:github-actions-run ] ,
+                   [ rdfs:label "the library's owner signs off" ;
+                     ledger:partyPrincipal <urn:iki:host:gonk:client:owner> ] .
+EOF
+declared a close condition on #12 with 2 requirements (urn:iki:ledger:default:item:…:condition:close:…); a host older than 0.27.6 writing this ledger will close it without checking
+```
+
+Each pin move's dispatcher closes its item with its evidence, as it already does; that close is
+the party's part. The owner acknowledges under the comment grant, and only the principal the
+requirement lists counts:
+
+```text
+$ sink urn:iki:ledger:acknowledgment item=12 requirement=2 evidence=https://github.com/acme/lib/pull/88 <<< "Signed off for the 2.0 contract."
+acknowledged #12 for "the library's owner signs off" as urn:iki:host:gonk:client:owner: nothing more is needed from this party
+$ source urn:iki:ledger:item:12:condition
+#12: close condition not met; 1 of 2 requirements met. No ready condition.
+requirement 1, each dependent repository moves its pin: not met; 1 of 3 parties done.
+  #14 Move web's pin: done, with a pull request and a CI run.
+  #15 Move cli's pin: open.
+  #16 Move docs' pin: closed done, but without a CI run.
+requirement 2, the library's owner signs off: met; 1 of 1 party done.
+  urn:iki:host:gonk:client:owner: acknowledged at 2026-12-06T18:20:00.000Z.
+$ sink urn:iki:ledger:close item=12
+#12 was not closed: its close condition is not met. Each dependent repository moves its pin: #15 is open; #16 is closed done without a CI run. Nothing was written. Read urn:iki:ledger:item:12:condition for what is missing, or send the close again with override= and the reason.
+```
+
+- **Only `done` is governed.** `wontfix`, `duplicate`, `superseded` and `audit-no-change` close as
+  before. A close of an item already closed joins its evidence and checks nothing.
+- **`override=<reason>`** closes over an unmet condition under the close grant and records, on
+  the status event, `ledger:overrodeCondition`, `ledger:overrideReason` and one
+  `ledger:overrodeMissing` per party still missing. It is refused when the condition holds, when
+  the reason is empty, and when the condition says `ledger:overridable false`.
+- **Withdrawing**: `sink …:acknowledgment item=12 withdraw=<acknowledgment IRI>`, by its maker
+  only. Declaring again mints new requirement IRIs, so older acknowledgments stop counting and
+  stay as comments.
+- **A party in another ledger counts as missing** in this release (`… is in the ledger cli; its
+  close evidence is not mirrored here`): only a mirror of it is in this ledger.
+- **The check** is one published SPARQL template, `src/condition/missing.rq`: run
+  `src/condition/lists.rq` for the item first, fill `$GRAPH`, `$ITEM`, `$KINDS` and each list,
+  and run it through `urn:iki:store:graph-select` to audit the ledger's answer. The lists keep a
+  close's check in proportion to its item and its parties: measured, 18 quads plus 10 for each
+  item party of the store's copy bound (250,000 quads by default). But the check also lists the
+  parties in its own text, about 934 bytes each, and a checked close holds the store's write
+  for longer than in proportion to its parties (0.1 s to 0.4 s at 100, 0.6 s to 1.6 s at 200, 4 s to 6 s at 600, 7 s to 19 s
+  from 1,000). So the ledger bounds the check at 128 KiB by default: **a condition checks up to 120
+  parties** (measured in a release build, `tests/close_condition_query_bound.rs`; a close at 120
+  holds the write about half a second). `SpaceConfig::condition_query_bytes` raises it up to
+  the store's own limit of 1 MiB, about 1,100 parties, or lowers it. ⚠ Past about 1,000 parties a raised bound meets the store's own query time
+  budget (5 s): the read of the check can be refused as the store's `OverBudget`, in the store's
+  words; an acknowledgment, which reads before it writes, then wrote nothing, while `met` and
+  the close landed (measured). Keep the default unless the store's budget is raised too. Past the bound the ledger answers
+  in its own words, with nothing written: the item's detail says `close condition: cannot be
+  checked, because …`, and the condition's faces, `met`, an acknowledgment and the close are
+  refused, naming the bound in bytes. The ready condition (`when=ready`) is not in this release and is refused.
 
 ## Ledgers: a name, not a tag and not an argument
 

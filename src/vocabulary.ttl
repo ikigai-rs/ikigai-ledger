@@ -44,8 +44,8 @@
 
 <https://ikigai-rs.dev/ns/ledger> a owl:Ontology ;
     rdfs:label "ikigai-ledger" ;
-    rdfs:comment "The work ledger's terms: items, comments, labels, links, claims, and the events that say who claimed, released, handed back and edited each item. 0.15.0 adds ledger:ClaimEvent, ledger:ReleaseEvent, ledger:EditEvent, ledger:takeoverFrom, ledger:releaseReason, ledger:handedBackBy and ledger:editKind, drops rdfs:domain from ledger:claimedBy, ledger:claimedAt, ledger:claimKind and ledger:claimPrincipal (an event carries them too), and lets ledger:closedAtSource say import (ledger #2819). It also adds ledger:AliasScheme, ledger:Alias, ledger:schemeName, ledger:schemeOwner, ledger:aliasScheme, ledger:aliasValue and ledger:aliasOf: an item resolvable by an external id, in a scheme one principal owns (ledger #2828). And 0.17.0 adds ledger:Link, ledger:Mirror, ledger:linkType, ledger:linkTarget, ledger:mirrorOf, ledger:subjectOpen, ledger:linkPresent and ledger:mirrorVersion: typed links across ledgers (ledger #2829). And 0.18.0 adds ledger:stateFrom, ledger:stateTo, ledger:editLabel, ledger:editTarget, ledger:editLinkType and ledger:editField: an edit event names what it changed (ledger #2841); ledger:evidence: what closed an item, on that close's StatusEvent, beside its ledger:closedReason, which therefore drops its rdfs:domain (ledger #2842); ledger:eventKey: an imported event's id at its source, on claim, release, edit and status events an import principal records with claimed dates, which change nothing on the item (ledger #2843); ledger:movesTo: the moves a lifecycle allows from each state, which the state Sink enforces when any are declared (ledger #2863); ledger:lifecycleVersion: the version of the lifecycle a state event was checked against, read from the document (ledger #2864); ledger:claimedModified: the dcterms:modified an import principal last claimed, which the claim holds while dcterms:modified equals (ledger #2932). And 0.20.0 adds ledger:claimEpoch: a claim's fencing epoch, raised by every grant and takeover and never lowered, which a holder's write may name to be refused once its claim is no longer current (ledger #3205). And 0.22.0 adds ledger:SessionSummary, ledger:SessionSummaryShape and the summary's properties (ledger:sessionId, ledger:sessionItem, ledger:handBackEvent, ledger:machineName, ledger:harness, ledger:model, ledger:exitStatus, ledger:wallClockMs, ledger:turns, ledger:toolCalls, ledger:inputTokens, ledger:cachedInputTokens, ledger:cacheCreationTokens, ledger:outputTokens): the raw, content-free facts of an agent run, recorded on its hand-back (ledger #3022). And ledger:sessionItemNumber: a summary's item number, written by the ledger, since summaries live in a graph of their own that holds no item (ledger #3661). And 0.23.0 adds ledger:LapseEvent, ledger:lapsedAt and ledger:lapsedEpoch: a lease that ran out on an item still in progress, recorded once in its history (ledger #3709); and ledger:DispatchNote, ledger:noteTo, ledger:noteHolder, ledger:noteEpoch, ledger:noteGrant and ledger:acks: a note from the dispatcher to a claim's holder at its epoch, and the holder's acknowledgment (ledger #3718). And 0.26.4 adds ledger:WaitPlace, ledger:waitsOn, ledger:waiter, ledger:waiterPrincipal, ledger:askedAt, ledger:waitSeq, ledger:waitExpires, ledger:waitPoll, ledger:offeredTo, ledger:offerExpires and ledger:offerAfterEpoch: a fair claim queue, whose head is offered a released item, and ledger:overrodeOffer: the place whose offer a dispatcher's claim passed (ledger #4455)." ;
-    owl:versionInfo "0.27.5" .
+    rdfs:comment "The work ledger's terms: items, comments, labels, links, claims, and the events that say who claimed, released, handed back and edited each item. 0.15.0 adds ledger:ClaimEvent, ledger:ReleaseEvent, ledger:EditEvent, ledger:takeoverFrom, ledger:releaseReason, ledger:handedBackBy and ledger:editKind, drops rdfs:domain from ledger:claimedBy, ledger:claimedAt, ledger:claimKind and ledger:claimPrincipal (an event carries them too), and lets ledger:closedAtSource say import (ledger #2819). It also adds ledger:AliasScheme, ledger:Alias, ledger:schemeName, ledger:schemeOwner, ledger:aliasScheme, ledger:aliasValue and ledger:aliasOf: an item resolvable by an external id, in a scheme one principal owns (ledger #2828). And 0.17.0 adds ledger:Link, ledger:Mirror, ledger:linkType, ledger:linkTarget, ledger:mirrorOf, ledger:subjectOpen, ledger:linkPresent and ledger:mirrorVersion: typed links across ledgers (ledger #2829). And 0.18.0 adds ledger:stateFrom, ledger:stateTo, ledger:editLabel, ledger:editTarget, ledger:editLinkType and ledger:editField: an edit event names what it changed (ledger #2841); ledger:evidence: what closed an item, on that close's StatusEvent, beside its ledger:closedReason, which therefore drops its rdfs:domain (ledger #2842); ledger:eventKey: an imported event's id at its source, on claim, release, edit and status events an import principal records with claimed dates, which change nothing on the item (ledger #2843); ledger:movesTo: the moves a lifecycle allows from each state, which the state Sink enforces when any are declared (ledger #2863); ledger:lifecycleVersion: the version of the lifecycle a state event was checked against, read from the document (ledger #2864); ledger:claimedModified: the dcterms:modified an import principal last claimed, which the claim holds while dcterms:modified equals (ledger #2932). And 0.20.0 adds ledger:claimEpoch: a claim's fencing epoch, raised by every grant and takeover and never lowered, which a holder's write may name to be refused once its claim is no longer current (ledger #3205). And 0.22.0 adds ledger:SessionSummary, ledger:SessionSummaryShape and the summary's properties (ledger:sessionId, ledger:sessionItem, ledger:handBackEvent, ledger:machineName, ledger:harness, ledger:model, ledger:exitStatus, ledger:wallClockMs, ledger:turns, ledger:toolCalls, ledger:inputTokens, ledger:cachedInputTokens, ledger:cacheCreationTokens, ledger:outputTokens): the raw, content-free facts of an agent run, recorded on its hand-back (ledger #3022). And ledger:sessionItemNumber: a summary's item number, written by the ledger, since summaries live in a graph of their own that holds no item (ledger #3661). And 0.23.0 adds ledger:LapseEvent, ledger:lapsedAt and ledger:lapsedEpoch: a lease that ran out on an item still in progress, recorded once in its history (ledger #3709); and ledger:DispatchNote, ledger:noteTo, ledger:noteHolder, ledger:noteEpoch, ledger:noteGrant and ledger:acks: a note from the dispatcher to a claim's holder at its epoch, and the holder's acknowledgment (ledger #3718). And 0.26.4 adds ledger:WaitPlace, ledger:waitsOn, ledger:waiter, ledger:waiterPrincipal, ledger:askedAt, ledger:waitSeq, ledger:waitExpires, ledger:waitPoll, ledger:offeredTo, ledger:offerExpires and ledger:offerAfterEpoch: a fair claim queue, whose head is offered a released item, and ledger:overrodeOffer: the place whose offer a dispatcher's claim passed (ledger #4455). And 0.27.6 adds a declared close condition (ledger #4825): ledger:Condition, ledger:closeWhen, ledger:readyWhen (reserved, not written yet), ledger:Requirement, ledger:requires, ledger:partyLink, ledger:partyLabel, ledger:partyPrincipal, ledger:evidenceKind, ledger:minParties, ledger:overridable, ledger:Acknowledgment, ledger:acknowledges, ledger:withdraws, ledger:EvidenceKind, ledger:iriPattern, ledger:overrodeCondition, ledger:overrideReason, ledger:overrodeMissing, ledger:Missing, ledger:requirement, ledger:party, ledger:why, ledger:conditionHeld (transient, never stored), ledger:ConditionShape, ledger:RequirementShape, ledger:PartyLinkShape, ledger:PartyLabelShape and ledger:MinPartiesShape; ledger:editKind gains condition and uncondition, and ledger:evidence may hang on an acknowledgment." ;
+    owl:versionInfo "0.27.6" .
 
 # ═══════════════════════════════════════════════════════════════════════════
 # The spine
@@ -689,7 +689,7 @@ ledger:StatusEvent a rdfs:Class ;
 
 ledger:evidence a rdf:Property ;
     rdfs:label "evidence" ;
-    rdfs:comment "What closed an item, on that close's StatusEvent, written in the same update as the close and kept there across a reopen (ledger #2842). Repeatable. Its role is read from where it hangs and the target's kind: a commit on a done close is the fix, an item on a duplicate or superseded close is its target, a test is the proof. An item was resolved when the close was made; any other IRI is stored as given and never fetched. History, not an edge: a delete of the item it names leaves it, as it leaves ledger:editTarget." .
+    rdfs:comment "On a close's StatusEvent or on a ledger:Acknowledgment (since 0.27.6). What closed an item, on that close's StatusEvent, written in the same update as the close and kept there across a reopen (ledger #2842). Repeatable. Its role is read from where it hangs and the target's kind: a commit on a done close is the fix, an item on a duplicate or superseded close is its target, a test is the proof. An item was resolved when the close was made; any other IRI is stored as given and never fetched. History, not an edge: a delete of the item it names leaves it, as it leaves ledger:editTarget." .
 
 # ---- attribution events (ledger #2819) ---------------------------------------
 # A claim is current state, retracted by its release; these record who claimed,
@@ -785,7 +785,7 @@ ledger:acks a rdf:Property ;
 ledger:editKind a rdf:Property ;
     rdfs:range xsd:string ;
     rdfs:label "edit kind" ;
-    rdfs:comment "Which edit a ledger:EditEvent records, as a literal: label, unlabel, link, unlink, defer, resume, about, unabout, edit (an item's title, body, priority, revision or about) or state (a lifecycle transition)." .
+    rdfs:comment "Which edit a ledger:EditEvent records, as a literal: label, unlabel, link, unlink, defer, resume, about, unabout, edit (an item's title, body, priority, revision or about), state (a lifecycle transition), condition (a close condition declared or declared again) or uncondition (a close condition removed)." .
 # What an edit changed (ledger #2841): each is written by the update that makes the change, only
 # when it changes something, so a write that changed nothing has an event that names no object.
 
@@ -1090,3 +1090,171 @@ ledger:SessionSummaryShape a sh:NodeShape ;
     sh:property [ sh:path ledger:cachedInputTokens ; sh:datatype xsd:integer ; sh:maxCount 1 ; sh:minInclusive 0 ] ;
     sh:property [ sh:path ledger:cacheCreationTokens ; sh:datatype xsd:integer ; sh:maxCount 1 ; sh:minInclusive 0 ] ;
     sh:property [ sh:path ledger:outputTokens ; sh:datatype xsd:integer ; sh:maxCount 1 ; sh:minInclusive 0 ] .
+
+# ---- a declared close condition (ledger #4825) --------------------------------
+# docs/design/close-condition.md, step 1. A condition is a conjunction of requirements; each
+# names a party set and the evidence kinds each party's part must carry. close reason=done
+# checks it inside its own update and fails closed. The ledger checks who acknowledged and the
+# FORM of the evidence (its IRI), never what the evidence says.
+
+ledger:Condition a rdfs:Class ;
+    rdfs:label "Condition" ;
+    rdfs:comment "A declared condition on one item, written through urn:iki:ledger:{ledger}:item:{id}:condition under the write grant. Skolemized as {item}:condition:close:{id}; it carries ledger:onItem, so delete, archive and purge take it with the item. Declaring again replaces it in one update, with new requirement IRIs." .
+
+ledger:closeWhen a rdf:Property ;
+    rdfs:range ledger:Condition ;
+    rdfs:label "close when" ;
+    rdfs:comment "From an item to its close condition, at most one. close reason=done refuses, with Conflict and nothing written, while the condition does not hold, unless the closer sends override= with a reason and the condition is ledger:overridable. Only reason done is governed." .
+
+ledger:readyWhen a rdf:Property ;
+    rdfs:range ledger:Condition ;
+    rdfs:label "ready when" ;
+    rdfs:comment "Reserved for the ready condition (step 2 of the design): an item is not offered by next until it holds. Not written by this release, which refuses when=ready." .
+
+ledger:Requirement a rdfs:Class ;
+    rdfs:label "Requirement" ;
+    rdfs:comment "One part of a condition, skolemized as {condition}:requirement:{n}, so its IRI changes whenever the condition is declared again. Holds when its party set is at least ledger:minParties large and every party has done its part with every ledger:evidenceKind. It carries ledger:onItem, so it goes with its item." .
+
+ledger:requires a rdf:Property ;
+    rdfs:domain ledger:Condition ;
+    rdfs:range ledger:Requirement ;
+    rdfs:label "requires" ;
+    rdfs:comment "From a condition to each requirement. Repeatable; every requirement must hold." .
+
+ledger:partyLink a rdf:Property ;
+    rdfs:domain ledger:Requirement ;
+    rdfs:label "party link" ;
+    rdfs:comment "The requirement's parties are the items linked to the condition's item by this link: ledger:parent (its children), ledger:related (either direction) or ledger:blocks (the items that block it). Read when the condition is checked, so an item linked later joins. A party in another ledger counts as missing in this release, since this ledger holds only a mirror of it. An item party's part is its standing close: closed done, with evidence of every kind." .
+
+ledger:partyLabel a rdf:Property ;
+    rdfs:domain ledger:Requirement ;
+    rdfs:range xsd:string ;
+    rdfs:label "party label" ;
+    rdfs:comment "Optional, at most one, only beside ledger:partyLink: only linked items holding this label are parties." .
+
+ledger:partyPrincipal a rdf:Property ;
+    rdfs:domain ledger:Requirement ;
+    rdfs:label "party principal" ;
+    rdfs:comment "A principal party, by the IRI a capability carries as its principal. Repeatable; never beside ledger:partyLink. Each must acknowledge through urn:iki:ledger:{ledger}:acknowledgment, which counts for the verified committer only." .
+
+ledger:evidenceKind a rdf:Property ;
+    rdfs:domain ledger:Requirement ;
+    rdfs:range ledger:EvidenceKind ;
+    rdfs:label "evidence kind" ;
+    rdfs:comment "Repeatable, possibly none: every party's part must carry evidence of every kind listed, as urn:iki:ledger:evidence-kind:name:{name}. A kind this host does not register is refused at declaration, and a condition naming one fails closed." .
+
+ledger:minParties a rdf:Property ;
+    rdfs:domain ledger:Requirement ;
+    rdfs:range xsd:integer ;
+    rdfs:label "minimum parties" ;
+    rdfs:comment "Optional, a positive integer, default 1, only beside ledger:partyLink: a requirement whose party set is smaller does not hold, so a set emptied by removing links never holds vacuously." .
+
+ledger:overridable a rdf:Property ;
+    rdfs:domain ledger:Condition ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "overridable" ;
+    rdfs:comment "Optional, default true. False forbids a close that overrides this condition: the only ways out are the missing parts, or removing or declaring again the condition under the write grant." .
+
+ledger:Acknowledgment a rdfs:Class ;
+    rdfs:subClassOf ledger:Comment ;
+    rdfs:label "Acknowledgment" ;
+    rdfs:comment "A principal party's part, a comment on the condition's item written with both types through urn:iki:ledger:{ledger}:acknowledgment under the comment grant. It counts for its ledger:committer and nobody else, and only for a principal the requirement lists. Append-only; taken back by a ledger:withdraws comment from its maker." .
+
+ledger:acknowledges a rdf:Property ;
+    rdfs:domain ledger:Acknowledgment ;
+    rdfs:range ledger:Requirement ;
+    rdfs:label "acknowledges requirement" ;
+    rdfs:comment "The requirement an acknowledgment is for. Acknowledgments of a replaced declaration stop counting and stay as comments." .
+
+ledger:withdraws a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:range ledger:Acknowledgment ;
+    rdfs:label "withdraws" ;
+    rdfs:comment "From a plain comment to an acknowledgment its committer made, taking it back. It takes effect only when the two committers are the same principal." .
+
+ledger:EvidenceKind a rdfs:Class ;
+    rdfs:label "Evidence kind" ;
+    rdfs:comment "A host-registered kind of evidence, served at urn:iki:ledger:evidence-kind:name:{name}: an rdfs:label in words and a ledger:iriPattern. Host configuration, never in a ledger's graph. The crate offers github-pull, github-commit and github-actions-run for a host to register." .
+
+ledger:iriPattern a rdf:Property ;
+    rdfs:domain ledger:EvidenceKind ;
+    rdfs:range xsd:string ;
+    rdfs:label "IRI pattern" ;
+    rdfs:comment "An XPath regular expression (SPARQL REGEX) an evidence IRI of the kind matches. Only the form is checked: a CI run's IRI does not say that the run passed." .
+
+ledger:overrodeCondition a rdf:Property ;
+    rdfs:domain ledger:StatusEvent ;
+    rdfs:range ledger:Condition ;
+    rdfs:label "overrode condition" ;
+    rdfs:comment "On a close's status event: the close condition it overrode, with override=. A write shape with sh:closed on ledger:StatusEvent must list this term, ledger:overrideReason and ledger:overrodeMissing in sh:ignoredProperties." .
+
+ledger:overrideReason a rdf:Property ;
+    rdfs:domain ledger:StatusEvent ;
+    rdfs:range xsd:string ;
+    rdfs:label "override reason" ;
+    rdfs:comment "On a close's status event: the closer's reason for closing over an unmet condition, in words." .
+
+ledger:overrodeMissing a rdf:Property ;
+    rdfs:domain ledger:StatusEvent ;
+    rdfs:label "overrode missing party" ;
+    rdfs:comment "On a close's status event: each party the condition still missed when the override closed it, as an item IRI or a principal IRI. Repeatable." .
+
+ledger:Missing a rdfs:Class ;
+    rdfs:label "Missing" ;
+    rdfs:comment "On the Turtle face of urn:iki:ledger:{ledger}:item:{id}:condition only, never stored: one row of the missing query, skolemized as {condition}:missing:{n}, with ledger:requirement, ledger:why and, when they apply, ledger:party and ledger:evidenceKind." .
+
+ledger:requirement a rdf:Property ;
+    rdfs:domain ledger:Missing ;
+    rdfs:range ledger:Requirement ;
+    rdfs:label "requirement" ;
+    rdfs:comment "The requirement a ledger:Missing row is about." .
+
+ledger:party a rdf:Property ;
+    rdfs:domain ledger:Missing ;
+    rdfs:label "party" ;
+    rdfs:comment "The party a ledger:Missing row is about: an item or a principal." .
+
+ledger:why a rdf:Property ;
+    rdfs:domain ledger:Missing ;
+    rdfs:range xsd:string ;
+    rdfs:label "why" ;
+    rdfs:comment "What is missing, in words: too few parties, open, closed, not done, evidence missing, in another ledger, or not acknowledged." .
+
+ledger:conditionHeld a rdf:Property ;
+    rdfs:label "condition held" ;
+    rdfs:comment "Transient: written by the first operation of a close's update when the item's close condition holds, required by every later operation and removed by the last, all in one store transaction. No reader ever sees it; it is defined so that every term the ledger writes is." .
+
+ledger:ConditionShape a sh:NodeShape ;
+    rdfs:label "Condition shape" ;
+    rdfs:comment "The declaration's published contract: one or more requirements, ledger:overridable at most one boolean. The ledger checks the same rules in Rust before anything is written, and a test holds the two to agreement over one corpus. Two rules need the host and are the ledger's alone: a kind must be registered, and a principal party must be a principal's IRI. A third cannot be said in the SHACL subset this ledger builds against, which has no sh:or: a requirement needs one of ledger:partyLink and ledger:partyPrincipal; the ledger refuses one with neither." ;
+    sh:targetClass ledger:Condition ;
+    sh:property [ sh:path ledger:requires ; sh:minCount 1 ; sh:nodeKind sh:BlankNodeOrIRI ; sh:node ledger:RequirementShape ] ;
+    sh:property [ sh:path ledger:overridable ; sh:maxCount 1 ; sh:datatype xsd:boolean ] .
+
+ledger:RequirementShape a sh:NodeShape ;
+    rdfs:label "Requirement shape" ;
+    rdfs:comment "One requirement of a declaration, reached from ledger:ConditionShape." ;
+    sh:property [ sh:path rdfs:label ; sh:minCount 1 ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "\\S" ] ;
+    sh:property [ sh:path ledger:partyLink ; sh:maxCount 1 ; sh:in ( ledger:parent ledger:related ledger:blocks ) ] ;
+    sh:property [ sh:path ledger:partyPrincipal ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path ledger:partyLabel ; sh:maxCount 1 ; sh:datatype xsd:string ; sh:pattern "^[A-Za-z0-9._:-]+$" ] ;
+    sh:property [ sh:path ledger:minParties ; sh:maxCount 1 ; sh:datatype xsd:integer ; sh:minInclusive 1 ] ;
+    sh:property [ sh:path ledger:evidenceKind ; sh:nodeKind sh:IRI ] .
+
+ledger:PartyLinkShape a sh:NodeShape ;
+    rdfs:label "Party link shape" ;
+    rdfs:comment "A requirement with ledger:partyLink has no ledger:partyPrincipal." ;
+    sh:targetSubjectsOf ledger:partyLink ;
+    sh:property [ sh:path ledger:partyPrincipal ; sh:maxCount 0 ] .
+
+ledger:PartyLabelShape a sh:NodeShape ;
+    rdfs:label "Party label shape" ;
+    rdfs:comment "ledger:partyLabel only beside ledger:partyLink." ;
+    sh:targetSubjectsOf ledger:partyLabel ;
+    sh:property [ sh:path ledger:partyLink ; sh:minCount 1 ] .
+
+ledger:MinPartiesShape a sh:NodeShape ;
+    rdfs:label "Minimum parties shape" ;
+    rdfs:comment "ledger:minParties only beside ledger:partyLink: every listed principal is needed." ;
+    sh:targetSubjectsOf ledger:minParties ;
+    sh:property [ sh:path ledger:partyLink ; sh:minCount 1 ] .

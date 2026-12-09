@@ -165,6 +165,7 @@ fn event(iri: String, node: &Node, at: Option<u64>, revision: Option<u64>) -> js
         }),
         evidence: node.all(v::EVIDENCE),
         caused_by: node.all(v::CAUSED_BY),
+        override_reason: node.one(v::OVERRIDE_REASON),
         epoch: node
             .one(v::LAPSED_EPOCH)
             .and_then(|epoch| epoch.parse().ok()),
@@ -204,6 +205,9 @@ fn closed(event: &json::HistoryEvent) -> String {
     }
     if !event.caused_by.is_empty() {
         said.push_str(&format!(", caused by {}", event.caused_by.join(" ")));
+    }
+    if let Some(reason) = &event.override_reason {
+        said.push_str(&format!(", overriding its close condition: {reason}"));
     }
     said
 }

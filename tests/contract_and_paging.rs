@@ -31,6 +31,7 @@ fn concrete(pattern: &str) -> String {
         .replace("{name}", "leverage")
         .replace("{value}", "filed")
         .replace("{holder}", "none")
+        .replace("{use}", "close")
 }
 
 /// Every `urn:iki:ledger:` IRI a summary names, up to the closing backtick or whitespace.
