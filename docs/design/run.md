@@ -75,7 +75,7 @@ collides with the other. The existing families stay as they are (`item:{id}`, `w
 | set | name | kind | how |
 |---|---|---|---|
 | every run in the ledger | `urn:iki:ledger:{ledger}:run` | composition | SPARQL over `ledger:Run`, newest first, paged like `sessions`. Source; Sink creates one |
-| one run | `…:run:id:{id}` | **atom** + composition | stored: the definition below. Composed onto it: member counts, agents holding now against the limit, and the ledger's halt, if one is set |
+| one run | `…:run:id:{id}` | **atom** + composition | stored: the definition below. Composed onto it: member counts, agents holding now against the limit, and the ledger's halt, if one is set, and for a draining run what the halt stops (see "Draining") |
 | a run's state | `…:run:id:{id}:state` | **atom** | `planned` → `running` → `draining` → `ended`. A compare-and-set move, as an item's `state` is |
 | a run's members | `…:run:id:{id}:item` | **atom** (membership) + alias | Sink joins (`item=12`), Delete leaves. Source is an alias of `items run={id}` |
 | the runs an item is in | `…:run:item:{n}` | composition | every membership of that item, past and current, with its interval |
@@ -162,10 +162,26 @@ A run's state is **enforced only where it must be**: in the claim guard, and onl
   the move says `force=true` (dispatcher grant). Then held members leave the run still held, and
   the run's score shows them as left while held.
 - **The ledger halt** (a separate item) is the ledger-wide stop. It is a ledger-level fact
-  checked in the same claim guard, refusing every first claim in the ledger. The two compose
-  and do not depend on each other:
+  checked in the same claim guard. **A halt refuses everything that grants a new claim, and
+  nothing else.** While a ledger is halted these are refused, each naming the halt: a first
+  claim; a takeover (it grants a new epoch); a claim under the dispatcher's override; a join
+  that would claim at once. These still work: a renewal, a release, a hand-back, a fenced
+  write, and a move of a run's state. So `ended` with `force=true` works under a halt, and the
+  "stop at once" order below relies on that. A run's drain does **not** change: it still
+  refuses first claims of its own members only. The two compose and do not depend on each
+  other:
   - A halt does not change any run's stored state. `run:id:{id}` *composes* it: `running, but
     the ledger is halted since …`, and `next run=` gives the halt's reason first.
+  - While the ledger is halted, a member of a draining run whose lease lapses cannot be taken
+    over until the halt is cleared, and the dispatcher's override does not pass the halt
+    either. The drain's own allowances (takeover of a held member, and the override recorded
+    as `ledger:overrodeRun`) apply only when the ledger is not halted.
+  - When both apply to one claim, the refusal given is the halt's, first, as `next run=`
+    already gives the halt's reason first. After the halt is cleared, the drain's refusal (or
+    its allowance) is what is left.
+  - For a draining run with held members under a halt, `run:id:{id}` composes: `draining since
+    …, and the ledger is halted since …: 3 held members cannot be taken over if their leases
+    lapse until the halt is cleared`. It states the count and the remedy, never only a symbol.
   - Draining a run is the orderly stop of one run. A halt is the stop of everything, at once.
     To shut down in order: drain each run to `held: 0`, end it (so each score has its end), and
     then halt the ledger if nothing else may start. To stop at once: halt, then end each run with
@@ -236,6 +252,53 @@ session summaries of members (`ledger:sessionItem`) recorded inside their interv
 names items by number only, never by title, as `sessions` does. It has no cost field. The ledger
 does not price tokens, and pricing stays with gonk, which knows the plan.
 
+### Once a run has ended, its score does not change
+
+**Promise: once a run is `ended`, its score never changes, and nothing is stored to make that
+true.** At `ended` every interval is closed (see "Joining and leaving"), and every figure reads
+only events inside an interval, so a write dated after the end has nowhere to land. Each kind
+of write that can still happen, against a former member:
+
+| write after `ended` | why it cannot move the score |
+|---|---|
+| a comment, a label | outside every interval; no figure reads a comment or label outside one |
+| a claim, a re-dispatch | a `ClaimEvent` after `leftAt` is outside the interval, so it is not a first claim, not a re-dispatch and not a "who worked it" |
+| a hand-back, a reject | a hand-back comment or a `ledger:rejects` after `leftAt` is outside the interval, so no count and no duration reads it |
+| a close | the close `StatusEvent` is after `leftAt`, so the item has no close inside the interval and keeps the same "not closed" figure |
+| a member held when the run was ended with `force=true`, handed back later | the score already shows it as left while held; the later hand-back is outside the interval and changes nothing |
+
+Four writes are **exceptions**, and each is named, not hidden:
+
+- **A former member deleted or purged.** This removes the item's memberships, events and wait
+  places together (see "What is stored"), so the figures that counted that item stop counting
+  it. This **does** change an ended run's score. It is the one exception for an ordinary
+  caller: the membership record is not kept, because keeping a node under a purged item would
+  keep the purged item's history, and a purge exists to remove it. The score answer's `members`
+  figure drops by one, and nothing else says why, which is the record of a purge today.
+- **An import principal that records an event dated in the past, inside a closed interval.**
+  This write is **refused** for an item that is a former member of an ended run, as a
+  `Conflict` that names the run and its end. It is not excluded from the score, because an
+  excluded event would sit in the history and be absent from a figure, and the two would
+  disagree. The cost is one clause on the import path only, not on the claim guard. Imports that
+  reach the same item through a store-level load are the next exception.
+- **A store-level load or restore.** It replaces or adds history without going through the
+  guards, so it can change any score, ended or not. It is named as an exception and is the same
+  reach as `LOAD_THREAD` now.
+- **A raw SPARQL update under `UPDATE_THREAD`.** It bypasses the ledger's guards the same way
+  and is excluded for the same reason.
+
+**Usage is not covered by the promise.** `run:id:{id}:usage` reads session summaries, which are
+sent after a hand-back and so can arrive after the run has ended. A summary for a hand-back
+inside an interval is inside the interval, so it counts, and it can be recorded later. The
+promise would be true only if usage were stored at `ended`, and it is not. Usage's answer
+says `as of` its newest summary and never says it is final.
+
+**What a reader gets for caching.** An ended run's score may be served with a validator that
+never changes: it depends on the run's end revision, and it declares no golden thread for the
+ledger's graph, only the threads of the exceptions above (a delete or purge of a member, a
+load, and an update). Ordinary writes to the ledger no longer cut it, so the dashboard's poll
+for an ended run answers `304` for as long as the run exists.
+
 ## Capabilities
 
 | action | grant |
@@ -274,15 +337,21 @@ A **Runs** tab, beside Ledgers and Agents. It follows the rules those tabs follo
 it costs nothing until it is shown, it polls every 30 s with `If-None-Match`, and it is read
 under the viewer's capability, so a ledger the viewer may not read is absent.
 
-- `/dashboard/runs`, `urn:iki:gonk:page:dashboard:runs`: one table per ledger with a row per
+- `/dashboard/run`, `urn:iki:gonk:page:dashboard:run`: one table per ledger with a row per
   run that is not ended, plus the last five ended. The columns: name, state in words (with the
-  halt, if any), started by and when, members (closed of total), held now against `maxAgents`,
+  halt, if any, and for a draining run under a halt, that its held members cannot be taken over
+  until the halt is cleared), started by and when, members (closed of total), held now against `maxAgents`,
   stalled, awaiting the dispatcher, and the p50 time to first claim and to close.
-- `/dashboard/run/{ledger}/{id}`, `urn:iki:gonk:page:dashboard:run:{ledger}:{id}`: one run.
+- `/dashboard/run/ledger/{ledger}/id/{id}`,
+  `urn:iki:gonk:page:dashboard:run:ledger:{ledger}:id:{id}`: one run.
   The score table, with each number a link to `/sparql` running its `question` (as the Agents
   tab links now). Who worked it, per holder after `gonk.holder.alias`. Waiting and stalled
   members, each a link to its item. Usage against `tokenBudget`, and a cost only if gonk's
   configuration prices the model. "Refusals: not recorded" shown as text, never as a zero.
+- These two pages are singular, type first, and partitioned by named keys, in the path and in
+  the page's name alike. The Ledgers and Agents tabs' older names do not follow that rule, and
+  they are not renamed here. The tab's visible label stays "Runs", because it is text a person
+  reads and not a name.
 - The forms already go through `/act`, which builds targets from the ledger's naming: drain,
   end (with `force`), join and leave are ordinary Sinks on the ledger's resources, and the
   ledger's checks decide.
@@ -308,12 +377,20 @@ Each test is named for what it shows, as the existing suite is.
   nothing; renewal, release, hand-back, close and takeover still work; the dispatcher's
   override claims and records `overrodeRun`; non-members are not affected; `next run=` excludes
   with `run-draining`; the queue's offer and the drain compose (an offer to a member of a
-  draining run is not made).
+  draining run is not made). Under a halt, a takeover of a draining run's lapsed member is
+  refused naming the halt, and so is the dispatcher's override; after the halt is cleared both
+  work as the drain allows; a state move to `ended` with `force=true` works while halted.
 - `run_score.rs`: a scripted run on a hand-moved clock, whose every figure equals the one
   computed by hand in the test; events before a join and after a leave are not counted; an item
   in two runs one after another splits its events between them; re-dispatch counts a claim
   after a reject and nothing else; the answer is the same at two clock readings with no write
-  between them, and changes after one; refusals are reported as not recorded.
+  between them, and changes after one; refusals are reported as not recorded. After `ended`, each write in the list above (a comment,
+  a label, a claim, a hand-back, a reject, a re-dispatch and a close, and a hand-back of a
+  member held at a forced end) is made against a former member, and the score's bytes are
+  identical before and after, and so is its validator. Each exception has its own test that
+  shows exactly what changes: a purge lowers `members` by one and nothing else moves; an
+  import dated inside a closed interval is refused and writes nothing; a load changes the
+  score and cuts the validator. Usage after a late summary changes, and says `as of`.
 - `run_usage.rs`: under exactly `summaries:{ledger}` and the session graph's read grant, usage
   reads and has no titles, and the run, its members and its score are each `Denied`.
 - `run_at_scale.rs`: a run with 1,000 members and 20,000 events, with the score's cold read
