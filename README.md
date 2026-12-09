@@ -173,14 +173,15 @@ SELECT ?number ?title WHERE {
     OPTIONAL { ?item ledger:raised ?raised }
   }
 }
-ORDER BY COALESCE(?raised, ?created)
+ORDER BY COALESCE(STR(?raised), STR(?created))
 ```
 
-⚠ The store compares the `xsd:date` with the `xsd:dateTime` as points in time
-(`tests/raised.rs` pins it, with a claim raised after everything was filed). SPARQL 1.1's
-operator table does not define that comparison, so another engine may order the two kinds
-apart: `ORDER BY COALESCE(STR(?raised), STR(?created))` is the portable spelling, since the
-lexical forms (`2026-07-21`, `2026-09-16T02:03:13.608Z`) sort correctly as strings.
+⚠ Order by the lexical forms, not the typed values. SPARQL 1.1 does not define comparing an
+`xsd:date` with an `xsd:dateTime`, and the store's evaluator (oxigraph 0.5.14 and later) orders
+the two kinds apart, every date before every date-time. The lexical forms (`2026-07-21`,
+`2026-09-16T02:03:13.608Z`) sort correctly as strings, so `STR` on both sides orders a claim by
+when it arose on every engine; `tests/raised.rs` pins it, with a claim raised after everything
+was filed.
 
 ## Composition: this crate owns no bytes
 
