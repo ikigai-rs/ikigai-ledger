@@ -386,7 +386,8 @@ fn each_refused_declaration_answers_its_own_sentence() {
 }
 
 /// ★ The six declaration refusals the corpus cannot carry (the validator cannot judge text
-/// that is not Turtle, and finds nothing to check without exactly one condition), each through
+/// that is not Turtle, and finds nothing to check without exactly one condition), and the
+/// host's refusal of a principal in the `urn:cap:principal:` form, each through
 /// the declaring Sink: its sentence, exactly, on `content`, with nothing written (ledger #4825,
 /// the second review of PR 175; `src/condition.rs`, `parse_declaration`).
 #[test]
@@ -441,6 +442,19 @@ fn each_declaration_outside_the_corpus_answers_its_own_sentence() {
                  ledger:partyLabel \"a\", \"b\" ."
             ),
             "requirement 1 has 2 ledger:partyLabel values; give one. Nothing was written.",
+        ),
+        // And the host's check (`check_for_host`): a principal party given in the capability
+        // scope form, which no acknowledgment's committer can ever be.
+        (
+            "a principal in the capability scope form",
+            format!(
+                "{head}<urn:test:c> a ledger:Condition ; ledger:requires <urn:test:r> .\n\
+                 <urn:test:r> rdfs:label \"x\" ; \
+                 ledger:partyPrincipal <urn:cap:principal:urn:iki:host:gonk:client:owner> ."
+            ),
+            "requirement 1's party urn:cap:principal:urn:iki:host:gonk:client:owner is a \
+             capability scope, not a principal; give the principal's own IRI, \
+             urn:iki:host:gonk:client:owner. Nothing was written.",
         ),
     ];
     let kernel = host();
