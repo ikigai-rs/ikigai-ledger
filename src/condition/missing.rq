@@ -27,13 +27,15 @@
 # are one transaction.
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
 PREFIX kind: <urn:iki:ledger:evidence-kind:name:>
-SELECT ?req ?party ?why ?kind WHERE {
+# ?principal and ?withdrawn explain how to classify a row without changing why it is missing.
+SELECT ?req ?party ?why ?kind ?principal ?withdrawn WHERE {
   GRAPH $GRAPH {
 #BEGIN
     {
       VALUES ?condition { $CONDITIONS }
       VALUES ?req { $REQUIREMENTS }
       $ITEM ledger:closeWhen ?condition .
+      # BULK_OPEN
       ?condition ledger:requires ?req .
       {
         # Item parties: too few of them. A party in another ledger counts here.
@@ -41,7 +43,10 @@ SELECT ?req ?party ?why ?kind WHERE {
         ?req ledger:partyLink ?link .
         OPTIONAL { VALUES ?req { $REQUIREMENTS } ?req ledger:minParties ?declared }
         {
-          SELECT ?req (COUNT(DISTINCT ?p) AS ?n) WHERE {
+          SELECT
+            # BULK_PROJECT_ITEM
+            ?req (COUNT(DISTINCT ?p) AS ?n) WHERE {
+            # BULK_ITEMS
             VALUES ?req { $REQUIREMENTS }
             ?req ledger:partyLink ?l1 .
             OPTIONAL { VALUES ?req { $REQUIREMENTS } ?req ledger:partyLabel ?label1 }
@@ -67,6 +72,7 @@ SELECT ?req ?party ?why ?kind WHERE {
                      || EXISTS { VALUES ?p { $PARTIES } ?p ledger:label ?label1 })
             }
           } GROUP BY ?req
+            # BULK_GROUP_ITEM
         }
         FILTER(?n < COALESCE(?declared, 1))
         BIND("too few parties" AS ?why)
@@ -115,6 +121,7 @@ SELECT ?req ?party ?why ?kind WHERE {
                 }
                 FILTER(REGEX(STR(?e), ?pattern))
               }))
+        # BULK_PARTY_NUMBER
       } UNION {
         # Item parties in another ledger: this ledger holds only a mirror of them, with no
         # close reason and no evidence, so each counts as missing (step 1 of the design).
@@ -159,8 +166,16 @@ SELECT ?req ?party ?why ?kind WHERE {
                                     ?w ledger:withdraws ?ack ; ledger:committer ?party }
                 FILTER(REGEX(STR(?e), ?pattern))
               }))
+        # These bindings explain a read, not whether a close may write.
+        BIND(true AS ?principal) # READ_ONLY
+        BIND(IF(?why = "not acknowledged", EXISTS { # READ_ONLY
+          VALUES ?old { $ACKNOWLEDGMENTS } # READ_ONLY
+          VALUES ?withdrawal { $WITHDRAWALS } # READ_ONLY
+          ?old a ledger:Acknowledgment ; ledger:acknowledges ?req ; ledger:committer ?party . # READ_ONLY
+          ?withdrawal ledger:withdraws ?old ; ledger:committer ?party . # READ_ONLY
+        }, false) AS ?withdrawn) # READ_ONLY
       }
-    } UNION {
+    } UNION { # STALE
       # A list read before this ran is no longer whole: a condition, requirement, party, status
       # event of a party, mirror or withdrawal written since. Each pattern is anchored on the
       # item or on a listed IRI. The ledger reads the lists again; a close writes nothing.

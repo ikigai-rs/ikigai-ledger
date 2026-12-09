@@ -144,6 +144,11 @@ fn read_script() -> Vec<(&'static str, Verb, String)> {
             Verb::Exists,
             at("item:1:condition:use:close:met"),
         ),
+        (
+            "ledger-condition-stuck",
+            Verb::Exists,
+            at("item:1:condition:use:close:stuck"),
+        ),
         // An evidence kind is host configuration, read under any `read:*`.
         (
             "ledger-evidence-kind",

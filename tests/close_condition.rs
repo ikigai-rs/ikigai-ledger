@@ -122,6 +122,25 @@ fn met(kernel: &Kernel, number: &str) -> String {
     )
 }
 
+fn stuck(kernel: &Kernel, number: &str) -> String {
+    ok(
+        kernel,
+        Verb::Exists,
+        &format!("urn:iki:ledger:item:{number}:condition:use:close:stuck"),
+        &[],
+    )
+}
+
+fn close_document(kernel: &Kernel, number: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(&source(
+        kernel,
+        &condition_iri(number),
+        &[("as", "application/json")],
+    ))
+    .unwrap()["close"]
+        .clone()
+}
+
 fn count(kernel: &Kernel, query: &str) -> usize {
     let answer: serde_json::Value = serde_json::from_str(&select(kernel, query)).unwrap();
     answer["results"]["bindings"].as_array().unwrap().len()
@@ -700,7 +719,10 @@ fn a_label_filters_parties_and_a_party_filed_later_joins() {
     label(&kernel, "#6", "pin-move");
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(face.contains("0 of 4 parties done"), "{face}");
-    assert!(face.contains("  #6 Move api's pin: open."), "{face}");
+    assert!(
+        face.contains("  #6 Move api's pin: open (waiting)."),
+        "{face}"
+    );
 }
 
 #[test]
@@ -727,14 +749,14 @@ fn the_standing_close_is_the_latest_and_a_reopen_or_wontfix_stops_a_party_counti
     sink(&kernel, CLOSE, &[("item", "#2")]);
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(
-        face.contains("  #2 Child: closed done, but without a pull request."),
+        face.contains("  #2 Child: closed done, but without a pull request (needs a person)."),
         "close, reopen and close without evidence does not count: {face}"
     );
     sink(&kernel, "urn:iki:ledger:reopen", &[("item", "#2")]);
     sink(&kernel, CLOSE, &[("item", "#2"), ("reason", "wontfix")]);
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(
-        face.contains("  #2 Child: closed wontfix, not done."),
+        face.contains("  #2 Child: closed wontfix, not done (needs a person)."),
         "{face}"
     );
 }
@@ -747,7 +769,7 @@ fn a_minimum_holds_against_an_empty_and_a_short_set() {
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(
         face.contains(
-            "requirement 1, each child is done: not met; 0 of 0 parties done, at least 1 needed."
+            "requirement 1, each child is done: not met; 0 of 0 parties done, at least 1 needed (needs a person)."
         ),
         "an empty set does not hold vacuously: {face}"
     );
@@ -761,7 +783,7 @@ fn a_minimum_holds_against_an_empty_and_a_short_set() {
     sink(&kernel, CLOSE, &[("item", "#2")]);
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(
-        face.contains("not met; 1 of 1 party done, at least 3 needed."),
+        face.contains("not met; 1 of 1 party done, at least 3 needed (needs a person)."),
         "{face}"
     );
     assert_eq!(met(&kernel, "1"), "false\n");
@@ -931,7 +953,7 @@ fn only_the_maker_withdraws_and_a_replaced_declaration_stops_counting() {
     declare(&kernel, "1", SIGN_OFF);
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(
-        face.contains("  urn:iki:host:gonk:client:owner: has not acknowledged."),
+        face.contains("  urn:iki:host:gonk:client:owner: has not acknowledged (waiting)."),
         "{face}"
     );
     assert_eq!(
@@ -1033,7 +1055,7 @@ fn a_condition_that_holds_lets_the_close_through_and_other_reasons_close_freely(
     release(&kernel);
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(
-        face.starts_with("#1: close condition not met; 0 of 2 requirements met."),
+        face.starts_with("#1: close condition is waiting; 0 of 2 requirements met."),
         "{face}"
     );
     // wontfix is not governed.
@@ -1634,6 +1656,29 @@ const JSON_FACE: &str = r##"{
   "close": {
     "iri": "{C}",
     "met": false,
+    "missing": [
+      {
+        "class": "waiting",
+        "kind": null,
+        "party": "{I3}",
+        "requirement": "{C}:requirement:1",
+        "why": "open"
+      },
+      {
+        "class": "needs-a-person",
+        "kind": "urn:iki:ledger:evidence-kind:name:github-actions-run",
+        "party": "{I4}",
+        "requirement": "{C}:requirement:1",
+        "why": "evidence missing"
+      },
+      {
+        "class": "waiting",
+        "kind": null,
+        "party": "urn:iki:host:gonk:client:owner",
+        "requirement": "{C}:requirement:2",
+        "why": "not acknowledged"
+      }
+    ],
     "overridable": true,
     "requirements": [
       {
@@ -1697,7 +1742,8 @@ const JSON_FACE: &str = r##"{
         ],
         "party_label": null
       }
-    ]
+    ],
+    "state": "waiting"
   },
   "item": {
     "display": "#1",
@@ -1714,15 +1760,18 @@ const TURTLE_FACE: &str = r##"@prefix ledger: <https://ikigai-rs.dev/ns/ledger#>
 @prefix prov: <http://www.w3.org/ns/prov#> .
 @prefix dcterms: <http://purl.org/dc/terms/> .
 <{C}:missing:1> a ledger:Missing ;
+	ledger:missingClass "waiting" ;
 	ledger:party <{I3}> ;
 	ledger:requirement <{C}:requirement:1> ;
 	ledger:why "open" .
 <{C}:missing:2> a ledger:Missing ;
 	ledger:evidenceKind <urn:iki:ledger:evidence-kind:name:github-actions-run> ;
+	ledger:missingClass "needs-a-person" ;
 	ledger:party <{I4}> ;
 	ledger:requirement <{C}:requirement:1> ;
 	ledger:why "evidence missing" .
 <{C}:missing:3> a ledger:Missing ;
+	ledger:missingClass "waiting" ;
 	ledger:party <urn:iki:host:gonk:client:owner> ;
 	ledger:requirement <{C}:requirement:2> ;
 	ledger:why "not acknowledged" .
@@ -1736,6 +1785,7 @@ const TURTLE_FACE: &str = r##"@prefix ledger: <https://ikigai-rs.dev/ns/ledger#>
 	<http://www.w3.org/2000/01/rdf-schema#label> "the library's owner signs off" ;
 	ledger:partyPrincipal <urn:iki:host:gonk:client:owner> .
 <{C}> a ledger:Condition ;
+	ledger:conditionState "waiting" ;
 	ledger:overridable true ;
 	ledger:requires <{C}:requirement:1> , <{C}:requirement:2> .
 "##;
@@ -1761,13 +1811,13 @@ fn the_resource_faces_byte_for_byte() {
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert_eq!(
         face,
-        "#1: close condition not met; 0 of 2 requirements met. No ready condition.\n\
+        "#1: close condition is waiting; 0 of 2 requirements met. No ready condition.\n\
          requirement 1, each dependent repository moves its pin: not met; 1 of 3 parties done.\n\
          \x20 #2 Move web's pin: done, with a pull request and a CI run.\n\
-         \x20 #3 Move cli's pin: open.\n\
-         \x20 #4 Move docs' pin: closed done, but without a CI run.\n\
+         \x20 #3 Move cli's pin: open (waiting).\n\
+         \x20 #4 Move docs' pin: closed done, but without a CI run (needs a person).\n\
          requirement 2, the library's owner signs off: not met; 0 of 1 party done.\n\
-         \x20 urn:iki:host:gonk:client:owner: has not acknowledged.\n"
+         \x20 urn:iki:host:gonk:client:owner: has not acknowledged (waiting).\n"
     );
     // ★ The JSON and Turtle faces byte for byte, with only the minted IRIs named.
     let json_text = source(&kernel, &condition_iri("1"), &[("as", "application/json")]);
@@ -1823,6 +1873,8 @@ fn the_resource_faces_byte_for_byte() {
         source(&kernel, &condition_iri("2"), &[]),
         "#2: no close condition. No ready condition.\n"
     );
+    assert_eq!(stuck(&kernel, "2"), "false\n");
+    assert_eq!(stuck(&kernel, "99"), "false\n");
     assert_eq!(met(&kernel, "2"), "false\n");
     assert_eq!(met(&kernel, "99"), "false\n");
     match try_verb(
@@ -2325,7 +2377,7 @@ fn the_doctor_names_each_condition_problem_with_its_remedy() {
         "{doctor}"
     );
     assert!(
-        doctor.contains("condition-unknown-kind #2's close condition names the evidence kind urn:iki:ledger:evidence-kind:name:jenkins-run, which this host does not register, so it can never hold"),
+        doctor.contains("condition-unknown-kind #2's close condition names the evidence kind urn:iki:ledger:evidence-kind:name:jenkins-run, which this host does not register, so it cannot be met as things stand"),
         "{doctor}"
     );
     assert!(
@@ -2340,8 +2392,11 @@ fn the_doctor_names_each_condition_problem_with_its_remedy() {
         doctor.contains("remedy for condition-empty on #1: link the party items to #1"),
         "{doctor}"
     );
+    assert!(doctor.contains(
+        "  condition-stuck #2's close condition cannot be met as things stand. Requirement \"each child is done\" has too few parties.\n"
+    ), "{doctor}");
     assert!(
-        doctor.contains("checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale, condition-closed-unmet, condition-unknown-kind, condition-empty at "),
+        doctor.contains("checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale, condition-closed-unmet, condition-unknown-kind, condition-empty, condition-stuck at "),
         "{doctor}"
     );
 }
@@ -2371,7 +2426,7 @@ fn a_downgrade_and_a_reupgrade_keep_the_condition_and_the_doctor_lists_the_close
     let kernel = kernel_over_with(DurableStore::open(&dir).unwrap(), config());
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(
-        face.starts_with("#1: close condition not met; 0 of 1 requirement met."),
+        face.starts_with("#1: close condition is waiting; 0 of 1 requirement met."),
         "{face}"
     );
     let doctor = source(&kernel, "urn:iki:ledger:doctor", &[]);
@@ -2607,4 +2662,373 @@ fn each_new_action_declares_exactly_what_it_enforces() {
             ("Exists".to_string(), scopes(&["urn:cap:ledger:read:*"])),
         ]
     );
+}
+
+#[test]
+fn a_closed_party_without_its_evidence_is_stuck_as_things_stand() {
+    let kernel = host();
+    release(&kernel);
+    close_with(&kernel, "#2", PULL);
+    close_with(&kernel, "#3", PULL);
+    close_with(&kernel, "#4", PULL);
+    let item_parties_only = format!(
+        "@prefix ledger: <{NS}> . [] a ledger:Condition; ledger:requires [
+            ledger:partyLink ledger:parent; ledger:partyLabel \"pin-move\";
+            <http://www.w3.org/2000/01/rdf-schema#label> \"each pin move has CI\";
+            ledger:evidenceKind <urn:iki:ledger:evidence-kind:name:github-actions-run>
+        ] ."
+    );
+    declare(&kernel, "1", &item_parties_only);
+    assert_eq!(close_document(&kernel, "1")["state"], "stuck");
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+    assert_eq!(met(&kernel, "1"), "false\n");
+    assert_eq!(
+        source(&kernel, &condition_iri("1"), &[]),
+        "#1: close condition cannot be met as things stand; 0 of 1 requirement met. No ready condition.\n\
+         requirement 1, each pin move has CI: not met; 0 of 3 parties done.\n\
+         \x20 #2 Move web's pin: closed done, but without a CI run (needs a person).\n\
+         \x20 #3 Move cli's pin: closed done, but without a CI run (needs a person).\n\
+         \x20 #4 Move docs' pin: closed done, but without a CI run (needs a person).\n"
+    );
+    let doctor = source(&kernel, "urn:iki:ledger:doctor", &[]);
+    assert!(doctor.contains(
+        "  condition-stuck #1's close condition cannot be met as things stand. #2 is closed done without a CI run.\n"
+    ), "{doctor}");
+    let ask = "urn:iki:ledger:item:1:condition:use:close:stuck";
+    let reader = Capability::scoped([
+        "urn:cap:ledger:read:default".to_string(),
+        graph_read("default"),
+    ]);
+    assert_eq!(
+        try_as(&kernel, &reader, Verb::Exists, ask, &[]).unwrap(),
+        "true\n"
+    );
+    assert!(matches!(
+        try_as(&kernel, &grant(&["comment"]), Verb::Exists, ask, &[]),
+        Err(Error::Denied(_))
+    ));
+    let before = graph(&kernel);
+    match try_verb(&kernel, Verb::Sink, CLOSE, &[("item", "#1")]) {
+        Err(Error::Conflict(why)) => assert_eq!(
+            why.to_string(),
+            "#1 was not closed: its close condition is not met. Each pin move has CI: #2 is closed done without a CI run; #3 is closed done without a CI run; #4 is closed done without a CI run. Nothing was written. Read urn:iki:ledger:item:1:condition for what is missing, or send the close again with override= and the reason."
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(graph(&kernel), before);
+
+    for number in ["#2", "#3", "#4"] {
+        sink(&kernel, "urn:iki:ledger:reopen", &[("item", number)]);
+        assert_eq!(close_document(&kernel, "1")["state"], "waiting");
+        assert_eq!(stuck(&kernel, "1"), "false\n");
+        close_with(&kernel, number, RUN);
+    }
+    assert_eq!(close_document(&kernel, "1")["state"], "met");
+    assert_eq!(stuck(&kernel, "1"), "false\n");
+    assert_eq!(met(&kernel, "1"), "true\n");
+}
+
+/// The JSON gaps expose the same rows as the Turtle face and the published query.
+fn gap_class(kernel: &Kernel, item: &str, why: &str) -> String {
+    let close = close_document(kernel, item);
+    let rows = close["missing"].as_array().unwrap();
+    let matches: Vec<_> = rows.iter().filter(|r| r["why"] == why).collect();
+    assert_eq!(matches.len(), 1, "{close}");
+    matches[0]["class"].as_str().unwrap().into()
+}
+
+#[test]
+fn a_party_closed_without_done_needs_a_person() {
+    let kernel = host();
+    append(&kernel, "Governed", &[]);
+    append(&kernel, "Child", &[]);
+    declare(&kernel, "1", ONE_CHILD);
+    link(&kernel, "#2", "#1", "parent");
+    assert_eq!(gap_class(&kernel, "1", "open"), "waiting");
+    sink(&kernel, CLOSE, &[("item", "#2"), ("reason", "wontfix")]);
+    assert_eq!(
+        gap_class(&kernel, "1", "closed, not done"),
+        "needs-a-person"
+    );
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+    let doctor = source(&kernel, "urn:iki:ledger:doctor", &[]);
+    assert!(doctor.contains(concat!(
+        "  condition-stuck #1's close condition cannot be met as things stand. #2 is closed, but not done.\n",
+        "  remedy for condition-stuck on #1: reopen or fix the named party, or add a party if more are needed. ",
+        "Remove the condition or declare it again, or, if it allows an override, close with an override and give its reason.\n"
+    )), "{doctor}");
+    assert_eq!(source(&kernel, "urn:iki:ledger:ledgers", &[]), concat!(
+        "default                       1 open      2 total  urn:iki:ledger:graph:default (1 open item with a stuck close condition)\n",
+        "\n1 ledger(s)\n",
+    ));
+    assert!(
+        source(&kernel, "urn:iki:ledger:ledgers", &[("as", "text/turtle")])
+            .contains("\tledger:conditionStuckCount 1 ;\n")
+    );
+    // The doctor's check is for OPEN items, unlike the condition resource itself.
+    let answer = sink(
+        &kernel,
+        CLOSE,
+        &[("item", "#1"), ("override", "The child is moot")],
+    );
+    assert!(answer.contains("The child is moot"), "{answer}");
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+    let doctor = source(&kernel, "urn:iki:ledger:doctor", &[]);
+    assert!(!doctor.contains("condition-stuck #1"), "{doctor}");
+}
+
+#[test]
+fn a_party_shortage_waits_only_while_an_existing_party_is_in_progress() {
+    let kernel = host();
+    append(&kernel, "Governed", &[]);
+    append(&kernel, "Child", &[]);
+    let declaration = ONE_CHILD.replace(
+        "ledger:partyLink ledger:parent",
+        "ledger:minParties 2 ; ledger:partyLink ledger:parent",
+    );
+    declare(&kernel, "1", &declaration);
+    link(&kernel, "#2", "#1", "parent");
+    assert_eq!(gap_class(&kernel, "1", "too few parties"), "waiting");
+    sink(&kernel, CLOSE, &[("item", "#2")]);
+    assert_eq!(gap_class(&kernel, "1", "too few parties"), "needs-a-person");
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+}
+
+#[test]
+fn a_principal_waits_until_their_own_withdrawal_leaves_no_standing_acknowledgment() {
+    let kernel = host();
+    append(&kernel, "Governed", &[]);
+    let declaration = format!(
+        "@prefix ledger: <{NS}> . @prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+         [] a ledger:Condition ; ledger:requires [
+         <http://www.w3.org/2000/01/rdf-schema#label> \"approval\" ;
+         ledger:partyPrincipal <{OWNER}> ; ledger:evidenceKind kind:github-pull, kind:github-actions-run ] ."
+    );
+    declare(&kernel, "1", &declaration);
+    assert_eq!(gap_class(&kernel, "1", "not acknowledged"), "waiting");
+    let owner = worker(OWNER);
+    ack(&kernel, &owner, &[("requirement", "1"), ("evidence", PULL)]).unwrap();
+    assert_eq!(gap_class(&kernel, "1", "evidence missing"), "waiting");
+    let close = close_document(&kernel, "1");
+    let made = close["requirements"][0]["parties"][0]["by"][0]
+        .as_str()
+        .unwrap();
+    ack(&kernel, &owner, &[("withdraw", made)]).unwrap();
+    assert_eq!(
+        gap_class(&kernel, "1", "not acknowledged"),
+        "needs-a-person"
+    );
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+    assert_eq!(
+        source(&kernel, &condition_iri("1"), &[]),
+        "#1: close condition cannot be met as things stand; 0 of 1 requirement met. No ready condition.\n\
+         requirement 1, approval: not met; 0 of 1 party done.\n\
+         \x20 urn:iki:host:gonk:client:owner: withdrew its acknowledgment and has not acknowledged again (needs a person).\n"
+    );
+    let doctor = source(&kernel, "urn:iki:ledger:doctor", &[]);
+    assert!(doctor.contains(concat!(
+        "  condition-stuck #1's close condition cannot be met as things stand. ",
+        "urn:iki:host:gonk:client:owner withdrew its acknowledgment and has not acknowledged again.\n"
+    )), "{doctor}");
+    ack(
+        &kernel,
+        &owner,
+        &[("requirement", "1"), ("evidence", &format!("{PULL} {RUN}"))],
+    )
+    .unwrap();
+    assert_eq!(close_document(&kernel, "1")["state"], "met");
+}
+
+#[test]
+fn an_unregistered_kind_needs_a_person_even_when_a_principal_can_acknowledge_again() {
+    let kernel = host();
+    append(&kernel, "Governed", &[]);
+    let declaration = format!(
+        "@prefix ledger: <{NS}> . @prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+         [] a ledger:Condition ; ledger:requires [
+         <http://www.w3.org/2000/01/rdf-schema#label> \"approval\" ;
+         ledger:partyPrincipal <{OWNER}> ; ledger:evidenceKind kind:github-pull ] ."
+    );
+    declare(&kernel, "1", &declaration);
+    ack(&kernel, &worker(OWNER), &[("requirement", "1")]).unwrap();
+    assert_eq!(gap_class(&kernel, "1", "evidence missing"), "waiting");
+    // An older host configuration could have registered this kind at declaration time.
+    // Add it to the fixture as if the host configuration had since changed.
+    let query = format!(
+        "PREFIX ledger: <{NS}> PREFIX kind: <urn:iki:ledger:evidence-kind:name:>
+         WITH <urn:iki:ledger:graph:default>
+         INSERT {{ ?r ledger:evidenceKind kind:jenkins-run }}
+         WHERE {{ ?r ledger:evidenceKind kind:github-pull }}"
+    );
+    sink(&kernel, "urn:iki:store:update", &[("content", &query)]);
+    assert_eq!(close_document(&kernel, "1")["state"], "waiting");
+    let face = source(&kernel, &condition_iri("1"), &[]);
+    assert_eq!(
+        face.lines().last().unwrap().split_once(", but without ").unwrap().1,
+        "a pull request and evidence of the kind jenkins-run, which this host does not register (waiting for some evidence and needs a person for the rest)."
+    );
+    ack(
+        &kernel,
+        &worker(OWNER),
+        &[("requirement", "1"), ("evidence", PULL)],
+    )
+    .unwrap();
+    assert_eq!(
+        gap_class(&kernel, "1", "evidence missing"),
+        "needs-a-person"
+    );
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+}
+
+#[test]
+fn a_party_in_another_ledger_needs_a_person() {
+    let kernel = host();
+    let item = append_iri(&kernel, "Governed", &[]);
+    let receipt = sink(
+        &kernel,
+        "urn:iki:ledger:other:append",
+        &[("content", "Away")],
+    );
+    let party = receipt.split_whitespace().nth(1).unwrap();
+    sink(
+        &kernel,
+        "urn:iki:ledger:other:link",
+        &[("item", party), ("content", &item), ("type", "parent")],
+    );
+    declare(&kernel, "1", ONE_CHILD);
+    assert_eq!(
+        gap_class(&kernel, "1", "in another ledger"),
+        "needs-a-person"
+    );
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+    let face = source(&kernel, &condition_iri("1"), &[]);
+    assert!(
+        face.contains(
+            "in the ledger other; its close evidence is not mirrored here (needs a person).\n"
+        ),
+        "{face}"
+    );
+    let doctor = source(&kernel, "urn:iki:ledger:doctor", &[]);
+    assert!(doctor.contains(&format!(
+        "  condition-stuck #1's close condition cannot be met as things stand. {party} is in another ledger, and its close evidence is not readable here.\n"
+    )), "{doctor}");
+}
+
+#[test]
+fn the_inventory_counts_the_same_open_stuck_items_as_the_doctor_in_one_store_query() {
+    let kernel = host();
+    let mut rng = Lcg(4830);
+    let mut expected = Vec::new();
+    let mut met_count = 0;
+    let mut waiting_count = 0;
+    for n in 0..24 {
+        let number = (3 * n + 1).to_string();
+        let item = format!("#{number}");
+        append(&kernel, "Governed", &[]);
+        let relation = ["parent", "related", "blocks"][rng.next(3) as usize];
+        for k in 1..=2 {
+            let party = format!("#{}", 3 * n + 1 + k);
+            append(&kernel, "Party", &[]);
+            // Parties can be filtered by label, and an outbound related link counts too.
+            if rng.next(5) != 0 {
+                if relation == "related" && rng.next(2) == 0 {
+                    link(&kernel, &item, &party, relation);
+                } else {
+                    link(&kernel, &party, &item, relation);
+                }
+                if rng.next(4) != 0 {
+                    label(&kernel, &party, "pin-move");
+                }
+            }
+            match rng.next(4) {
+                0 => (),
+                1 => {
+                    sink(&kernel, CLOSE, &[("item", &party), ("reason", "wontfix")]);
+                }
+                2 => {
+                    close_with(&kernel, &party, PULL);
+                }
+                _ => {
+                    sink(&kernel, CLOSE, &[("item", &party)]);
+                }
+            }
+        }
+        let declaration = format!(
+            "@prefix ledger: <{NS}> . @prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+             [] a ledger:Condition ; ledger:requires [
+             <http://www.w3.org/2000/01/rdf-schema#label> \"party work\" ;
+             ledger:partyLink ledger:{relation} ; ledger:minParties {} ;
+             {} ledger:evidenceKind kind:github-pull ] .",
+            1 + rng.next(2),
+            if rng.next(2) == 0 {
+                "ledger:partyLabel \"pin-move\" ;"
+            } else {
+                ""
+            },
+        );
+        declare(&kernel, &number, &declaration);
+        let state = close_document(&kernel, &number)["state"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        if rng.next(5) == 0 {
+            sink(&kernel, CLOSE, &[("item", &item), ("reason", "wontfix")]);
+        } else {
+            match state.as_str() {
+                "stuck" => expected.push(number.parse::<i64>().unwrap()),
+                "waiting" => waiting_count += 1,
+                "met" => met_count += 1,
+                _ => panic!("{state}"),
+            }
+        }
+    }
+    assert!(!expected.is_empty() && met_count > 0 && waiting_count > 0);
+    let doctor: serde_json::Value = serde_json::from_str(&source(
+        &kernel,
+        "urn:iki:ledger:doctor",
+        &[("as", "application/json")],
+    ))
+    .unwrap();
+    let mut actual: Vec<i64> = doctor["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|problem| problem["check"] == "condition-stuck")
+        .map(|problem| problem["item"]["number"].as_i64().unwrap())
+        .collect();
+    actual.sort();
+    assert_eq!(actual, expected);
+    let trace = Arc::new(Trace::default());
+    let reader = Capability::scoped([
+        "urn:cap:ledger:read:default".to_string(),
+        graph_read("default"),
+    ]);
+    let repr = block_on(
+        kernel.issue_traced(
+            Request::new(Verb::Source, Iri::parse("urn:iki:ledger:ledgers").unwrap())
+                .with_arg("as", ArgRef::Inline(b"application/json".to_vec())),
+            &reader,
+            trace.clone(),
+        ),
+    )
+    .unwrap();
+    let inventory: serde_json::Value = serde_json::from_slice(&repr.bytes).unwrap();
+    assert_eq!(inventory["ledgers"][0]["condition_stuck"], expected.len());
+    let plain = source(&kernel, "urn:iki:ledger:ledgers", &[]);
+    assert!(
+        plain.lines().next().unwrap().ends_with(&format!(
+            " ({} open items with a stuck close condition)",
+            expected.len()
+        )),
+        "{plain}"
+    );
+    let events = trace.0.lock().unwrap();
+    assert_eq!(
+        events.len(),
+        2,
+        "inventory and one scoped store query: {events:?}"
+    );
+    assert!(events
+        .iter()
+        .any(|event| event.target.as_str() == "urn:iki:store:graph-select"));
 }

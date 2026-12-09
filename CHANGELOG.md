@@ -1,8 +1,12 @@
 # Changelog
 
-## Unreleased
+## Unreleased (0.27.7)
 
 - The "oldest claim first" query in the README orders by `COALESCE(STR(?raised), STR(?created))`. oxigraph 0.5.14 (spareval 0.2.10) orders an `xsd:date` apart from an `xsd:dateTime`, as SPARQL 1.1 allows, so the typed form put every raised item before every hand-filed one; `tests/raised.rs` failed on any fresh resolve from 2026-12-09. **Upgrade:** a saved query that orders by `COALESCE(?raised, ?created)` should take the `STR` form; nothing stored changes.
+
+- Close conditions distinguish **met**, **waiting**, and **stuck as things stand** (ledger #4830). The condition's three faces show its state and classify each gap. `…:condition:use:close:stuck` (Exists, `read:`) checks the state, the doctor lists open stuck items with a remedy, and the inventory counts them in one snapshot per ledger. The close guard, override and `next` are unchanged.
+- **Upgrade:** No migration or stored data changes. A JSON reader can ignore the additive state and missing-row fields. A 0.27.6 reader of the same store still checks the close condition but does not show its state or classes. Versions before 0.27.6 still ignore the condition when closing, as noted below.
+- Vocabulary 0.27.7, new terms only: `ledger:conditionState`, `ledger:missingClass`, and `ledger:conditionStuckCount`. Redeploy `/ns/ledger` when releasing.
 
 ## 0.27.6
 

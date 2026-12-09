@@ -310,6 +310,12 @@ term! {
     OPEN_COUNT => "openCount";
     /// `ledger:readyCount`
     READY_COUNT => "readyCount";
+    /// Computed state of a condition.
+    CONDITION_STATE => "conditionState";
+    /// Computed class of a missing row.
+    MISSING_ROW_CLASS => "missingClass";
+    /// Number of open items whose close condition is stuck.
+    CONDITION_STUCK_COUNT => "conditionStuckCount";
     /// `ledger:excludedCount`
     EXCLUDED_COUNT => "excludedCount";
     /// `ledger:ranking`

@@ -236,6 +236,12 @@ fn script() -> Vec<Step> {
             at("item:2:condition:use:close:met"),
             &[],
         ),
+        step(
+            "ledger-condition-stuck",
+            Verb::Exists,
+            at("item:2:condition:use:close:stuck"),
+            &[],
+        ),
         importer_step(
             "ledger-acknowledgment",
             Verb::Sink,
