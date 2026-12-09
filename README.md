@@ -173,14 +173,15 @@ SELECT ?number ?title WHERE {
     OPTIONAL { ?item ledger:raised ?raised }
   }
 }
-ORDER BY COALESCE(?raised, ?created)
+ORDER BY COALESCE(STR(?raised), STR(?created))
 ```
 
-⚠ The store compares the `xsd:date` with the `xsd:dateTime` as points in time
-(`tests/raised.rs` pins it, with a claim raised after everything was filed). SPARQL 1.1's
-operator table does not define that comparison, so another engine may order the two kinds
-apart: `ORDER BY COALESCE(STR(?raised), STR(?created))` is the portable spelling, since the
-lexical forms (`2026-07-21`, `2026-09-16T02:03:13.608Z`) sort correctly as strings.
+⚠ Order by the lexical forms, not the typed values. SPARQL 1.1 does not define comparing an
+`xsd:date` with an `xsd:dateTime`, and the store's evaluator (oxigraph 0.5.14 and later) orders
+the two kinds apart, every date before every date-time. The lexical forms (`2026-07-21`,
+`2026-09-16T02:03:13.608Z`) sort correctly as strings, so `STR` on both sides orders a claim by
+when it arose on every engine; `tests/raised.rs` pins it, with a claim raised after everything
+was filed.
 
 ## Composition: this crate owns no bytes
 
@@ -358,6 +359,39 @@ requirement 2, the library's owner signs off: met; 1 of 1 party done.
 $ sink urn:iki:ledger:close item=12
 #12 was not closed: its close condition is not met. Each dependent repository moves its pin: #15 is open; #16 is closed done without a CI run. Nothing was written. Read urn:iki:ledger:item:12:condition for what is missing, or send the close again with override= and the reason.
 ```
+
+**Require a checker's close.** Use `ledger:partyClosedBy` on a linked-item requirement when
+the identity of the closer matters. Repeat it to allow any of several principal IRIs. Each
+party's standing `done` close must still carry the required evidence, and its verified
+`ledger:committer` must be one of those principals. A claimed `author=` or a capability that
+carries no principal cannot stand in for a checker. Omit the term to keep counting any closer.
+A principal party already names who acts, so it cannot use this term.
+
+For a change that waits for each dependent repository's CI run and pin, link its dependent
+items as children and declare this condition on the change:
+
+```turtle
+@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+[] a ledger:Condition ; ledger:requires [
+    rdfs:label "dependent CI and pin" ;
+    ledger:partyLink ledger:parent ;
+    ledger:partyClosedBy <urn:iki:host:gonk:client:owner>,
+                         <urn:iki:host:gonk:client:backup-checker> ;
+    ledger:evidenceKind kind:github-actions-run, kind:github-commit
+] .
+```
+
+For each child, the checker reads its CI run and verifies its pin **outside the ledger**.
+After both checks pass, the checker closes the child `done` under their own identity, with the
+run and commit IRIs in `evidence=`. If another principal has already closed the child, reopen
+it so the checker can make the standing close. The ledger never looks up either IRI.
+The term decides only whose close counts. Adding evidence or editing the verdict on an
+already closed item does not change the standing close's committer. The worked test is
+`a_dependent_item_counts_only_after_a_checker_closes_it` in
+[`tests/close_condition.rs`](tests/close_condition.rs). Upgrade all writing hosts to 0.27.8 or
+later before using the term because older writers ignore it.
 
 - **Only `done` is governed.** `wontfix`, `duplicate`, `superseded` and `audit-no-change` close as
   before. A close of an item already closed joins its evidence and checks nothing.

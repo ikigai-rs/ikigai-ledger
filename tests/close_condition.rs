@@ -204,6 +204,41 @@ fn corpus() -> Vec<(&'static str, String, bool)> {
         ("an item party", wrap("rdfs:label \"x\" ; ledger:partyLink ledger:parent"), true),
         ("a principal party", wrap("rdfs:label \"x\" ; ledger:partyPrincipal <urn:p:a>"), true),
         (
+            "two accepted closers",
+            wrap("rdfs:label \"x\" ; ledger:partyLink ledger:parent ; ledger:partyClosedBy <urn:p:a>, <urn:p:b>"),
+            true,
+        ),
+        (
+            "an accepted closer beside a principal party",
+            wrap("rdfs:label \"x\" ; ledger:partyPrincipal <urn:p:a> ; ledger:partyClosedBy <urn:p:b>"),
+            false,
+        ),
+        (
+            "an accepted closer without parties",
+            wrap("rdfs:label \"x\" ; ledger:partyClosedBy <urn:p:b>"),
+            false,
+        ),
+        (
+            "a literal closer",
+            wrap("rdfs:label \"x\" ; ledger:partyLink ledger:parent ; ledger:partyClosedBy \"alice\""),
+            false,
+        ),
+        (
+            "a blank node closer",
+            wrap("rdfs:label \"x\" ; ledger:partyLink ledger:parent ; ledger:partyClosedBy []"),
+            false,
+        ),
+        (
+            "a closer's capability scope",
+            wrap("rdfs:label \"x\" ; ledger:partyLink ledger:parent ; ledger:partyClosedBy <urn:cap:principal:urn:p:a>"),
+            false,
+        ),
+        (
+            "a wildcard closer",
+            wrap("rdfs:label \"x\" ; ledger:partyLink ledger:parent ; ledger:partyClosedBy <urn:p:*>"),
+            false,
+        ),
+        (
             "a label filter and a minimum",
             wrap("rdfs:label \"x\" ; ledger:partyLink ledger:blocks ; ledger:partyLabel \"pin-move\" ; ledger:minParties 2"),
             true,
@@ -271,7 +306,7 @@ fn the_ledger_and_the_published_shape_agree_on_every_declaration() {
             "ikigai-shacl on {name}: {shacl:?}"
         );
     }
-    // The one rule the subset cannot say: a requirement with neither kind of party.
+    // The declaration reader also rejects a requirement with neither kind of party.
     let neither = "@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .\n\
                    @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
                    <urn:test:c> a ledger:Condition ; ledger:requires <urn:test:r> .\n\
@@ -286,6 +321,36 @@ fn the_ledger_and_the_published_shape_agree_on_every_declaration() {
 /// What the declaring Sink answers for each refusing case of [`corpus`], exactly: one sentence
 /// that names the requirement, the term and what it accepts, on the argument `content`.
 const CORPUS_REFUSALS: &[(&str, &str)] = &[
+    (
+        "an accepted closer beside a principal party",
+        "Remove ledger:partyClosedBy from requirement 1 unless its parties are linked items, \
+         because a principal party already names who acts and nothing was written.",
+    ),
+    (
+        "an accepted closer without parties",
+        "Remove ledger:partyClosedBy from requirement 1 unless its parties are linked items, \
+         because a principal party already names who acts and nothing was written.",
+    ),
+    (
+        "a literal closer",
+        "Give a principal's IRI for requirement 1's ledger:partyClosedBy instead of a literal \
+         or blank node, because nothing was written.",
+    ),
+    (
+        "a blank node closer",
+        "Give a principal's IRI for requirement 1's ledger:partyClosedBy instead of a literal \
+         or blank node, because nothing was written.",
+    ),
+    (
+        "a closer's capability scope",
+        "Give the principal's own IRI urn:p:a for requirement 1's ledger:partyClosedBy instead \
+         of the capability scope urn:cap:principal:urn:p:a, because nothing was written.",
+    ),
+    (
+        "a wildcard closer",
+        "Give a principal's IRI for requirement 1's ledger:partyClosedBy, because urn:p:* is \
+         not one and nothing was written.",
+    ),
     (
         "no label",
         "requirement 1 has no rdfs:label; give its name in words. Nothing was written.",
@@ -2089,22 +2154,25 @@ impl Lcg {
     }
 }
 
+type MissingRow = (String, String, String, String, String);
+
 /// The endpoint's rows, read off its Turtle face's `ledger:Missing` nodes.
-fn endpoint_rows(kernel: &Kernel) -> Vec<(String, String, String, String)> {
+fn endpoint_rows(kernel: &Kernel) -> Vec<MissingRow> {
     let turtle = source(kernel, &condition_iri("1"), &[("as", "text/turtle")]);
     let store = oxigraph::store::Store::new().unwrap();
     store
         .load_from_slice(oxigraph::io::RdfFormat::Turtle, turtle.as_bytes())
         .unwrap();
-    let mut rows = rows_of(&store, "");
+    let mut rows = rows_of(&store);
     rows.sort();
     rows
 }
 
-fn rows_of(store: &oxigraph::store::Store, _graph: &str) -> Vec<(String, String, String, String)> {
+fn rows_of(store: &oxigraph::store::Store) -> Vec<MissingRow> {
     let query = format!(
-        "SELECT ?r ?p ?w ?k WHERE {{ ?m a <{NS}Missing> ; <{NS}requirement> ?r ; <{NS}why> ?w . \
-         OPTIONAL {{ ?m <{NS}party> ?p }} OPTIONAL {{ ?m <{NS}evidenceKind> ?k }} }}"
+        "SELECT ?r ?p ?w ?k ?c WHERE {{ ?m a <{NS}Missing> ; <{NS}requirement> ?r ; <{NS}why> ?w . \
+         OPTIONAL {{ ?m <{NS}party> ?p }} OPTIONAL {{ ?m <{NS}evidenceKind> ?k }} \
+         OPTIONAL {{ ?m <{NS}committer> ?c }} }}"
     );
     let mut out = Vec::new();
     // `Store::query` is deprecated in the oxigraph this test builds against, in favor of
@@ -2125,7 +2193,7 @@ fn rows_of(store: &oxigraph::store::Store, _graph: &str) -> Vec<(String, String,
                     })
                     .unwrap_or_default()
             };
-            out.push((get("r"), get("p"), get("w"), get("k")));
+            out.push((get("r"), get("p"), get("w"), get("k"), get("c")));
         }
     }
     out
@@ -2192,64 +2260,88 @@ fn the_published_template_answers_the_rows_the_endpoint_answers() {
         if rng.next(2) == 0 {
             ack(&kernel, &worker(OTHER), &[("requirement", "2")]).unwrap();
         }
-        let reader = Capability::scoped([
-            "urn:cap:store:read:graph:urn:iki:ledger:graph:default".to_string()
-        ]);
-        // The lists first, through the published lists.rq, as an auditor would.
-        let listed = try_as(
-            &kernel,
-            &reader,
-            Verb::Source,
-            "urn:iki:store:graph-select",
-            &[
-                ("graph", "urn:iki:ledger:graph:default"),
-                (
-                    "query",
-                    &condition::lists_query("urn:iki:ledger:graph:default", &item).unwrap(),
-                ),
-            ],
-        )
-        .unwrap();
-        let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
-        let mut lists = condition::Lists::default();
-        for row in listed["results"]["bindings"].as_array().unwrap() {
-            lists
-                .push(
-                    row["list"]["value"].as_str().unwrap(),
-                    row["iri"]["value"].as_str().unwrap(),
-                )
-                .unwrap();
-        }
-        assert!(!lists.is_empty(), "seed {seed}");
-        let query = condition::missing_query(
-            "urn:iki:ledger:graph:default",
-            &item,
-            &shipped_evidence_kinds(),
-            &lists,
-        )
-        .unwrap();
-        let answer = try_as(
-            &kernel,
-            &reader,
-            Verb::Source,
-            "urn:iki:store:graph-select",
-            &[("graph", "urn:iki:ledger:graph:default"), ("query", &query)],
-        )
-        .unwrap();
-        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
-        let mut published: Vec<(String, String, String, String)> = answer["results"]["bindings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| {
-                let v = |name: &str| row[name]["value"].as_str().unwrap_or_default().to_string();
-                (v("req"), v("party"), v("why"), v("kind"))
-            })
-            .collect();
-        published.sort();
-        published.dedup();
-        assert_eq!(published, endpoint_rows(&kernel), "seed {seed}");
+        assert_eq!(
+            published_rows(&kernel, &item),
+            endpoint_rows(&kernel),
+            "seed {seed}"
+        );
     }
+}
+
+fn published_rows(kernel: &Kernel, item: &str) -> Vec<MissingRow> {
+    let reader =
+        Capability::scoped(["urn:cap:store:read:graph:urn:iki:ledger:graph:default".to_string()]);
+    // The lists first, through the published lists.rq, as an auditor would.
+    let listed = try_as(
+        kernel,
+        &reader,
+        Verb::Source,
+        "urn:iki:store:graph-select",
+        &[
+            ("graph", "urn:iki:ledger:graph:default"),
+            (
+                "query",
+                &condition::lists_query("urn:iki:ledger:graph:default", item).unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let listed: serde_json::Value = serde_json::from_str(&listed).unwrap();
+    let mut lists = condition::Lists::default();
+    for row in listed["results"]["bindings"].as_array().unwrap() {
+        lists
+            .push(
+                row["list"]["value"].as_str().unwrap(),
+                row["iri"]["value"].as_str().unwrap(),
+            )
+            .unwrap();
+    }
+    assert!(!lists.is_empty());
+    let mut query = condition::MISSING_QUERY
+        .replace("$GRAPH", "<urn:iki:ledger:graph:default>")
+        .replace("$ITEM", &format!("<{item}>"))
+        .replace(
+            "$KINDS",
+            &shipped_evidence_kinds()
+                .iter()
+                .map(|kind| {
+                    format!(
+                        "(<{}> {})",
+                        kind.iri(),
+                        oxrdf::Literal::from(kind.pattern())
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    for name in condition::Lists::NAMES {
+        let values = lists
+            .get(name)
+            .map(|iri| format!("<{iri}>"))
+            .collect::<Vec<_>>();
+        query = query.replace(&format!("${}", name.to_uppercase()), &values.join(" "));
+    }
+    let answer = try_as(
+        kernel,
+        &reader,
+        Verb::Source,
+        "urn:iki:store:graph-select",
+        &[("graph", "urn:iki:ledger:graph:default"), ("query", &query)],
+    )
+    .unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    let mut published: Vec<MissingRow> = answer["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let v = |name: &str| row[name]["value"].as_str().unwrap_or_default().to_string();
+            (v("req"), v("party"), v("why"), v("kind"), v("closer"))
+        })
+        .collect();
+    published.sort();
+    published.dedup();
+    published
 }
 
 /// The note's own examples, now run against the published `.rq` and a condition the ledger
@@ -2259,9 +2351,13 @@ fn the_template_holds_the_notes_examples() {
     let kernel = host();
     release(&kernel);
     let rows = endpoint_rows(&kernel);
-    assert!(rows.iter().any(|(_, _, why, _)| why == "open"), "{rows:?}");
     assert!(
-        rows.iter().any(|(_, _, why, _)| why == "not acknowledged"),
+        rows.iter().any(|(_, _, why, _, _)| why == "open"),
+        "{rows:?}"
+    );
+    assert!(
+        rows.iter()
+            .any(|(_, _, why, _, _)| why == "not acknowledged"),
         "{rows:?}"
     );
 }
@@ -2557,10 +2653,23 @@ fn each_new_action_declares_exactly_what_it_enforces() {
         ) else {
             panic!("{iri} does not resolve");
         };
-        resolved
-            .endpoint
-            .describe()
-            .action_specs()
+        let description = resolved.endpoint.describe();
+        let actions = description.action_specs();
+        if iri == "urn:iki:ledger:item:1:condition" {
+            let declare = actions
+                .iter()
+                .find(|action| action.verb == Verb::Sink)
+                .unwrap();
+            assert_eq!(
+                declare.summary,
+                "Declare the close condition, replacing any: one ledger:Condition in \
+                 Turtle, checked against ledger:ConditionShape before anything is \
+                 written. Needs `urn:cap:ledger:write:{ledger}`. A host older than \
+                 0.27.6 closes without checking the condition, and a host on 0.27.6 \
+                 or 0.27.7 ignores ledger:partyClosedBy."
+            );
+        }
+        actions
             .iter()
             .map(|spec| (format!("{:?}", spec.verb), spec.requires.clone()))
             .collect()
@@ -2607,4 +2716,246 @@ fn each_new_action_declares_exactly_what_it_enforces() {
             ("Exists".to_string(), scopes(&["urn:cap:ledger:read:*"])),
         ]
     );
+}
+
+const BACKUP: &str = "urn:iki:host:gonk:client:backup-checker";
+const PIN: &str = "https://github.com/acme/web/commit/0123456789abcdef0123456789abcdef01234567";
+const PARTICIPANTS: &str = "urn:test:participants";
+
+fn checker_declaration() -> String {
+    format!(
+        "@prefix ledger: <{NS}> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         @prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+         [] a ledger:Condition ; ledger:requires [
+           rdfs:label \"dependent CI and pin\" ;
+           ledger:partyLink ledger:parent ;
+           ledger:partyClosedBy <{OWNER}>, <{BACKUP}> ;
+           ledger:evidenceKind kind:github-actions-run, kind:github-commit
+         ] ."
+    )
+}
+
+#[test]
+fn a_dependent_item_counts_only_after_a_checker_closes_it() {
+    let kernel = kernel_over_with(
+        DurableStore::in_memory().unwrap(),
+        config().participants(PARTICIPANTS),
+    );
+    let parent = append_iri(&kernel, "Change", &[]);
+    let child = append_iri(&kernel, "Dependent repository", &[]);
+    link(&kernel, "#2", "#1", "parent");
+    let declared = declare(&kernel, "1", &checker_declaration());
+    let condition = condition_doc(&kernel, "1")["close"]["iri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        declared,
+        format!(
+            "The close condition on #1 was declared with 1 requirement ({condition}), but \
+                 hosts older than 0.27.8 ignore ledger:partyClosedBy and may count closes by \
+                 other principals or by writers with no verified principal.\n"
+        )
+    );
+
+    // A registered delegate can credit the checker as author, but the close still carries
+    // the delegate as its verified committer.
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[(
+            "content",
+            &format!(
+                "INSERT DATA {{ GRAPH <{PARTICIPANTS}> {{ <{OTHER}> \
+         <http://www.w3.org/ns/prov#actedOnBehalfOf> <{OWNER}> }} }}"
+            ),
+        )],
+    );
+    let evidence = format!("{RUN} {PIN}");
+    let delegate = Capability::scoped([
+        "urn:cap:ledger:write:default".to_string(),
+        graph_read("default"),
+        graph_write("default"),
+        format!("urn:cap:store:read:graph:{PARTICIPANTS}"),
+    ])
+    .with_principal(OTHER)
+    .unwrap();
+    let close_as = |cap: &Capability, args: &[(&str, &str)]| {
+        try_as(&kernel, cap, Verb::Sink, CLOSE, args).unwrap()
+    };
+    let args = [("item", "#2"), ("evidence", evidence.as_str())];
+    let reopen = || sink(&kernel, "urn:iki:ledger:reopen", &[("item", "#2")]);
+    close_as(&delegate, &[args[0], args[1], ("author", OWNER)]);
+    assert_eq!(
+        met(&kernel, "1"),
+        "false\n",
+        "a non-checker's close must not count"
+    );
+
+    let expected = format!(
+        "#2 Dependent repository: closed done by {OTHER}, with a commit and \
+                            a CI run, but this requirement needs a close by {BACKUP} or {OWNER}."
+    );
+    assert_eq!(
+        source(&kernel, &condition_iri("1"), &[]),
+        format!(
+            "#1: close condition not met; 0 of 1 requirement met. No ready condition.\n\
+                 requirement 1, dependent CI and pin: not met; 0 of 1 party done.\n  {expected}\n"
+        )
+    );
+    let doc = condition_doc(&kernel, "1");
+    let req = &doc["close"]["requirements"][0];
+    let party = &req["parties"][0];
+    assert_eq!(req["party_closed_by"], serde_json::json!([BACKUP, OWNER]));
+    assert_eq!(party["party"], child);
+    assert_eq!(party["status"], "closer-not-accepted");
+    assert_eq!(party["why"], "closer-not-accepted");
+    assert_eq!(party["closer"], OTHER);
+    assert_eq!(party["missing_kinds"], serde_json::json!([]));
+    let expected_rows = vec![(
+        format!("{condition}:requirement:1"),
+        child.clone(),
+        "closer not accepted".to_string(),
+        String::new(),
+        OTHER.to_string(),
+    )];
+    assert_eq!(endpoint_rows(&kernel), expected_rows);
+    assert_eq!(published_rows(&kernel, &parent), expected_rows);
+
+    match try_verb(&kernel, Verb::Sink, CLOSE, &[("item", "#1")]) {
+        Err(Error::Conflict(why)) => assert_eq!(
+            why,
+            format!(
+                "#1 was not closed: its close condition is not met. Dependent CI and pin: \
+                     #2 was closed done by {OTHER}, with a commit and a CI run, but this \
+                     requirement needs a close by {BACKUP} or {OWNER}. Nothing was written. Read \
+                     urn:iki:ledger:item:1:condition for what is missing, or send the close \
+                     again with override= and the reason."
+            )
+        ),
+        other => panic!("{other:?}"),
+    }
+
+    // A close with no verified principal never matches, even when it claims the checker as author.
+    reopen();
+    close_as(&Capability::root(), &[args[0], args[1], ("author", OWNER)]);
+    assert_eq!(met(&kernel, "1"), "false\n");
+    let face = source(&kernel, &condition_iri("1"), &[]);
+    assert_eq!(
+        face.lines().last().unwrap(),
+        format!(
+            "  #2 Dependent repository: closed done with no verified closer, with a \
+                 commit and a CI run, but this requirement needs a close by {BACKUP} or {OWNER}."
+        )
+    );
+    assert!(
+        condition_doc(&kernel, "1")["close"]["requirements"][0]["parties"][0]["closer"].is_null()
+    );
+
+    reopen();
+    close_as(&delegate, &[("item", "#2"), ("evidence", RUN)]);
+    let doc = condition_doc(&kernel, "1");
+    let party = &doc["close"]["requirements"][0]["parties"][0];
+    assert_eq!(party["status"], "evidence-missing");
+    assert!(party.get("why").is_none());
+    assert_eq!(
+        endpoint_rows(&kernel)
+            .iter()
+            .map(|r| r.2.as_str())
+            .collect::<Vec<_>>(),
+        ["evidence missing"]
+    );
+
+    for checker in [OWNER, BACKUP] {
+        reopen();
+        close_as(&principal(&["write"], checker), &args);
+        assert_eq!(met(&kernel, "1"), "true\n", "{checker} may close it");
+    }
+    reopen();
+    close_as(&delegate, &args);
+    assert_eq!(
+        met(&kernel, "1"),
+        "false\n",
+        "an earlier checker close no longer counts"
+    );
+    let answer = sink(
+        &kernel,
+        CLOSE,
+        &[("item", "#1"), ("override", "The checker is unavailable")],
+    );
+    assert_eq!(
+        answer,
+        format!(
+            "closed #1 (done), overriding its close condition: 1 party had not done its \
+                 part (Dependent CI and pin: #2 was closed done by {OTHER}, with a commit and a CI run, \
+                 but this requirement needs a close by {BACKUP} or {OWNER}). Reason: The checker is unavailable\n"
+        )
+    );
+    assert_eq!(
+        count(
+            &kernel,
+            &format!("SELECT ?e WHERE {{ GRAPH ?g {{ ?e <{NS}overrodeMissing> <{child}> }} }}")
+        ),
+        1
+    );
+    sink(&kernel, "urn:iki:ledger:reopen", &[("item", "#1")]);
+    reopen();
+    close_as(&principal(&["write"], OWNER), &args);
+    assert_eq!(
+        sink(&kernel, CLOSE, &[("item", "#1")]),
+        "closed #1 (done)\n"
+    );
+}
+
+fn condition_doc(kernel: &Kernel, short: &str) -> serde_json::Value {
+    serde_json::from_str(&source(
+        kernel,
+        &condition_iri(short),
+        &[("as", "application/json")],
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_closer_restriction_added_after_the_read_still_guards_the_close() {
+    let (cell, armed, fired) = racing();
+    let kernel = cell.get().unwrap();
+    append(kernel, "Governed", &[]);
+    append(kernel, "Child", &[]);
+    link(kernel, "#2", "#1", "parent");
+    declare(kernel, "1", ONE_CHILD);
+    sink(kernel, CLOSE, &[("item", "#2")]);
+    assert_eq!(met(kernel, "1"), "true\n");
+    let req = condition_doc(kernel, "1")["close"]["requirements"][0]["iri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Simulate a graph editor adding a restriction after the close read its lists.
+    *armed.lock().unwrap() = Some(
+        Request::new(Verb::Sink, Iri::parse("urn:iki:store:update").unwrap()).with_arg(
+            "content",
+            ArgRef::Inline(
+                format!(
+                    "INSERT DATA {{ GRAPH <urn:iki:ledger:graph:default> {{ \
+                          <{req}> <{NS}partyClosedBy> <{OWNER}> }} }}"
+                )
+                .into_bytes(),
+            ),
+        ),
+    );
+    match try_verb(kernel, Verb::Sink, CLOSE, &[("item", "#1")]) {
+        Err(Error::Conflict(why)) => assert_eq!(
+            why,
+            format!(
+                "#1 was not closed: its close condition is not met. Each child is done: #2 was \
+                 closed done with no verified closer, but this requirement needs a close by \
+                 {OWNER}. Nothing was written. Read urn:iki:ledger:item:1:condition for what \
+                 is missing, or send the close again with override= and the reason."
+            )
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    assert!(status(kernel, "1").contains("open"));
 }

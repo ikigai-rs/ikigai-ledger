@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased (0.27.6)
+## Unreleased (0.27.8)
+
+- **Upgrade every writing host before declaring `ledger:partyClosedBy`.** A 0.27.6 host ignores it and can count a close by any principal or by a writer with no verified principal. The declaration warns about this, and conditions without the term need no migration and behave as before.
+- A linked item party can require its standing `done` close to be committed by one of the principals named with `ledger:partyClosedBy` (ledger #4828). The condition still checks only the form of the evidence, and a claimed `author=` does not count as the committer. The plain and RDF faces and the JSON reason explain an unaccepted closer, and an override records that party as missing.
+- Vocabulary 0.27.8 adds `ledger:partyClosedBy` and `ledger:PartyClosedByShape`. To validate with the ikigai-shacl subset validator, use 0.8.1 or later for the shape's `sh:not`. Redeploy `/ns/ledger` when releasing.
+
+- The "oldest claim first" query in the README orders by `COALESCE(STR(?raised), STR(?created))`. oxigraph 0.5.14 (spareval 0.2.10) orders an `xsd:date` apart from an `xsd:dateTime`, as SPARQL 1.1 allows, so the typed form put every raised item before every hand-filed one; `tests/raised.rs` failed on any fresh resolve from 2026-12-09. **Upgrade:** a saved query that orders by `COALESCE(?raised, ?created)` should take the `STR` form; nothing stored changes.
+
+## 0.27.6
 
 - ⚠ **A host on an older release ignores a close condition and closes over it.** Upgrade every host that writes a ledger before the first condition is declared there: the store records no writer version, so the ledger cannot tell that another writer is older, and the operator confirms each writer by hand. The declaring write says so in its answer (`declared a close condition on #12 …; a host older than 0.27.6 writing this ledger will close it without checking`), and the doctor's `condition-closed-unmet` lists each item closed done while its condition did not hold and with no override recorded, with the remedy.
 - ⚠ **`acknowledgment` is now a reserved ledger name.** A store that holds a ledger by that name makes `ikigai_ledger::condition::preflight` refuse to start, in one sentence that names the ledger and the remedy, changing nothing; it is never served under the Sink's name. Rename it before upgrading by running `ikigai_ledger::condition::RENAME_LEDGER_UPDATE` (`src/condition/rename_ledger.ru`, with `$FROM` and `$TO` filled) through `urn:iki:store:update` under root on the OLD release, against a backup: it rewrites every IRI that embeds the name, in every graph, and moves the ledger's graph, graveyard and session graph.

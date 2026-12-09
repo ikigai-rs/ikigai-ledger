@@ -43,6 +43,7 @@ impl std::ops::Deref for Checking {
 
 /// The release that first checks a close condition: a host older than it closes over one.
 pub(super) const FIRST_CHECKING_RELEASE: &str = "0.27.6";
+const FIRST_CLOSER_CHECKING_RELEASE: &str = "0.27.8";
 
 /// The plain reason a ready condition is refused in this release: on the Sink and Delete's
 /// `when=`, or on the met resource's `{use}`, each with its own remedy.
@@ -106,6 +107,7 @@ pub(super) struct StoredRequirement {
     pub(super) link: Option<String>,
     pub(super) party_label: Option<String>,
     pub(super) principals: Vec<String>,
+    pub(super) closed_by: Vec<String>,
     pub(super) kinds: Vec<String>,
     pub(super) min: u64,
 }
@@ -114,13 +116,14 @@ pub(super) struct StoredRequirement {
 pub(super) async fn load(client: &StoreClient<'_, '_>, item: &str) -> Result<Option<Stored>> {
     let rows = client
         .select(&format!(
-            "SELECT ?c ?over ?r ?label ?link ?plabel ?principal ?kind ?min WHERE {{ {} }}",
+            "SELECT ?c ?over ?r ?label ?link ?plabel ?principal ?kind ?min ?closed_by WHERE {{ {} }}",
             client.in_graph(&format!(
                 "<{item}> <{close_when}> ?c . OPTIONAL {{ ?c <{over}> ?over }} \
                  OPTIONAL {{ ?c <{requires}> ?r . \
                    OPTIONAL {{ ?r <{label}> ?label }} OPTIONAL {{ ?r <{link}> ?link }} \
                    OPTIONAL {{ ?r <{plabel}> ?plabel }} OPTIONAL {{ ?r <{principal}> ?principal }} \
-                   OPTIONAL {{ ?r <{kind}> ?kind }} OPTIONAL {{ ?r <{min}> ?min }} }}",
+                   OPTIONAL {{ ?r <{kind}> ?kind }} OPTIONAL {{ ?r <{min}> ?min }} \
+                   OPTIONAL {{ ?r <{closed_by}> ?closed_by }} }}",
                 close_when = v::CLOSE_WHEN,
                 over = v::OVERRIDABLE,
                 requires = v::REQUIRES,
@@ -128,6 +131,7 @@ pub(super) async fn load(client: &StoreClient<'_, '_>, item: &str) -> Result<Opt
                 link = v::PARTY_LINK,
                 plabel = v::PARTY_LABEL,
                 principal = v::PARTY_PRINCIPAL,
+                closed_by = v::PARTY_CLOSED_BY,
                 kind = v::EVIDENCE_KIND,
                 min = v::MIN_PARTIES,
             ))
@@ -179,6 +183,11 @@ pub(super) async fn load(client: &StoreClient<'_, '_>, item: &str) -> Result<Opt
                 req.principals.push(principal);
             }
         }
+        if let Some(closer) = value(row, "closed_by") {
+            if !req.closed_by.contains(&closer) {
+                req.closed_by.push(closer);
+            }
+        }
         if let Some(kind) = value(row, "kind") {
             if !req.kinds.contains(&kind) {
                 req.kinds.push(kind);
@@ -191,6 +200,7 @@ pub(super) async fn load(client: &StoreClient<'_, '_>, item: &str) -> Result<Opt
     stored.requirements.sort_by_key(|req| req.number);
     for req in &mut stored.requirements {
         req.principals.sort();
+        req.closed_by.sort();
         req.kinds.sort();
     }
     Ok(Some(stored))
@@ -203,6 +213,7 @@ pub(super) struct Missing {
     pub(super) party: Option<String>,
     pub(super) why: String,
     pub(super) kind: Option<String>,
+    pub(super) closer: Option<String>,
 }
 
 /// The `?why` of the missing query's last branch: a list read before it ran is no longer whole.
@@ -324,6 +335,7 @@ pub(super) async fn missing(
                     party: row.get("party").map(|b| b.value.clone()),
                     why: row.get("why")?.value.clone(),
                     kind: row.get("kind").map(|b| b.value.clone()),
+                    closer: row.get("closer").map(|b| b.value.clone()),
                 })
             })
             .collect();
@@ -481,6 +493,7 @@ pub(super) enum Status {
     Open,
     NotDone,
     EvidenceMissing(Vec<String>),
+    CloserNotAccepted(Option<String>),
     NotAcknowledged,
     Away,
 }
@@ -492,6 +505,7 @@ impl Status {
             Status::Open => "open",
             Status::NotDone => "not-done",
             Status::EvidenceMissing(_) => "evidence-missing",
+            Status::CloserNotAccepted(_) => "closer-not-accepted",
             Status::NotAcknowledged => "not-acknowledged",
             Status::Away => "in-another-ledger",
         }
@@ -576,6 +590,8 @@ pub(super) async fn report(
                 Status::NotAcknowledged
             } else if mine.iter().any(|row| row.why == "evidence missing") {
                 Status::EvidenceMissing(mine.iter().filter_map(|row| row.kind.clone()).collect())
+            } else if let Some(row) = mine.iter().find(|row| row.why == "closer not accepted") {
+                Status::CloserNotAccepted(row.closer.clone())
             } else {
                 Status::Done
             }
@@ -651,6 +667,19 @@ fn capitalized(text: &str) -> String {
 }
 
 /// One party's line on the plain face, after its two-space indent.
+fn closer_words(req: &StoredRequirement, closer: Option<&str>, kinds: &[EvidenceKind]) -> String {
+    let actual = closer
+        .map(|iri| format!("by {iri}"))
+        .unwrap_or_else(|| "with no verified closer".to_string());
+    let evidence = if req.kinds.is_empty() {
+        String::new()
+    } else {
+        format!(", with {}", kinds_words(&req.kinds, kinds))
+    };
+    let accepted = req.closed_by.join(" or ");
+    format!("closed done {actual}{evidence}, but this requirement needs a close by {accepted}")
+}
+
 fn party_line(
     req: &StoredRequirement,
     party: &Party,
@@ -687,6 +716,7 @@ fn party_line(
             ),
             None => format!("acknowledged, but without {}", kinds_words(missing, kinds)),
         },
+        Status::CloserNotAccepted(closer) => closer_words(req, closer.as_deref(), kinds),
         Status::NotAcknowledged => "has not acknowledged".to_string(),
         Status::Away => format!(
             "in the ledger {}; its close evidence is not mirrored here",
@@ -719,6 +749,9 @@ fn party_clause(
         }
         Status::EvidenceMissing(missing) => {
             format!("{who} acknowledged without {}", kinds_words(missing, kinds))
+        }
+        Status::CloserNotAccepted(closer) => {
+            format!("{who} was {}", closer_words(req, closer.as_deref(), kinds))
         }
         Status::NotAcknowledged => format!("{who} has not acknowledged"),
         Status::Away => format!(
@@ -832,7 +865,8 @@ fn json_face(item: &Item, ledger: &Ledger, report: Option<&Report>) -> serde_jso
             "iri": report.stored.iri,
             "met": report.met(),
             "overridable": report.stored.overridable,
-            "requirements": report.stored.requirements.iter().map(|req| serde_json::json!({
+            "requirements": report.stored.requirements.iter().map(|req| {
+                let mut requirement = serde_json::json!({
                 "number": req.number,
                 "iri": req.iri,
                 "label": req.label,
@@ -841,14 +875,26 @@ fn json_face(item: &Item, ledger: &Ledger, report: Option<&Report>) -> serde_jso
                 "party_label": req.party_label,
                 "min_parties": req.link.as_ref().map(|_| req.min),
                 "evidence_kinds": req.kinds,
-                "parties": report.parties.get(&req.iri).into_iter().flatten().map(|(party, status)| serde_json::json!({
+                "parties": report.parties.get(&req.iri).into_iter().flatten().map(|(party, status)| {
+                    let mut entry = serde_json::json!({
                     "party": party.iri,
                     "display": party.display,
                     "status": status.json(),
                     "missing_kinds": match status { Status::EvidenceMissing(k) => k.clone(), _ => Vec::new() },
                     "by": party.by,
-                })).collect::<Vec<_>>(),
-            })).collect::<Vec<_>>(),
+                    });
+                    if let Status::CloserNotAccepted(closer) = status {
+                        entry["why"] = serde_json::json!("closer-not-accepted");
+                        entry["closer"] = serde_json::json!(closer);
+                    }
+                    entry
+                }).collect::<Vec<_>>(),
+                });
+                if !req.closed_by.is_empty() {
+                    requirement["party_closed_by"] = serde_json::json!(req.closed_by);
+                }
+                requirement
+            }).collect::<Vec<_>>(),
         })
     });
     serde_json::json!({
@@ -901,6 +947,9 @@ fn turtle_face(report: Option<&Report>) -> Result<Graph> {
         for principal in &req.principals {
             graph.insert(&t(&r, v::PARTY_PRINCIPAL, named(principal).into()));
         }
+        for closer in &req.closed_by {
+            graph.insert(&t(&r, v::PARTY_CLOSED_BY, named(closer).into()));
+        }
         for kind in &req.kinds {
             graph.insert(&t(&r, v::EVIDENCE_KIND, named(kind).into()));
         }
@@ -920,6 +969,9 @@ fn turtle_face(report: Option<&Report>) -> Result<Graph> {
         ));
         if let Some(party) = &row.party {
             graph.insert(&t(&m, v::MISSING_PARTY, named(party).into()));
+        }
+        if let Some(closer) = &row.closer {
+            graph.insert(&t(&m, v::COMMITTER, named(closer).into()));
         }
         if let Some(kind) = &row.kind {
             graph.insert(&t(&m, v::EVIDENCE_KIND, named(kind).into()));
@@ -1034,8 +1086,9 @@ impl Endpoint for ConditionEndpoint {
                     .summary(
                         "Declare the close condition, replacing any: one ledger:Condition in \
                          Turtle, checked against ledger:ConditionShape before anything is \
-                         written. Needs `urn:cap:ledger:write:{ledger}`. A host older than this \
-                         release writing the same ledger closes the item without checking.",
+                         written. Needs `urn:cap:ledger:write:{ledger}`. A host older than \
+                         0.27.6 closes without checking the condition, and a host on 0.27.6 \
+                         or 0.27.7 ignores ledger:partyClosedBy.",
                     )
                     .input(ledger_arg("item:{id}:condition"))
                     .input(flight::item_id_input())
@@ -1136,6 +1189,7 @@ impl ConditionEndpoint {
             v::COMMITTED_AT,
             datetime(now)
         ));
+        let mut restricts_closer = false;
         for (index, req) in declaration.requirements.iter().enumerate() {
             let r = format!("{condition}:requirement:{}", index + 1);
             triples.push_str(&format!(
@@ -1149,7 +1203,19 @@ impl ConditionEndpoint {
                 literal(&req.label)
             ));
             match &req.parties {
-                Parties::Items { link, label } => {
+                Parties::Items {
+                    link,
+                    label,
+                    closed_by,
+                } => {
+                    restricts_closer |= !closed_by.is_empty();
+                    for closer in closed_by {
+                        triples.push_str(&format!(
+                            "<{r}> <{}> {} .\n",
+                            v::PARTY_CLOSED_BY,
+                            sparql::iri(closer, "content")?
+                        ));
+                    }
                     triples.push_str(&format!("<{r}> <{}> <{link}> .\n", v::PARTY_LINK));
                     if let Some(label) = label {
                         triples.push_str(&format!(
@@ -1201,6 +1267,19 @@ impl ConditionEndpoint {
         ops.push(touch_dated(client, &item.iri, now, None, ""));
         guarded_update(client, &[&item.iri], &batch(&ops)).await?;
         let n = declaration.requirements.len();
+        if restricts_closer {
+            return Ok(plain(format!(
+                "The close condition on {} was declared with {n} {} ({condition}), but hosts \
+                 older than {FIRST_CLOSER_CHECKING_RELEASE} ignore ledger:partyClosedBy and \
+                 may count closes by other principals or by writers with no verified principal.\n",
+                item.short(),
+                if n == 1 {
+                    "requirement"
+                } else {
+                    "requirements"
+                },
+            )));
+        }
         Ok(plain(format!(
             "declared a close condition on {} with {n} {} ({condition}); a host older than {} \
              writing this ledger will close it without checking\n",
@@ -1907,6 +1986,7 @@ fn predict(
                     party: Some(principal.to_string()),
                     why: "evidence missing".to_string(),
                     kind: Some(kind.clone()),
+                    closer: None,
                 });
             }
         }

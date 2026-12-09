@@ -99,6 +99,7 @@ Every new term lives in `src/vocabulary.ttl` under `ledger:`, like the rest.
 | `rdfs:label` | on a requirement | Its name in words, shown on every face (`each dependent repository moves its pin`). Required. |
 | `ledger:partyLink` | property, requirement to one of `ledger:parent`, `ledger:related`, `ledger:blocks` | The parties are the items linked to the condition's item by this link (see "Item parties"). |
 | `ledger:partyLabel` | property, requirement to a label literal | Optional, at most one, only with `ledger:partyLink`: only linked items holding this label are parties. |
+| `ledger:partyClosedBy` | property, requirement to a principal IRI | Optional and repeatable, only with `ledger:partyLink`. One of these principals must be the verified committer of each party item's standing close. |
 | `ledger:partyPrincipal` | property, requirement to a principal IRI | Repeatable. The parties are these principals (see "Principal parties"), each the principal's own IRI, as a capability carries it: the scope form `urn:cap:principal:{iri}` is refused, naming the IRI to give. A requirement has `partyLink` or `partyPrincipal`, never both. |
 | `ledger:evidenceKind` | property, requirement to an evidence kind IRI | Repeatable, possibly none. Every party's part must carry evidence of every kind listed. |
 | `ledger:minParties` | property, requirement to `xsd:positiveInteger` | Optional, default 1. A requirement whose party set is smaller does not hold. For principal parties it is always the number listed. |
@@ -212,6 +213,14 @@ close is the acknowledgment, and it already records who made it. That is the clo
 `ledger:committer`, which held `close:{ledger}` or `write:{ledger}` on the party's ledger. So the
 party item's dispatcher closes it with `evidence=` the PR and the CI run, as it already does, and
 the condition on the parent sees that.
+
+A linked-item requirement can name one or more principal IRIs with `ledger:partyClosedBy`.
+When it does, the standing close must also have one of those IRIs as its `ledger:committer`.
+The ledger compares only IRIs. A close with no verified principal cannot match, and claiming
+an `author=` does not change whose close it is. A checker can inspect a run and pin outside the
+ledger, then close the party item under its own identity. A requirement without the term still
+accepts any closer. Hosts older than 0.27.8 ignore the new term, so upgrade writers before
+declaring it.
 
 ### Principal parties: an acknowledgment, as a comment of its own kind
 

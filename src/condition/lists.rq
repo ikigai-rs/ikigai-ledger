@@ -4,6 +4,7 @@
 # One row per IRI the missing query may read, by the list it goes in:
 #   conditions       the item's close condition (one, unless a write is in flight);
 #   requirements     that condition's requirements;
+#   restricted       the requirements that name accepted close committers;
 #   parties          the items linked to the item (parent, blocks, related both ways);
 #   events           the status events of those parties;
 #   away             the item's mirror and cross-ledger link nodes;
@@ -13,7 +14,8 @@
 # The ledger fills two placeholders: $GRAPH, the ledger's graph, and $ITEM, the item, each as
 # an IRI. To audit the ledger's answer, run this through urn:iki:store:graph-select under the
 # ledger's graph read grant, put each list's IRIs (as `<iri>`, separated by spaces) into
-# missing.rq's placeholder of the same name in capitals, and run that.
+# missing.rq's placeholder of the same name in capitals, and run that. When the restricted
+# list is empty, the marked closer clause can be left out.
 #
 # Why lists: the store's narrow write door copies the quads an update's patterns can match,
 # found by their constants and by the IRIs a VALUES block in the same group lists. A pattern
@@ -29,6 +31,10 @@ SELECT DISTINCT ?list ?iri WHERE {
     } UNION {
       $ITEM ledger:closeWhen ?c . ?c ledger:requires ?iri .
       BIND("requirements" AS ?list)
+    } UNION {
+      $ITEM ledger:closeWhen ?c . ?c ledger:requires ?iri .
+      ?iri ledger:partyClosedBy ?accepted .
+      BIND("restricted" AS ?list)
     } UNION {
       { ?iri ledger:parent $ITEM } UNION { ?iri ledger:blocks $ITEM }
       UNION { ?iri ledger:related $ITEM } UNION { $ITEM ledger:related ?iri }

@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-ledger"
-version = "0.27.6"
+version = "0.27.8"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
@@ -149,5 +149,6 @@ ikigai-vocab = "0.5.7"
 # `urn:shacl:validate` for `tests/write_shapes.rs` (ledger #3724): the write-shape hook issues
 # it through the kernel and links nothing of it. Default features off: the subset validator,
 # with no rudof and no network stack, which is all a `sh:minCount` shape needs.
-# 0.8.0 shares core 0.5.
-ikigai-shacl = { version = "0.8.0", default-features = false }
+# 0.8.0 shares core 0.5. The published PartyClosedByShape uses sh:not to distinguish
+# a principal IRI from a capability scope. The subset validator gained sh:not in 0.8.1.
+ikigai-shacl = { version = "0.8.1", default-features = false }
