@@ -5,7 +5,8 @@
 //! urn:iki:ledger:{ledger}:item:{id}:condition                Source  read:     what is still missing
 //!                                                            Sink    write:    declare (when=close, Turtle)
 //!                                                            Delete  write:    remove (when=close)
-//! urn:iki:ledger:{ledger}:item:{id}:condition:use:{use}:met  Exists  read:     does it hold?
+//! urn:iki:ledger:{ledger}:item:{id}:condition:use:{use}:met    Exists  read: does it hold?
+//! urn:iki:ledger:{ledger}:item:{id}:condition:use:{use}:stuck  Exists  read: is it stuck?
 //! urn:iki:ledger:{ledger}:acknowledgment                     Sink    comment:  a principal party's part
 //! urn:iki:ledger:evidence-kind:name:{name}                   Source  any read: a kind this host registers
 //!                                                            Exists
@@ -203,6 +204,114 @@ pub(super) struct Missing {
     pub(super) party: Option<String>,
     pub(super) why: String,
     pub(super) kind: Option<String>,
+    principal: bool,
+    withdrawn: bool,
+    class: Class,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum Class {
+    #[default]
+    Waiting,
+    NeedsAPerson,
+}
+
+impl Class {
+    fn term(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::NeedsAPerson => "needs-a-person",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::NeedsAPerson => "needs a person",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Met,
+    Waiting,
+    Stuck,
+}
+
+impl State {
+    fn of(rows: &[Missing]) -> Self {
+        if rows.is_empty() {
+            Self::Met
+        } else if rows.iter().all(|row| row.class == Class::NeedsAPerson) {
+            Self::Stuck
+        } else {
+            Self::Waiting
+        }
+    }
+
+    fn term(self) -> &'static str {
+        match self {
+            Self::Met => "met",
+            Self::Waiting => "waiting",
+            Self::Stuck => "stuck",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Self::Met => "met",
+            Self::Waiting => "is waiting",
+            Self::Stuck => "cannot be met as things stand",
+        }
+    }
+}
+
+impl Missing {
+    fn from_row(row: &crate::sparql::Row) -> Option<Self> {
+        let value = |key| row.get(key).map(|b| b.value.clone());
+        let yes = |key| row.get(key).is_some_and(|b| b.value == "true");
+        Some(Self {
+            requirement: value("req").unwrap_or_default(),
+            party: value("party"),
+            why: value("why")?,
+            kind: value("kind"),
+            principal: yes("principal"),
+            withdrawn: yes("withdrawn"),
+            class: Class::default(),
+        })
+    }
+}
+
+/// The only classification of gaps. A transient or unrecognized reason never claims
+/// that work has stopped. A shortage can make progress as long as a party is still waiting.
+fn classify(rows: &mut [Missing], kinds: &[EvidenceKind]) {
+    for row in rows.iter_mut() {
+        row.class = match row.why.as_str() {
+            "closed, not done" | "in another ledger" => Class::NeedsAPerson,
+            "not acknowledged" if row.withdrawn => Class::NeedsAPerson,
+            "evidence missing"
+                if !row.principal
+                    || row
+                        .kind
+                        .as_ref()
+                        .is_some_and(|iri| !kinds.iter().any(|kind| kind.iri() == *iri)) =>
+            {
+                Class::NeedsAPerson
+            }
+            _ => Class::Waiting,
+        };
+    }
+    let in_progress: std::collections::BTreeSet<_> = rows
+        .iter()
+        .filter(|row| row.party.is_some() && row.class == Class::Waiting)
+        .map(|row| row.requirement.clone())
+        .collect();
+    for row in rows {
+        if row.why == "too few parties" && !in_progress.contains(&row.requirement) {
+            row.class = Class::NeedsAPerson;
+        }
+    }
 }
 
 /// The `?why` of the missing query's last branch: a list read before it ran is no longer whole.
@@ -316,23 +425,14 @@ pub(super) async fn missing(
             }));
         }
         let rows = client.select(&text).await?;
-        out = rows
-            .iter()
-            .filter_map(|row| {
-                Some(Missing {
-                    requirement: row.get("req").map(|b| b.value.clone()).unwrap_or_default(),
-                    party: row.get("party").map(|b| b.value.clone()),
-                    why: row.get("why")?.value.clone(),
-                    kind: row.get("kind").map(|b| b.value.clone()),
-                })
-            })
-            .collect();
+        out = rows.iter().filter_map(Missing::from_row).collect();
         if !out.iter().any(|row| row.why == CHANGED) {
             break;
         }
     }
     out.sort();
     out.dedup();
+    classify(&mut out, kinds);
     Ok(Ok(out))
 }
 
@@ -512,6 +612,10 @@ impl Report {
         self.too_many.is_none() && self.rows.is_empty()
     }
 
+    fn state(&self) -> State {
+        State::of(&self.rows)
+    }
+
     fn requirement_met(&self, req: &StoredRequirement) -> bool {
         !self.rows.iter().any(|row| row.requirement == req.iri)
     }
@@ -652,6 +756,7 @@ fn capitalized(text: &str) -> String {
 
 /// One party's line on the plain face, after its two-space indent.
 fn party_line(
+    report: &Report,
     req: &StoredRequirement,
     party: &Party,
     status: &Status,
@@ -693,7 +798,23 @@ fn party_line(
             party.away.as_deref().unwrap_or("another")
         ),
     };
-    format!("{name}: {what}.")
+    let mut rows = report
+        .rows
+        .iter()
+        .filter(|row| row.requirement == req.iri && row.party.as_deref() == Some(&party.iri))
+        .peekable();
+    if rows.peek().is_some_and(|row| row.withdrawn) {
+        return format!(
+            "{name}: withdrew its acknowledgment and has not acknowledged again (needs a person)."
+        );
+    }
+    let classes: std::collections::BTreeSet<_> = rows.map(|row| row.class).collect();
+    let qualifier = match classes.len() {
+        0 => String::new(),
+        1 => format!(" ({})", classes.first().expect("one class").words()),
+        _ => " (waiting for some evidence and needs a person for the rest)".into(),
+    };
+    format!("{name}: {what}{qualifier}.")
 }
 
 /// What one party still lacks, for a refusal: `#15 is open`.
@@ -781,11 +902,15 @@ pub(super) fn resource_iri(ledger: &Ledger, item: &Item) -> String {
 }
 
 /// The plain face.
-fn plain_face(item: &Item, report: Option<&Report>, kinds: &[EvidenceKind]) -> String {
-    let short = item.short();
+fn plain_face(short: &str, report: Option<&Report>, kinds: &[EvidenceKind]) -> String {
     let Some(report) = report else {
         return format!("{short}: no close condition. No ready condition.\n");
     };
+    if report.rows.iter().any(|row| row.why == CHANGED) {
+        return format!(
+            "{short}: close condition is waiting while its records change. Read it again. No ready condition.\n"
+        );
+    }
     let total = report.stored.requirements.len();
     let met = report
         .stored
@@ -795,7 +920,7 @@ fn plain_face(item: &Item, report: Option<&Report>, kinds: &[EvidenceKind]) -> S
         .count();
     let mut text = format!(
         "{short}: close condition {}; {met} of {total} {} met.{} No ready condition.\n",
-        if report.met() { "met" } else { "not met" },
+        report.state().words(),
         if total == 1 {
             "requirement"
         } else {
@@ -809,7 +934,7 @@ fn plain_face(item: &Item, report: Option<&Report>, kinds: &[EvidenceKind]) -> S
     );
     for req in &report.stored.requirements {
         text.push_str(&format!(
-            "requirement {}, {}: {}; {}.\n",
+            "requirement {}, {}: {}; {}{}.\n",
             req.number,
             req.label,
             if report.requirement_met(req) {
@@ -817,10 +942,21 @@ fn plain_face(item: &Item, report: Option<&Report>, kinds: &[EvidenceKind]) -> S
             } else {
                 "not met"
             },
-            count_words(report, req)
+            count_words(report, req),
+            match report
+                .rows
+                .iter()
+                .find(|row| row.requirement == req.iri && row.why == "too few parties")
+            {
+                Some(row) => format!(" ({})", row.class.words()),
+                None => String::new(),
+            }
         ));
         for (party, status) in report.parties.get(&req.iri).into_iter().flatten() {
-            text.push_str(&format!("  {}\n", party_line(req, party, status, kinds)));
+            text.push_str(&format!(
+                "  {}\n",
+                party_line(report, req, party, status, kinds)
+            ));
         }
     }
     text
@@ -831,6 +967,14 @@ fn json_face(item: &Item, ledger: &Ledger, report: Option<&Report>) -> serde_jso
         serde_json::json!({
             "iri": report.stored.iri,
             "met": report.met(),
+            "state": report.state().term(),
+            "missing": report.rows.iter().map(|row| serde_json::json!({
+                "requirement": (!row.requirement.is_empty()).then_some(&row.requirement),
+                "party": row.party,
+                "why": row.why,
+                "kind": row.kind,
+                "class": row.class.term(),
+            })).collect::<Vec<_>>(),
             "overridable": report.stored.overridable,
             "requirements": report.stored.requirements.iter().map(|req| serde_json::json!({
                 "number": req.number,
@@ -871,6 +1015,11 @@ fn turtle_face(report: Option<&Report>) -> Result<Graph> {
     graph.insert(&t(&c, v::ext::TYPE, named(v::CONDITION_CLASS).into()));
     graph.insert(&t(
         &c,
+        v::CONDITION_STATE,
+        model::plain(report.state().term()),
+    ));
+    graph.insert(&t(
+        &c,
         v::OVERRIDABLE,
         oxrdf::Literal::from(report.stored.overridable).into(),
     ));
@@ -908,11 +1057,14 @@ fn turtle_face(report: Option<&Report>) -> Result<Graph> {
     for (n, row) in report.rows.iter().enumerate() {
         let m = named(&format!("{}:missing:{}", report.stored.iri, n + 1));
         graph.insert(&t(&m, v::ext::TYPE, named(v::MISSING_CLASS).into()));
-        graph.insert(&t(
-            &m,
-            v::MISSING_REQUIREMENT,
-            named(&row.requirement).into(),
-        ));
+        graph.insert(&t(&m, v::MISSING_ROW_CLASS, model::plain(row.class.term())));
+        if !row.requirement.is_empty() {
+            graph.insert(&t(
+                &m,
+                v::MISSING_REQUIREMENT,
+                named(&row.requirement).into(),
+            ));
+        }
         graph.insert(&t(
             &m,
             v::MISSING_WHY,
@@ -992,7 +1144,7 @@ impl Endpoint for ConditionEndpoint {
                 } else if want == TURTLE {
                     uncached_face(String::new(), Some(turtle_face(report.as_ref())?), TURTLE)?
                 } else {
-                    plain(plain_face(&item, report.as_ref(), &self.kinds))
+                    plain(plain_face(&item.short(), report.as_ref(), &self.kinds))
                 };
                 Ok(cached_in(repr, &graph))
             }
@@ -1252,17 +1404,19 @@ impl ConditionEndpoint {
     }
 }
 
-/// `urn:iki:ledger:{ledger}:item:{id}:condition:use:{use}:met`.
+/// The `met` and `stuck` Exists resources use the same read, differing only in
+/// which computed state they test for.
 #[derive(Clone)]
-pub(super) struct MetEndpoint {
+pub(super) struct ConditionExists {
     pub(super) kinds: Kinds,
+    pub(super) stuck: bool,
 }
 
 #[async_trait]
-impl Endpoint for MetEndpoint {
+impl Endpoint for ConditionExists {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         if inv.request.verb != Verb::Exists {
-            return Err(unsupported("ledger-condition-met", inv.request.verb));
+            return Err(unsupported(self.name(), inv.request.verb));
         }
         let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
         let id = flight::part_id(inv)?;
@@ -1283,34 +1437,56 @@ impl Endpoint for MetEndpoint {
             }
             Err(other) => return Err(other),
         };
-        let holds = load(&client, &item.iri).await?.is_some()
-            && missing(&client, &item.iri, &self.kinds)
+        let matches = if load(&client, &item.iri).await?.is_none() {
+            false
+        } else {
+            let rows = missing(&client, &item.iri, &self.kinds)
                 .await?
-                .map_err(|too_many| too_many.read(&item.short()))?
-                .is_empty();
+                .map_err(|too_many| too_many.read(&item.short()))?;
+            State::of(&rows) == if self.stuck { State::Stuck } else { State::Met }
+        };
         Ok(cached_in(
-            plain(if holds { "true\n" } else { "false\n" }),
+            plain(if matches { "true\n" } else { "false\n" }),
             &client.ledger().graph(),
         ))
     }
 
     fn name(&self) -> &str {
-        "ledger-condition-met"
+        if self.stuck {
+            "ledger-condition-stuck"
+        } else {
+            "ledger-condition-met"
+        }
     }
 
     fn describe(&self) -> Description {
-        Description::new("ledger-condition-met")
-            .title("Does the item's close condition hold?")
-            .summary(
+        let (title, summary, action, pattern) = if self.stuck {
+            (
+                "Does the item's close condition need a person?",
+                "`true` when the item carries a close condition that cannot be met as things stand. \
+                 `false` when the condition is met or waiting, when the item has none, or when \
+                 there is no such item. `ready` is refused in this release.",
+                "Whether the close condition is stuck.",
+                "item:{id}:condition:use:{use}:stuck",
+            )
+        } else {
+            (
+                "Does the item's close condition hold?",
                 "`true` when the item carries a close condition and it holds now; `false` when it \
                  does not hold, when the item has none, and when there is no such item. `ready` \
                  is refused in this release.",
+                "Whether the close condition holds.",
+                "item:{id}:condition:use:{use}:met",
             )
+        };
+        Description::new(self.name())
+            .title(title)
+            .summary(summary)
             .verb(Verb::Meta)
             .action(read_action(
                 ikigai_core::ActionSpec::new(Verb::Exists)
-                    .summary("Whether the close condition holds.")
-                    .input(ledger_arg("item:{id}:condition:use:{use}:met"))
+                    .summary(action)
+                    .input(ledger_arg(pattern))
                     .input(flight::item_id_input())
                     .input(
                         ArgSpec::new("use")
@@ -1907,6 +2083,9 @@ fn predict(
                     party: Some(principal.to_string()),
                     why: "evidence missing".to_string(),
                     kind: Some(kind.clone()),
+                    principal: true,
+                    withdrawn: false,
+                    class: Class::default(),
                 });
             }
         }
@@ -2231,11 +2410,89 @@ pub(super) async fn refusal_now(
 
 // ---------------------------------------------------------------------- the doctor
 
-/// The doctor's three condition checks, in the order they report.
-pub(super) const CHECKS: [&str; 3] = [
+pub(super) struct StuckItem<'a> {
+    number: i64,
+    iri: String,
+    first: Missing,
+    binding: &'a crate::sparql::Row,
+}
+
+impl StuckItem<'_> {
+    fn reason(&self, ledger: &Ledger, kinds: &[EvidenceKind]) -> String {
+        let who = self
+            .binding
+            .get("partyNumber")
+            .and_then(|b| b.as_i64())
+            .map(|number| ledger.number(number))
+            .or_else(|| self.first.party.clone())
+            .unwrap_or_default();
+        let requirement = self
+            .binding
+            .get("requirementLabel")
+            .map_or_else(|| self.first.requirement.as_str(), |b| &b.value);
+        match self.first.why.as_str() {
+            "too few parties" => format!("Requirement \"{requirement}\" has too few parties."),
+            "closed, not done" => format!("{who} is closed, but not done."),
+            "evidence missing" => {
+                let kind = kind_words(self.first.kind.as_deref().unwrap_or_default(), kinds);
+                if self.first.principal {
+                    format!("{who} acknowledged without {kind}.")
+                } else {
+                    format!("{who} is closed done without {kind}.")
+                }
+            }
+            "not acknowledged" => {
+                format!("{who} withdrew its acknowledgment and has not acknowledged again.")
+            }
+            "in another ledger" => {
+                format!("{who} is in another ledger, and its close evidence is not readable here.")
+            }
+            _ => unreachable!("a stuck item has only gaps that need a person"),
+        }
+    }
+}
+
+/// The inventory and doctor consume the same rows, and run the same classifier as the
+/// one-item resource. Sort by item number and prefer a named party to a shortage.
+pub(super) fn stuck_open<'a>(
+    bindings: &'a [crate::sparql::Row],
+    kinds: &[EvidenceKind],
+) -> Vec<StuckItem<'a>> {
+    let mut items: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for row in bindings {
+        if let (Some(item), Some(number), Some(gap)) = (
+            row.get("item"),
+            row.get("number").and_then(|b| b.as_i64()),
+            Missing::from_row(row),
+        ) {
+            items
+                .entry((number, item.value.clone()))
+                .or_default()
+                .push((gap, row));
+        }
+    }
+    items
+        .into_iter()
+        .filter_map(|((number, iri), mut gaps)| {
+            gaps.sort_by(|(a, _), (b, _)| a.party.is_none().cmp(&b.party.is_none()).then(a.cmp(b)));
+            let (mut missing, bindings): (Vec<_>, Vec<_>) = gaps.into_iter().unzip();
+            classify(&mut missing, kinds);
+            (State::of(&missing) == State::Stuck).then(|| StuckItem {
+                number,
+                iri,
+                first: missing.remove(0),
+                binding: bindings[0],
+            })
+        })
+        .collect()
+}
+
+/// The doctor's condition checks, in the order they report.
+pub(super) const CHECKS: [&str; 4] = [
     "condition-closed-unmet",
     "condition-unknown-kind",
     "condition-empty",
+    "condition-stuck",
 ];
 
 /// Whether the ledger holds any close condition: the doctor runs its condition checks, and
@@ -2331,7 +2588,7 @@ pub(super) async fn problems(
             &iri,
             format!(
                 "{short}'s close condition names the evidence kind {kind}, which this host does \
-                 not register, so it can never hold"
+                 not register, so it cannot be met as things stand"
             ),
             format!(
                 "register the kind on every host that writes this ledger, or declare the \
@@ -2365,7 +2622,61 @@ pub(super) async fn problems(
             ),
         ));
     }
+    let rows = client
+        .select(&format!(
+            "{}SELECT DISTINCT {} ?partyNumber ?requirementLabel WHERE {{ {} }}",
+            cond::PREFIXES,
+            cond::OPEN_MISSING_COLUMNS,
+            cond::open_missing_pattern(&ledger.graph(), kinds, true)?,
+        ))
+        .await?;
+    for stuck in stuck_open(&rows, kinds) {
+        let short = ledger.number(stuck.number);
+        out.push(problem(
+            CHECKS[3],
+            stuck.number,
+            &stuck.iri,
+            format!(
+                "{short}'s close condition cannot be met as things stand. {}",
+                stuck.reason(&ledger, kinds)
+            ),
+            "reopen or fix the named party, or add a party if more are needed. Remove the \
+             condition or declare it again, or, if it allows an override, close with an \
+             override and give its reason."
+                .into(),
+        ));
+    }
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn a_stale_list_is_waiting_and_does_not_claim_the_requirements_are_met() {
+    let mut rows = vec![Missing {
+        requirement: String::new(),
+        party: Some("urn:party:new".into()),
+        why: CHANGED.into(),
+        kind: None,
+        principal: false,
+        withdrawn: false,
+        class: Class::default(),
+    }];
+    classify(&mut rows, &[]);
+    let report = Report {
+        stored: Stored {
+            iri: "urn:condition:test".into(),
+            overridable: true,
+            requirements: vec![StoredRequirement::default()],
+        },
+        too_many: None,
+        rows,
+        parties: BTreeMap::new(),
+    };
+    assert_eq!(report.state(), State::Waiting);
+    assert_eq!(
+        plain_face("#1", Some(&report), &[]),
+        "#1: close condition is waiting while its records change. Read it again. No ready condition.\n"
+    );
 }
 
 /// ★ **Each write enforces its own grant, past the kernel** (ledger #4825, the second review of

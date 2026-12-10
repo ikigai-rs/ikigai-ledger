@@ -292,15 +292,10 @@ pub fn missing_query(
 /// that it can sit inside another update's `WHERE` as a `FILTER NOT EXISTS` without meeting
 /// that update's own variables. Its prefixed names need [`PREFIXES`] ahead of the update.
 pub fn missing_pattern(item: &str, kinds: &[EvidenceKind], lists: &Lists) -> Result<String> {
-    let start = MISSING_QUERY
-        .find("#BEGIN\n")
-        .ok_or_else(|| Error::Endpoint("the missing query has no #BEGIN".to_string()))?
-        + "#BEGIN\n".len();
-    let end = MISSING_QUERY
-        .find("#END")
-        .ok_or_else(|| Error::Endpoint("the missing query has no #END".to_string()))?;
-    let body: String = MISSING_QUERY[start..end]
+    let query = missing_body()?;
+    let body: String = query
         .lines()
+        .filter(|line| !line.ends_with("# READ_ONLY"))
         .map(|line| match line.find('#') {
             Some(at) => &line[..at],
             None => line,
@@ -317,18 +312,72 @@ pub fn missing_pattern(item: &str, kinds: &[EvidenceKind], lists: &Lists) -> Res
     fill(&renamed, "", item, kinds, lists)
 }
 
+fn missing_body() -> Result<&'static str> {
+    let start = MISSING_QUERY
+        .find("#BEGIN\n")
+        .ok_or_else(|| Error::Endpoint("the missing query has no #BEGIN".to_string()))?
+        + "#BEGIN\n".len();
+    let end = MISSING_QUERY
+        .find("#END")
+        .ok_or_else(|| Error::Endpoint("the missing query has no #END".to_string()))?;
+    Ok(&MISSING_QUERY[start..end])
+}
+
+/// The same gaps for all open items with a close condition, evaluated in one snapshot.
+/// No VALUES lists are needed by this read: they scope the copy for a close's write, not
+/// the graph-select's snapshot. Without a prior list read there is no stale-list branch.
+pub(crate) fn open_missing_pattern(
+    graph: &str,
+    kinds: &[EvidenceKind],
+    diagnostics: bool,
+) -> Result<String> {
+    static LIST_VALUES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let lists = LIST_VALUES.get_or_init(|| {
+        regex::Regex::new(r"VALUES \?\w+ \{ \$[A-Z]+ \}").expect("constant pattern")
+    });
+    let (body, _) = missing_body()?
+        .split_once("} UNION { # STALE")
+        .ok_or_else(|| Error::Endpoint("the missing query has no stale-list branch".into()))?;
+    let body = lists
+        .replace_all(body, "")
+        .replace("# BULK_PROJECT_ITEM", "?item")
+        .replace("# BULK_GROUP_ITEM", "?item")
+        .replace(
+            "# BULK_PARTY_NUMBER",
+            if diagnostics {
+                "OPTIONAL { ?party ledger:number ?partyNumber }"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "# BULK_OPEN",
+            "?item a ledger:Item ; ledger:status ledger:open ; ledger:number ?number .",
+        )
+        .replace(
+            "# BULK_ITEMS",
+            "?item ledger:closeWhen ?countCondition ; ledger:status ledger:open . \
+             ?countCondition ledger:requires ?req .",
+        )
+        .replace("$ITEM", "?item")
+        .replace("$KINDS", &kind_rows(kinds));
+    let graph = crate::sparql::iri(graph, "graph")?;
+    let label = if diagnostics {
+        "OPTIONAL { ?req <http://www.w3.org/2000/01/rdf-schema#label> ?requirementLabel }"
+    } else {
+        ""
+    };
+    Ok(format!("GRAPH {graph} {{ {body} }} {label} }}"))
+}
+
+pub(crate) const OPEN_MISSING_COLUMNS: &str =
+    "?item ?number ?req ?party ?why ?kind ?principal ?withdrawn";
+
 /// The prefixes the template's names use, for an update that carries [`missing_pattern`].
 pub const PREFIXES: &str = "PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>\n\
                             PREFIX kind: <urn:iki:ledger:evidence-kind:name:>\n";
 
-fn fill(
-    template: &str,
-    graph: &str,
-    item: &str,
-    kinds: &[EvidenceKind],
-    lists: &Lists,
-) -> Result<String> {
-    let item = crate::sparql::iri(item, "item")?;
+fn kind_rows(kinds: &[EvidenceKind]) -> String {
     let rows: Vec<String> = kinds
         .iter()
         .map(|kind| {
@@ -339,10 +388,21 @@ fn fill(
             )
         })
         .collect();
+    rows.join(" ")
+}
+
+fn fill(
+    template: &str,
+    graph: &str,
+    item: &str,
+    kinds: &[EvidenceKind],
+    lists: &Lists,
+) -> Result<String> {
+    let item = crate::sparql::iri(item, "item")?;
     let mut filled = lists
         .filled(template)?
         .replace("$ITEM", &item)
-        .replace("$KINDS", &rows.join(" "));
+        .replace("$KINDS", &kind_rows(kinds));
     if !graph.is_empty() {
         filled = filled.replace("$GRAPH", &crate::sparql::iri(graph, "graph")?);
     }

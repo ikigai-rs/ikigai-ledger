@@ -646,7 +646,12 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
     // is also why `policy` and `ledgers` are in `ledger::RESERVED`. Putting them ahead
     // makes the tie deterministic instead of alphabetical.
     EndpointSpace::new()
-        .bind(Exact::new("urn:iki:ledger:ledgers"), LedgersEndpoint)
+        .bind(
+            Exact::new("urn:iki:ledger:ledgers"),
+            LedgersEndpoint {
+                kinds: kinds.clone(),
+            },
+        )
         .bind(
             UriTemplate::parse("urn:iki:ledger:policy:{name}").expect("a constant template"),
             PolicyEndpoint {
@@ -720,8 +725,16 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
         )
         .bind(
             ItemPartGrammar::with_value_then("condition:use", "use", "met"),
-            condition::MetEndpoint {
+            condition::ConditionExists {
                 kinds: Arc::clone(&kinds),
+                stuck: false,
+            },
+        )
+        .bind(
+            ItemPartGrammar::with_value_then("condition:use", "use", "stuck"),
+            condition::ConditionExists {
+                kinds: Arc::clone(&kinds),
+                stuck: true,
             },
         )
         .bind(
@@ -8889,7 +8902,9 @@ impl Endpoint for PolicyEndpoint {
 /// error now that a ledger needs two tokens per direction, and a ledger quietly left out of
 /// the answer is indistinguishable from one with nothing filed in it.
 #[derive(Clone)]
-struct LedgersEndpoint;
+struct LedgersEndpoint {
+    kinds: condition::Kinds,
+}
 
 #[async_trait]
 impl Endpoint for LedgersEndpoint {
@@ -8910,7 +8925,7 @@ impl Endpoint for LedgersEndpoint {
         // ⚠ The counter is found by a DISTINCT subquery, not joined: a join multiplies
         // every item row by the number of counter subjects, and a second one (a hand edit,
         // or an item typed `ledger:Counter` before append refused that) doubled every count.
-        let query = format!(
+        let totals = format!(
             "SELECT ?g (COUNT(DISTINCT ?item) AS ?items) \
              (COUNT(DISTINCT ?openItem) AS ?open) WHERE {{\n  \
              {{ SELECT DISTINCT ?g WHERE {{ GRAPH ?g {{ ?counter <{type_}> <{counter_class}> }} }} }}\n  \
@@ -8969,34 +8984,59 @@ impl Endpoint for LedgersEndpoint {
             granted
         };
 
-        let mut found: Vec<(Ledger, i64, i64)> = Vec::new();
-        for ledger in candidates {
+        let mut found = Vec::new();
+        for ledger in &candidates {
             let client = StoreClient::new(inv, ledger.clone());
-            // At most one row: the scoped dataset holds one graph.
-            if let Some(row) = client.select(&query).await?.first() {
-                found.push((ledger, count(row, "items"), count(row, "open")));
+            // One snapshot per visible graph. The independent aggregate arm does not
+            // multiply item counts by gaps. LATERAL only evaluates its right side for a
+            // row from its left side. The graph-local EXISTS yields one row if any
+            // condition is declared, and none otherwise, so a ledger without conditions
+            // pays only for the totals and a predicate lookup.
+            use crate::condition as cond;
+            let graph = ledger.graph();
+            let graph_iri = crate::sparql::iri(&graph, "graph")?;
+            let query = format!(
+                "{}SELECT ?g ?items ?open {} WHERE {{ {{ {totals} }} UNION {{ \
+                 {{ FILTER EXISTS {{ GRAPH {graph_iri} {{ ?declaredItem ledger:closeWhen ?declaredCondition }} }} }} \
+                 LATERAL {{ {} }} }} }}",
+                cond::PREFIXES,
+                cond::OPEN_MISSING_COLUMNS,
+                cond::open_missing_pattern(&graph, &self.kinds, false)?,
+            );
+            let rows = client.select(&query).await?;
+            if let Some(row) = rows.iter().find(|row| row.contains_key("g")) {
+                found.push((
+                    ledger,
+                    count(row, "items"),
+                    count(row, "open"),
+                    condition::stuck_open(&rows, &self.kinds).len(),
+                ));
             }
         }
         found.sort_by(|a, b| a.0.name().cmp(b.0.name()));
 
         if want == JSON {
-            return Ok(json_face(json::render(&json::LedgersDocument {
-                schema: json::SCHEMA,
-                ledgers: found
-                    .iter()
-                    .map(|(ledger, total, open)| json::LedgerSummary {
-                        name: ledger.name().to_string(),
-                        graph: ledger.graph(),
-                        open: *open,
-                        total: *total,
-                    })
-                    .collect(),
-            })?));
+            return Ok(cached_in_ledgers(
+                json_repr(json::render(&json::LedgersDocument {
+                    schema: json::SCHEMA,
+                    ledgers: found
+                        .iter()
+                        .map(|(ledger, total, open, stuck)| json::LedgerSummary {
+                            name: ledger.name().to_string(),
+                            graph: ledger.graph(),
+                            open: *open,
+                            total: *total,
+                            condition_stuck: *stuck,
+                        })
+                        .collect(),
+                })?),
+                &candidates,
+            ));
         }
 
         if want == TURTLE {
             let mut graph = Graph::new();
-            for (ledger, items, open) in &found {
+            for (ledger, items, open, stuck) in &found {
                 let Ok(subject) = oxrdf::NamedNode::new(ledger.prefix().trim_end_matches(':'))
                 else {
                     continue;
@@ -9017,8 +9057,15 @@ impl Endpoint for LedgersEndpoint {
                     v::OPEN_COUNT,
                     model::typed(&open.to_string(), v::ext::XSD_INTEGER),
                 );
+                push(
+                    v::CONDITION_STUCK_COUNT,
+                    oxrdf::Literal::from(*stuck as u64).into(),
+                );
             }
-            return face(String::new(), Some(graph), want);
+            return Ok(cached_in_ledgers(
+                uncached_face(String::new(), Some(graph), want)?,
+                &candidates,
+            ));
         }
 
         let mut text = if found.is_empty() {
@@ -9026,9 +9073,14 @@ impl Endpoint for LedgersEndpoint {
         } else {
             found
                 .iter()
-                .map(|(ledger, items, open)| {
+                .map(|(ledger, items, open, stuck)| {
+                    let extra = match stuck {
+                        0 => String::new(),
+                        1 => " (1 open item with a stuck close condition)".into(),
+                        n => format!(" ({n} open items with a stuck close condition)"),
+                    };
                     format!(
-                        "{:<24}  {open:>5} open  {items:>5} total  {}\n",
+                        "{:<24}  {open:>5} open  {items:>5} total  {}{extra}\n",
                         ledger.name(),
                         ledger.graph()
                     )
@@ -9036,7 +9088,7 @@ impl Endpoint for LedgersEndpoint {
                 .collect()
         };
         text.push_str(&format!("\n{} ledger(s)\n", found.len()));
-        face(text, None, want)
+        Ok(cached_in_ledgers(plain(text), &candidates))
     }
 
     fn name(&self) -> &str {
@@ -9049,7 +9101,8 @@ impl Endpoint for LedgersEndpoint {
                 .title("Which ledgers exist")
                 .summary(
                     "Every ledger this capability may read, with how many items each holds \
-                     and the named graph it lives in. A ledger exists once something has \
+                     and the named graph it lives in, plus how many open items have a stuck \
+                     close condition. A ledger exists once something has \
                      been filed in it; there is no create and no destroy, because the \
                      capability is what makes one real. The listing is FILTERED by the \
                      caller's own read grants, so it answers what you may read rather than \
