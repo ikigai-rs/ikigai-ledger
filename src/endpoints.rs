@@ -8988,14 +8988,20 @@ impl Endpoint for LedgersEndpoint {
         for ledger in &candidates {
             let client = StoreClient::new(inv, ledger.clone());
             // One snapshot per visible graph. The independent aggregate arm does not
-            // multiply item counts by gaps, and the gap arm returns only missing rows
-            // belonging to open items that declare a condition.
+            // multiply item counts by gaps. LATERAL only evaluates its right side for a
+            // row from its left side. The graph-local EXISTS yields one row if any
+            // condition is declared, and none otherwise, so a ledger without conditions
+            // pays only for the totals and a predicate lookup.
             use crate::condition as cond;
+            let graph = ledger.graph();
+            let graph_iri = crate::sparql::iri(&graph, "graph")?;
             let query = format!(
-                "{}SELECT ?g ?items ?open {} WHERE {{ {{ {totals} }} UNION {{ {} }} }}",
+                "{}SELECT ?g ?items ?open {} WHERE {{ {{ {totals} }} UNION {{ \
+                 {{ FILTER EXISTS {{ GRAPH {graph_iri} {{ ?declaredItem ledger:closeWhen ?declaredCondition }} }} }} \
+                 LATERAL {{ {} }} }} }}",
                 cond::PREFIXES,
                 cond::OPEN_MISSING_COLUMNS,
-                cond::open_missing_pattern(&ledger.graph(), &self.kinds, false)?,
+                cond::open_missing_pattern(&graph, &self.kinds, false)?,
             );
             let rows = client.select(&query).await?;
             if let Some(row) = rows.iter().find(|row| row.contains_key("g")) {
