@@ -46,7 +46,11 @@ The explicit input provides reproducible answers without any of those transition
 ## Wake conditions
 
 Use a separate optional `ledger:revisitWhen` pointing to a `ledger:Condition`; do not overload
-`closeWhen` or reserved `readyWhen`. Reuse the close condition's labeled requirements,
+`closeWhen` or reserved `readyWhen`. Extend the existing condition resource with `when=revisit`,
+condition nodes `{item}:condition:revisit:{ulid}`, requirements `{condition}:requirement:{n}`,
+and the Exists resource `{item}:condition:use:revisit:met`. The reserved `readyWhen` is a hold
+that automatically makes an item eligible for `next` when it holds. This item needs a revisit
+signal instead: a person or dispatcher must decide whether to resume, even when it holds. Reuse the close condition's labeled requirements,
 conjunction, `minParties`, linked party selection, status/evidence vocabulary and readable
 explanations where their meaning matches. It is a *revisit signal*, not permission to close or
 resume. In particular, a linked-party requirement can express another item closed **done**;
@@ -60,8 +64,8 @@ referenced item access and bounds before storing them.
 
 | Trigger | Cost and recommendation | Evaluation |
 |---|---|---|
-| One same-ledger item closes, or gains a label | Bounded indexed lookup; fixed typed requirement. | On read of the revisit result, from the same ledger snapshot. |
-| Count of a bounded linked party set reaches a threshold | Aggregate over the declared set; cap party count and query size as close checks do. | On read; benchmark and page candidates before batch evaluation, without truncating the answer. |
+| One same-ledger item closes, or gains a label | Bounded indexed lookup; reuse the existing done requirement where it fits; a label variant awaits the decision below. | On read of the revisit result, from the same ledger snapshot. |
+| Count of a bounded linked party set reaches a threshold | A proposed variant aggregates over the declared set; cap party count and query size as close checks do. | On read; benchmark and page candidates before batch evaluation, without truncating the answer. |
 | Arbitrary ledger ASK | Unbounded query cost, unclear dependencies and potentially sensitive data. Do not accept caller-provided SPARQL in the first build; use reviewed typed templates. | No execution. |
 | ASK over another graph | Also requires cross-graph grants, invalidation of every dependency and a failure policy. Defer to a separate design; do not run with the ledger's authority. | No execution. |
 
@@ -88,21 +92,55 @@ why each needs review. Page deterministically and do not silently drop uncheckab
 The sweep also asks `deferred=undated` to find open deferred items without a date; it is not a
 synonym for due. These filters inherit normal ledger grants, sorting, pagination and totals.
 
-Expose Source/Sink/Delete for date and condition inspection and maintenance at the singular,
-keyed `urn:iki:ledger:item:{id}:revisit` (and the existing ledger-qualified form). Source says
-whether deferred, its date or `no date`, and the condition's state and explanation; Sink
-replaces an explicitly supplied date or condition, and Delete requires an explicit choice of
-which to remove. All changes use the existing write grant and graph grant; reads use the read
-grant. Put condition and requirement identifiers below the item, for example
-`{item}:revisit:condition` and `{item}:revisit:requirement:{n}`. No plural or unkeyed resource
-segments. The eventual plain and JSON item details should expose the date and signal in words
+Expose Source/Sink/Delete for date inspection and maintenance at the singular, keyed
+`urn:iki:ledger:{ledger}:item:{id}:revisit` (and the default-ledger short form). Source says
+whether deferred and its date or `no date`; Sink replaces the supplied date and Delete removes
+it. Use the existing `urn:iki:ledger:{ledger}:item:{id}:condition` Source, Sink and Delete for
+the condition, with `when=revisit` selecting that use. Its Source explains the signal and its
+`…:condition:use:revisit:met` Exists checks it. No plural or unkeyed resource segments. The eventual plain and JSON item details should
+expose the date and signal in words
 and structured fields, respectively; follow `ACCESSIBILITY.md` for every new face and refusal.
 
-## Upgrade and build gates
+## Capabilities
+
+| action | grant | why that one |
+| --- | --- | --- |
+| defer Sink, including `revisit_by` | `write:{ledger}` | Deferral and its date change item state. |
+| defer Delete | `write:{ledger}` | Resuming clears the deferral and its metadata. |
+| revisit Source; condition Source | `read:{ledger}` | These read the item's data and explanation. |
+| revisit Sink or Delete; condition Sink or Delete with `when=revisit` | `write:{ledger}` | These change the date or declared condition. |
+| `…:condition:use:revisit:met` Exists | `read:{ledger}` | This reads the signal from the same graph. |
+| `items` or `count` with `deferred=due`, `undated`, `triggered`, or `uncheckable` | `read:{ledger}` | These select readable items; multi-ledger reads omit unreadable ledgers. |
+
+Each action also needs the store's corresponding per-graph grants, as in the close-condition
+capability table. Referenced same-ledger data is read under that ledger's grant.
+
+## Upgrade from older versions
 
 Old deferred items have no `revisitBy`: Source reports `no date`, `undated` lists them, and
-`due` never selects them. No migration or body parsing is required; the hub can add dates after
-review. Add predicates and shapes without rewriting existing triples. Old hosts ignore the new
+`due` never selects them. This changes the hub script's present behavior: it treats undated
+items as due today; the new sweep lists them separately as `undated` for human follow-up.
+The hub operator runs a one-time, resumable migration over *all* open deferred items, not just
+those carrying the `deferred` label. For each item, inspect its unchanged body, including the
+`Chosen now`, `The deferred option`, `Revisit when` and `Check by` sections. Match date lines
+with the current script's `^#*\s*Check by:\s*(\d{4}-\d{2}-\d{2})` regex and validate the
+calendar date strictly. With exactly one valid date line and no other Check by line, set
+`revisitBy` through the defer Sink only if absent; if it already agrees, do nothing. Never
+overwrite a different existing date: report the conflict for human review. Re-running is thus
+idempotent, and the migration never edits the body, which remains the record. No date, a
+malformed date, or two Check by lines (even identical ones) receives no automatic date; report
+each item and its reason for review, leaving an absent date under `undated`. Detect malformed
+Check by lines separately from the date regex so they cannot be silently missed. Preserve an
+existing structured date on these exceptions and report it for review. `Revisit when` remains
+prose unless a typed condition can express it; do not infer a condition from prose.
+
+After migration and reader deployment, the hub filing script passes `revisit_by=` for new
+deferrals. Its sweep replaces body-date parsing with `deferred=due as_of=YYYY-MM-DD` and a
+separate `deferred=undated` query, and reports migration exceptions until resolved. Reconcile
+the full item-by-item inventory and both query results before retiring the old scan; retain the
+bodies and exception report. Add predicates and shapes without rewriting existing triples.
+
+Old hosts ignore the new
 predicates but cannot surface them; deploy upgraded readers before relying on the sweep. A
 mixed-version writer can resume without clearing the added data: upgraded reads must ignore
 stale metadata whenever the boolean is absent, and operators must avoid old writers until all
@@ -119,3 +157,18 @@ multi-ledger filtering, sorting, paging and count parity; replay, concurrency an
 behavior. Test accessible plain and JSON faces and refusals, and measure the bounded condition
 query at realistic scale. CI should run these checks; manual assistive-technology checks must be
 reported as blocked unless actually performed.
+
+## Decisions for Brian
+
+1. **Use explicit `as_of` for date-due reads.** A server clock can stale in cache and a sweep
+   introduces missed runs and writes.
+2. **Never resume automatically when due.** A due date asks for review, not dispatch.
+3. **Use `revisitWhen`, not `readyWhen`.** The latter makes work ready automatically; a revisit
+   signal leaves the decision to an authorized actor.
+4. **Exclude caller SPARQL and other graphs from the first build.** Fixed same-graph templates
+   bound cost, access and cache dependencies.
+5. **List undated items separately, never as due.** This makes missing dates visible without
+   inventing a deadline.
+6. **Decide typed label and count variants before building them.** Their targets, empty sets,
+   inclusive comparisons and reversible current-state semantics need a reviewed shape; until
+   then retain those triggers as prose.
