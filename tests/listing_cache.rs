@@ -250,6 +250,23 @@ fn a_stuck_condition_counts_on_the_inventoried_graphs_thread_only() {
     let kernel = two_ledgers();
     let condition = "urn:iki:ledger:alpha:item:1:condition";
     let next = "urn:iki:ledger:alpha:next";
+    let cap = Capability::scoped(["urn:cap:ledger:read:alpha".to_string(), graph_read("alpha")]);
+    let inventory = || {
+        read_as(
+            &kernel,
+            &cap,
+            "urn:iki:ledger:ledgers",
+            &[("as", "application/json")],
+        )
+    };
+    let (undeclared, hit, store) = inventory();
+    assert!(!hit);
+    assert_eq!(store, 1);
+    assert!(std::str::from_utf8(&undeclared)
+        .unwrap()
+        .contains("\"condition_stuck\":0"));
+    assert_eq!(inventory(), (undeclared, true, 0));
+
     sink(
         &kernel,
         condition,
@@ -264,16 +281,8 @@ fn a_stuck_condition_counts_on_the_inventoried_graphs_thread_only() {
     "#,
         )],
     );
-    let cap = Capability::scoped(["urn:cap:ledger:read:alpha".to_string(), graph_read("alpha")]);
-    let inventory = || {
-        read_as(
-            &kernel,
-            &cap,
-            "urn:iki:ledger:ledgers",
-            &[("as", "application/json")],
-        )
-    };
-    let (before, _, store) = inventory();
+    let (before, hit, store) = inventory();
+    assert!(!hit);
     assert_eq!(store, 1);
     assert!(std::str::from_utf8(&before)
         .unwrap()
@@ -310,4 +319,8 @@ fn a_stuck_condition_counts_on_the_inventoried_graphs_thread_only() {
         .unwrap()
         .contains("\"condition_stuck\":0"));
     assert!(!read(&kernel, next, &[]).1);
+
+    delete(&kernel, condition, &[]);
+    assert_eq!(inventory(), (after.clone(), false, 1));
+    assert_eq!(inventory(), (after, true, 0));
 }
