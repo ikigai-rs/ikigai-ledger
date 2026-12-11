@@ -120,6 +120,13 @@ fn seeded() -> (Kernel, String, String, String) {
             &[("content", CONDITION)],
         );
     }
+    // #9 is deferred with a revisit date (ledger #4935): the walk replaces and removes it.
+    append_iri(&kernel, "A revisit date fixture", &[]);
+    sink(
+        &kernel,
+        "urn:iki:ledger:defer",
+        &[("item", "9"), ("revisit_by", "2026-12-20")],
+    );
     let id = |iri: &str| {
         iri.rsplit(':')
             .next()
@@ -378,6 +385,14 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
         )
         // A declared close condition (ledger #4825), on #7 and #8.
         .fixture(Fixture::new("ledger-condition", Verb::Source).binding("id", "7"))
+        // A revisit date (ledger #4935): read, replaced and removed on #9, which is deferred.
+        .fixture(Fixture::new("ledger-revisit", Verb::Source).binding("id", "9"))
+        .fixture(
+            Fixture::new("ledger-revisit", Verb::Sink)
+                .binding("id", "9")
+                .arg("content", "2027-01-05"),
+        )
+        .fixture(Fixture::new("ledger-revisit", Verb::Delete).binding("id", "9"))
         .fixture(
             Fixture::new("ledger-condition", Verb::Sink)
                 .binding("id", "7")
@@ -533,6 +548,7 @@ fn the_walk_reaches_every_resource_this_crate_binds() {
             "ledger-policy",
             "ledger-purge",
             "ledger-reopen",
+            "ledger-revisit",
             "ledger-sessions",
             "ledger-stalled",
             "ledger-sweep-replays",

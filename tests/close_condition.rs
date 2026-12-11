@@ -542,8 +542,8 @@ fn a_declaration_is_refused_in_words_with_nothing_written() {
             assert_eq!(
                 detail,
                 format!(
-                    "the ready condition is not available in this release ({}); only \
-                     when=close can be used, and nothing was written.",
+                    "the ready condition is not available in this release ({}); send \
+                     when=close or when=revisit, and nothing was written.",
                     env!("CARGO_PKG_VERSION")
                 )
             );
@@ -1483,7 +1483,8 @@ fn each_condition_refusal_is_pinned_exactly() {
             assert_eq!(name, "when");
             assert_eq!(
                 detail,
-                "`soon` is not a condition's use; send when=close. Nothing was written."
+                "`soon` is not a condition's use; send when=close or when=revisit. Nothing \
+                 was written."
             );
         }
         other => panic!("{other:?}"),
@@ -1496,7 +1497,10 @@ fn each_condition_refusal_is_pinned_exactly() {
     ) {
         Err(Error::InvalidArgument { name, detail }) => {
             assert_eq!(name, "use");
-            assert_eq!(detail, "`soon` is not a condition's use; ask about close.");
+            assert_eq!(
+                detail,
+                "`soon` is not a condition's use; ask about close or revisit."
+            );
         }
         other => panic!("{other:?}"),
     }
@@ -1512,7 +1516,7 @@ fn each_condition_refusal_is_pinned_exactly() {
                 detail,
                 format!(
                     "the ready condition is not available in this release ({}); ask about the \
-                     close condition, use close, instead.",
+                     close condition, use close, or the revisit condition, use revisit, instead.",
                     env!("CARGO_PKG_VERSION")
                 )
             );
@@ -1837,7 +1841,7 @@ fn the_resource_faces_byte_for_byte() {
                 detail,
                 format!(
                     "the ready condition is not available in this release ({}); ask about the \
-                     close condition, use close, instead.",
+                     close condition, use close, or the revisit condition, use revisit, instead.",
                     env!("CARGO_PKG_VERSION")
                 )
             );

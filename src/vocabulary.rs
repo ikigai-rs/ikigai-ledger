@@ -476,6 +476,8 @@ term! {
     CONDITION_CLASS => "Condition";
     /// `ledger:closeWhen` — an item's close condition, at most one.
     CLOSE_WHEN => "closeWhen";
+    /// `ledger:revisitWhen` — a deferred item's revisit condition, at most one (ledger #4935).
+    REVISIT_WHEN => "revisitWhen";
     /// `ledger:Requirement` — one part of a condition.
     REQUIREMENT_CLASS => "Requirement";
     /// `ledger:requires` — from a condition to each requirement; every one must hold.

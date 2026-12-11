@@ -593,6 +593,22 @@ pub struct ItemDocument {
     /// is byte for byte what it was.
     #[serde(default, skip_serializing_if = "Conditions::is_none")]
     pub conditions: Conditions,
+    /// A deferred item's revisit date (ledger #4935), present only on a deferred item that
+    /// carries one, so every other item's document is byte for byte what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisit: Option<RevisitDate>,
+}
+
+/// A deferred item's revisit date, on its JSON detail (ledger #4935).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct RevisitDate {
+    /// The calendar date, `YYYY-MM-DD`, when the item holds exactly one valid date.
+    pub by: Option<String>,
+    /// Why the stored date cannot be checked, in words (`by` is then `null`); absent
+    /// otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unchecked: Option<String>,
 }
 
 /// An item's conditions, on its JSON detail (ledger #4825).
@@ -603,12 +619,16 @@ pub struct Conditions {
     pub close: Option<ConditionState>,
     /// The ready condition: always `null` in this release.
     pub ready: Option<ConditionState>,
+    /// A deferred item's revisit condition (ledger #4935), present only when it carries one;
+    /// `unchecked` says why one cannot be checked. It asks for review and resumes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisit: Option<ConditionState>,
 }
 
 impl Conditions {
-    /// Neither condition.
+    /// No condition.
     pub fn is_none(&self) -> bool {
-        self.close.is_none() && self.ready.is_none()
+        self.close.is_none() && self.ready.is_none() && self.revisit.is_none()
     }
 }
 
@@ -619,7 +639,8 @@ pub struct ConditionState {
     /// `true` when every requirement holds.
     pub met: bool,
     /// Why it cannot be checked, in words, when the check would pass the host's bound on one
-    /// query (`met` is then `false`); absent otherwise.
+    /// query, or, for a revisit condition, for any reason (`met` is then `false`); absent
+    /// otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unchecked: Option<String>,
 }

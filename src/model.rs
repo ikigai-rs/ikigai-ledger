@@ -55,6 +55,11 @@ pub struct Filter {
     pub deferred: Deferred,
     /// The caller's calendar date for [`Deferred::Due`], `YYYY-MM-DD`, never a clock.
     pub as_of: Option<String>,
+    /// The open deferred items whose revisit condition [`Deferred::Triggered`] (met) or
+    /// [`Deferred::Uncheckable`] (cannot be checked) selects, as IRIs (ledger #4935). The
+    /// endpoints evaluate each candidate's condition on read, from the same ledger graph, and
+    /// fill this before the query; `None` selects no item by its condition.
+    pub revisit_signals: Option<Vec<String>>,
     /// A case-insensitive substring of the title, or of the fields `search.fields` names.
     /// ONE substring, spaces and all: `search.words` is the several-words form.
     pub text: Option<String>,
@@ -257,8 +262,12 @@ pub enum Deferred {
     Due,
     /// Deferred, with no `revisitBy` at all: never due, listed apart.
     Undated,
-    /// Deferred, with a `revisitBy` that is not exactly one valid date: reported, never due.
+    /// Deferred, with a `revisitBy` that is not exactly one valid date, or a revisit condition
+    /// that cannot be checked (ledger #4935): reported, never due and never triggered.
     Uncheckable,
+    /// Deferred, with a revisit condition that holds now (ledger #4935): it asks for review,
+    /// and nothing resumes the item.
+    Triggered,
 }
 
 /// One item, as the store holds it.
@@ -1179,6 +1188,26 @@ pub(crate) fn validate_since(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The lexical form of a REAL calendar date, `YYYY-MM-DD` (ledger #4916): month 01 to 12, a day
+/// that month has, and 29 February only in a leap year (divisible by 4, and not by 100 unless by
+/// 400). A stored `"2026-02-30"^^xsd:date` or `"2026-13-01"` is uncheckable, never due: the
+/// store keeps an ill-formed literal as written, so its datatype alone does not say it is valid.
+const REVISIT_CALENDAR_DATE: &str = "^([0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|([0-9]{2}([02468][48]|[13579][26]|[2468]0)|([02468][048]|[13579][26])00)-02-29)$";
+
+/// [`Filter::revisit_signals`] as a SPARQL expression list, `None` when it lists no item.
+fn revisit_signals(filter: &Filter) -> Result<Option<String>> {
+    match filter.revisit_signals.as_deref() {
+        None | Some([]) => Ok(None),
+        Some(items) => Ok(Some(
+            items
+                .iter()
+                .map(|iri| sparql::iri(iri, "item"))
+                .collect::<Result<Vec<_>>>()?
+                .join(", "),
+        )),
+    }
+}
+
 /// The WHERE-clause fragment a [`Filter`] becomes.
 ///
 /// # ⚠ Why these values are still built as terms and not passed as `bindings=`
@@ -1207,12 +1236,6 @@ pub(crate) fn validate_since(name: &str, value: &str) -> Result<()> {
 /// oxigraph), or dropping `without` in favor of a shape this crate writes differently —
 /// `MINUS`, which has the same scoping problem, or a client-side exclusion, which moves work
 /// out of the store for no gain.
-/// The lexical form of a REAL calendar date, `YYYY-MM-DD` (ledger #4916): month 01 to 12, a day
-/// that month has, and 29 February only in a leap year (divisible by 4, and not by 100 unless by
-/// 400). A stored `"2026-02-30"^^xsd:date` or `"2026-13-01"` is uncheckable, never due: the
-/// store keeps an ill-formed literal as written, so its datatype alone does not say it is valid.
-const REVISIT_CALENDAR_DATE: &str = "^([0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|([0-9]{2}([02468][48]|[13579][26]|[2468]0)|([02468][048]|[13579][26])00)-02-29)$";
-
 fn filter_clauses(filter: &Filter) -> Result<String> {
     let mut clauses = String::new();
     for (name, predicate, value) in [
@@ -1366,14 +1389,29 @@ fn filter_clauses(filter: &Filter) -> Result<String> {
             v::DEFERRED,
             v::REVISIT_BY
         )),
+        // ★ One FILTER over EXISTS, never a join or a UNION: an item with two bad dates, or
+        // with a bad date and a condition that cannot be checked, is still one row.
         Deferred::Uncheckable => clauses.push_str(&format!(
-            "?item <{deferred}> true . ?item <{by}> ?revisitBad .\n\
-             FILTER(EXISTS {{ ?item <{by}> ?revisitOther . FILTER(?revisitOther != ?revisitBad) }} \
-             || DATATYPE(?revisitBad) != <{date}> \
-             || !REGEX(STR(?revisitBad), \"{REVISIT_CALENDAR_DATE}\"))\n",
+            "?item <{deferred}> true .\n\
+             FILTER(EXISTS {{ ?item <{by}> ?revisitBad . \
+               FILTER(EXISTS {{ ?item <{by}> ?revisitOther . FILTER(?revisitOther != ?revisitBad) }} \
+               || DATATYPE(?revisitBad) != <{date}> \
+               || !REGEX(STR(?revisitBad), \"{REVISIT_CALENDAR_DATE}\")) }}{signals})\n",
             deferred = v::DEFERRED,
             by = v::REVISIT_BY,
             date = v::ext::XSD_DATE,
+            signals = match revisit_signals(filter)? {
+                Some(list) => format!(" || ?item IN ({list})"),
+                None => String::new(),
+            },
+        )),
+        Deferred::Triggered => clauses.push_str(&format!(
+            "?item <{}> true .\nFILTER({})\n",
+            v::DEFERRED,
+            match revisit_signals(filter)? {
+                Some(list) => format!("?item IN ({list})"),
+                None => "false".to_string(),
+            }
         )),
     }
     if filter.is_title_text() {

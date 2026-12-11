@@ -266,6 +266,9 @@ called `default`. The capability column names the grant for **that** ledger.
 | `…:{ledger}:item:{id}:history` | Source | every event on the item, in commit order, with what each edit changed | `read:{ledger}` |
 | `…:{ledger}:item:{id}:condition` | Source · Sink · Delete | the item's close condition: what each requirement and party still lacks / declare it (Turtle, `when=close`) / remove it | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
 | `…:{ledger}:item:{id}:condition:use:close:met` | Exists | whether the close condition holds now | `read:{ledger}` |
+| `…:{ledger}:item:{id}:condition` with `when=revisit` | Source · Sink · Delete | a deferred item's revisit condition (ledger #4935): met, not met or cannot be checked and why / declare it (linked-item requirements only, deferred items only) / remove it. It asks for review and resumes nothing | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
+| `…:{ledger}:item:{id}:condition:use:revisit:met` | Exists | whether the revisit condition holds now; refused with the reason when it cannot be checked | `read:{ledger}` |
+| `…:{ledger}:item:{id}:revisit` | Source · Sink · Delete | a deferred item's revisit date (ledger #4935): deferred or not and its date or `no date` / replace it (the body, `YYYY-MM-DD`) / remove it | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
 | `…:{ledger}:acknowledgment` | Sink | a principal party's part of a close condition, or its withdrawal | `comment:{ledger}` or `write:{ledger}`, with a principal the requirement lists |
 | `urn:iki:ledger:evidence-kind:name:{name}` | Source · Exists | an evidence kind this host registers: its label and IRI pattern | any `read:*` |
 | `…:{ledger}:history` | Sink | an import principal's past claim, release, edit and status events for one item; history only | `write:{ledger}`, and enrolled as `ledger:Importer` |
