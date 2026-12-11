@@ -1483,7 +1483,7 @@ fn each_condition_refusal_is_pinned_exactly() {
             assert_eq!(name, "when");
             assert_eq!(
                 detail,
-                "`soon` is not a condition's use; send when=close. Nothing was written."
+                "`soon` is not a condition's use; send when=close or when=revisit. Nothing was written."
             );
         }
         other => panic!("{other:?}"),
@@ -1496,7 +1496,10 @@ fn each_condition_refusal_is_pinned_exactly() {
     ) {
         Err(Error::InvalidArgument { name, detail }) => {
             assert_eq!(name, "use");
-            assert_eq!(detail, "`soon` is not a condition's use; ask about close.");
+            assert_eq!(
+                detail,
+                "`soon` is not a condition's use; ask about close or revisit."
+            );
         }
         other => panic!("{other:?}"),
     }
