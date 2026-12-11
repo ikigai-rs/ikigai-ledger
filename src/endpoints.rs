@@ -7755,6 +7755,20 @@ impl DeferEndpoint {
                 edit_event(client, &item.iri, edit, &who, now)?,
             ],
             (Verb::Sink, None) => vec![
+                // A fresh deferral clears a date an older host left behind when it resumed the
+                // item without clearing it (the design's "Upgrade from older versions"). The
+                // check is a clause of this update, read before the flag is set below; a
+                // repeated deferral of an item that is deferred keeps its date.
+                retract_when(
+                    client,
+                    &item.iri,
+                    v::REVISIT_BY,
+                    &format!(
+                        "FILTER NOT EXISTS {{ <{}> <{}> true }}",
+                        item.iri,
+                        v::DEFERRED
+                    ),
+                ),
                 replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
                 touch_dated(client, &item.iri, now, claimed, ""),
                 edit_event(client, &item.iri, edit, &who, now)?,

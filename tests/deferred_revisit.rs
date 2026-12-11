@@ -340,6 +340,104 @@ fn a_malformed_or_doubled_date_is_uncheckable_never_due_and_never_undated() {
     );
 }
 
+#[test]
+fn an_impossible_calendar_date_is_uncheckable_never_due() {
+    let kernel = kernel();
+    let cases = [
+        ("febthirty", "2026-02-30"),
+        ("monththirteen", "2026-13-01"),
+        ("leapday", "2028-02-29"),
+        ("centuryskip", "2100-02-29"),
+        ("leapcentury", "2000-02-29"),
+    ];
+    for (title, date) in cases {
+        let item = append_iri(&kernel, title, &[]);
+        // Deferred with no date through the Sink (which refuses these dates), then the date
+        // written straight into the store, as an older host or a hand edit could.
+        sink(&kernel, DEFER, &[("item", &item)]);
+        raw(
+            &kernel,
+            &format!(
+                "<{item}> <{NS}revisitBy> \"{date}\"^^<http://www.w3.org/2001/XMLSchema#date> ."
+            ),
+        );
+    }
+    let due = listing(&kernel, &[("deferred", "due"), ("as_of", "2200-01-01")]);
+    assert!(
+        due.contains("leapday") && due.contains("leapcentury"),
+        "{due}"
+    );
+    assert!(
+        !due.contains("febthirty")
+            && !due.contains("monththirteen")
+            && !due.contains("centuryskip"),
+        "{due}"
+    );
+    let unchecked = listing(&kernel, &[("deferred", "uncheckable")]);
+    assert!(
+        unchecked.contains("febthirty")
+            && unchecked.contains("monththirteen")
+            && unchecked.contains("centuryskip"),
+        "{unchecked}"
+    );
+    assert!(
+        !unchecked.contains("leapday") && !unchecked.contains("leapcentury"),
+        "{unchecked}"
+    );
+    assert_eq!(
+        source(&kernel, COUNT, &[("deferred", "uncheckable")]).trim(),
+        "3"
+    );
+    assert_eq!(
+        source(
+            &kernel,
+            COUNT,
+            &[("deferred", "due"), ("as_of", "2200-01-01")]
+        )
+        .trim(),
+        "2"
+    );
+}
+
+#[test]
+fn a_fresh_deferral_clears_a_date_an_older_resume_left_behind() {
+    let kernel = kernel();
+    let a = append_iri(&kernel, "leftover", &[]);
+    sink(
+        &kernel,
+        DEFER,
+        &[("item", &a), ("revisit_by", "2026-12-20")],
+    );
+    // An older host resumed the item by removing only the flag, not the date.
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[(
+            "content",
+            &format!("DELETE WHERE {{ GRAPH ?g {{ <{a}> <{NS}deferred> ?d }} }}"),
+        )],
+    );
+    assert!(stored(&kernel).contains("2026-12-20"));
+    sink(&kernel, DEFER, &[("item", &a)]);
+    assert!(
+        !stored(&kernel).contains("2026-12-20"),
+        "{}",
+        stored(&kernel)
+    );
+    let undated = listing(&kernel, &[("deferred", "undated")]);
+    assert!(undated.contains("leftover"), "{undated}");
+    let due = listing(&kernel, &[("deferred", "due"), ("as_of", "2030-01-01")]);
+    assert!(!due.contains("leftover"), "{due}");
+    // A repeated deferral of an item that IS deferred still keeps its date.
+    sink(
+        &kernel,
+        DEFER,
+        &[("item", &a), ("revisit_by", "2027-03-01")],
+    );
+    sink(&kernel, DEFER, &[("item", &a)]);
+    assert!(stored(&kernel).contains("2027-03-01"));
+}
+
 fn narrow(verbs: &[&str]) -> ikigai_core::Capability {
     let mut scopes: Vec<String> = verbs
         .iter()

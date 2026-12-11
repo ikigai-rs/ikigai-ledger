@@ -1207,6 +1207,12 @@ pub(crate) fn validate_since(name: &str, value: &str) -> Result<()> {
 /// oxigraph), or dropping `without` in favor of a shape this crate writes differently —
 /// `MINUS`, which has the same scoping problem, or a client-side exclusion, which moves work
 /// out of the store for no gain.
+/// The lexical form of a REAL calendar date, `YYYY-MM-DD` (ledger #4916): month 01 to 12, a day
+/// that month has, and 29 February only in a leap year (divisible by 4, and not by 100 unless by
+/// 400). A stored `"2026-02-30"^^xsd:date` or `"2026-13-01"` is uncheckable, never due: the
+/// store keeps an ill-formed literal as written, so its datatype alone does not say it is valid.
+const REVISIT_CALENDAR_DATE: &str = "^([0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|([0-9]{2}([02468][48]|[13579][26]|[2468]0)|([02468][048]|[13579][26])00)-02-29)$";
+
 fn filter_clauses(filter: &Filter) -> Result<String> {
     let mut clauses = String::new();
     for (name, predicate, value) in [
@@ -1342,12 +1348,12 @@ fn filter_clauses(filter: &Filter) -> Result<String> {
         )),
         Deferred::Only => clauses.push_str(&format!("?item <{}> true .\n", v::DEFERRED)),
         Deferred::Due => {
-            // Exactly one value, a well-formed xsd:date, on or before the caller's date. The
+            // Exactly one value, a real calendar date typed xsd:date, on or before the caller's date. The
             // lexical forms compare as strings (see `ledger:raised` on why not as dates).
             let as_of = filter.as_of.as_deref().unwrap_or_default();
             clauses.push_str(&format!(
                 "?item <{deferred}> true . ?item <{by}> ?revisitDue .\n\
-                 FILTER(DATATYPE(?revisitDue) = <{date}> && REGEX(STR(?revisitDue), \"^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$\") && STR(?revisitDue) <= {as_of})\n\
+                 FILTER(DATATYPE(?revisitDue) = <{date}> && REGEX(STR(?revisitDue), \"{REVISIT_CALENDAR_DATE}\") && STR(?revisitDue) <= {as_of})\n\
                  FILTER NOT EXISTS {{ ?item <{by}> ?revisitOther . FILTER(?revisitOther != ?revisitDue) }}\n",
                 deferred = v::DEFERRED,
                 by = v::REVISIT_BY,
@@ -1364,7 +1370,7 @@ fn filter_clauses(filter: &Filter) -> Result<String> {
             "?item <{deferred}> true . ?item <{by}> ?revisitBad .\n\
              FILTER(EXISTS {{ ?item <{by}> ?revisitOther . FILTER(?revisitOther != ?revisitBad) }} \
              || DATATYPE(?revisitBad) != <{date}> \
-             || !REGEX(STR(?revisitBad), \"^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$\"))\n",
+             || !REGEX(STR(?revisitBad), \"{REVISIT_CALENDAR_DATE}\"))\n",
             deferred = v::DEFERRED,
             by = v::REVISIT_BY,
             date = v::ext::XSD_DATE,
