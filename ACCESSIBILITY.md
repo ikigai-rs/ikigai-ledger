@@ -55,6 +55,14 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
 - **`urn:iki:ledger:next`** (`Selection::plain` in `src/select.rs`): ranked item lines, each
   with its score and its reasons in words, then the policy and what was excluded and why
   (`not #1: blocked by #2`), or `nothing is ready (…)` with the reasons.
+- **Revisit dates and conditions** (`src/endpoints.rs`, `src/endpoints/condition.rs`, ledger
+  #4935): a deferred item's detail has one labeled line, `revisit: revisit by 2026-12-20;
+  condition met` (or `no date`, `condition none`, `condition not met`, `condition cannot be
+  checked, because …`). The `item:{id}:revisit` resource answers in one sentence (`#1 is
+  deferred, revisit by 2026-12-20; revisit condition: none`, `#1 is not deferred, so it has no
+  revisit date or condition`), and its writes say what holds now (`#1 stays deferred, to revisit
+  by 2027-01-05`). A condition that cannot be checked says why in words and is never reported
+  as met or not met. Refusals name the item and say that nothing was written.
 - **An item's history** (`src/endpoints/history.rs`): a first line with the item and a count
   (`#1: 3 event(s)`), or the sentence `#1 has no recorded events`, then one line per event,
   in commit order (ledger #4199): its time, what happened in words (`state filed to queued`, `edit title, body`)
