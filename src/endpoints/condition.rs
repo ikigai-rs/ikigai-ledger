@@ -1313,6 +1313,19 @@ pub(super) fn removal(
     lists: &cond::Lists,
     when: Use,
 ) -> Result<Vec<String>> {
+    removal_when(client, item, lists, when, "")
+}
+
+/// [`removal`] with `guard`, a graph pattern or `FILTER` read in the same update: nothing is
+/// removed unless it holds (a fresh deferral removes an orphaned revisit condition only when
+/// the item is not deferred, ledger #4935).
+pub(super) fn removal_when(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    lists: &cond::Lists,
+    when: Use,
+    guard: &str,
+) -> Result<Vec<String>> {
     let listed = |name: &str| -> Result<String> {
         Ok(lists
             .get(name)
@@ -1325,12 +1338,12 @@ pub(super) fn removal(
         format!(
             "DELETE {{ {} }} WHERE {{ {} }}",
             client.in_graph("?node ?p ?o"),
-            client.in_graph(&format!("VALUES ?node {{ {nodes} }} ?node ?p ?o"))
+            client.in_graph(&format!("VALUES ?node {{ {nodes} }} ?node ?p ?o . {guard}"))
         ),
         format!(
             "DELETE {{ {} }} WHERE {{ {} }}",
             client.in_graph(&format!("<{item}> <{}> ?any", when.predicate())),
-            client.in_graph(&format!("<{item}> <{}> ?any", when.predicate()))
+            client.in_graph(&format!("<{item}> <{}> ?any . {guard}", when.predicate()))
         ),
     ])
 }

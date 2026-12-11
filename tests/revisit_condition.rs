@@ -235,7 +235,10 @@ fn the_revisit_resource_reads_replaces_and_removes_the_date() {
     ))
     .unwrap();
     assert_eq!(json["deferred"], true);
-    assert_eq!(json["revisit_by"], serde_json::json!(["2027-01-05"]));
+    // One shape in both JSON faces (ledger #4935, the review of PR 183): `revisit_by` is the
+    // one date or null, and `dates` holds every stored value.
+    assert_eq!(json["revisit_by"], "2027-01-05", "{json}");
+    assert_eq!(json["dates"], serde_json::json!(["2027-01-05"]), "{json}");
     // The item's faces carry it too.
     let detail = source(&kernel, &format!("urn:iki:ledger:item:{}", number(&a)), &[]);
     assert!(
@@ -335,6 +338,142 @@ fn if_revisit_by_none_ignores_a_leftover_date_on_an_item_that_is_not_deferred() 
         Err(Error::Conflict(text)) => assert!(text.contains("holds 2026-12-20"), "{text}"),
         other => panic!("expected Conflict, got {other:?}"),
     }
+}
+
+/// The IRI of item number `n` on the default ledger.
+fn item_iri(kernel: &ikigai_core::Kernel, n: u64) -> String {
+    let rows: serde_json::Value = serde_json::from_str(&select(
+        kernel,
+        &format!("SELECT ?i WHERE {{ GRAPH ?g {{ ?i <{NS}number> {n} }} }}"),
+    ))
+    .unwrap();
+    rows["results"]["bindings"][0]["i"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Resume `iri` as an older host does: retract only `ledger:deferred`, leaving the revisit
+/// date and condition behind.
+fn resume_as_an_older_host(kernel: &ikigai_core::Kernel, iri: &str) {
+    sink(
+        kernel,
+        "urn:iki:store:update",
+        &[(
+            "content",
+            &format!(
+                "DELETE WHERE {{ GRAPH <urn:iki:ledger:graph:default> {{ <{iri}> <{NS}deferred> ?d }} }}"
+            ),
+        )],
+    );
+}
+
+fn revisit_when(kernel: &ikigai_core::Kernel) -> String {
+    select(
+        kernel,
+        &format!("SELECT ?c WHERE {{ GRAPH ?g {{ ?i <{NS}revisitWhen> ?c }} }}"),
+    )
+}
+
+#[test]
+fn a_fresh_deferral_clears_an_orphaned_revisit_condition() {
+    // Each Sink arm of the defer resource: no date, a date, and a date with a compare-and-set.
+    let arms: [&[(&str, &str)]; 3] = [
+        &[],
+        &[("revisit_by", "2027-01-05")],
+        &[("revisit_by", "2027-01-05"), ("if_revisit_by", "none")],
+    ];
+    for extra in arms {
+        let kernel = kernel();
+        let a = append(&kernel, "Waiting on a child", &[]);
+        sink(&kernel, DEFER, &[("item", &a)]);
+        let child = child_of(&kernel, &a, "The child");
+        declare(&kernel, &a, ONE_CHILD).unwrap();
+        resume_as_an_older_host(&kernel, &item_iri(&kernel, 1));
+        let mut args = vec![("item", a.as_str())];
+        args.extend_from_slice(extra);
+        sink(&kernel, DEFER, &args);
+        sink(&kernel, "urn:iki:ledger:close", &[("item", &child)]);
+        let stored = revisit_when(&kernel);
+        assert!(
+            !stored.contains(":condition:revisit:"),
+            "{extra:?}: {stored}"
+        );
+        let leftover = select(
+            &kernel,
+            &format!("SELECT ?r WHERE {{ GRAPH ?g {{ ?c <{NS}requires> ?r }} FILTER(CONTAINS(STR(?c), \":condition:revisit:\")) }}"),
+        );
+        assert!(!leftover.contains(":requirement:"), "{extra:?}: {leftover}");
+        assert_eq!(
+            ok(&kernel, Verb::Exists, &met(&a), &[]).trim(),
+            "false",
+            "{extra:?}"
+        );
+        assert_eq!(counted(&kernel, "triggered"), "0", "{extra:?}");
+        let face = source(&kernel, &revisit(&a), &[]);
+        assert!(
+            face.contains("revisit condition: none"),
+            "{extra:?}: {face}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_deferral_keeps_its_revisit_condition() {
+    let kernel = kernel();
+    let a = append(&kernel, "Waiting on a child", &[]);
+    sink(&kernel, DEFER, &[("item", &a)]);
+    let child = child_of(&kernel, &a, "The child");
+    declare(&kernel, &a, ONE_CHILD).unwrap();
+    sink(&kernel, DEFER, &[("item", &a)]);
+    sink(
+        &kernel,
+        DEFER,
+        &[("item", &a), ("revisit_by", "2027-01-05")],
+    );
+    sink(
+        &kernel,
+        DEFER,
+        &[
+            ("item", &a),
+            ("revisit_by", "2027-02-01"),
+            ("if_revisit_by", "2027-01-05"),
+        ],
+    );
+    assert!(revisit_when(&kernel).contains(":condition:revisit:"));
+    sink(&kernel, "urn:iki:ledger:close", &[("item", &child)]);
+    assert_eq!(ok(&kernel, Verb::Exists, &met(&a), &[]).trim(), "true");
+    assert_eq!(counted(&kernel, "triggered"), "1");
+}
+
+#[test]
+fn the_revisit_json_ignores_leftovers_on_an_item_that_is_not_deferred() {
+    let kernel = kernel();
+    let a = append(&kernel, "Waiting on a child", &[]);
+    sink(
+        &kernel,
+        DEFER,
+        &[("item", &a), ("revisit_by", "2027-01-05")],
+    );
+    let child = child_of(&kernel, &a, "The child");
+    declare(&kernel, &a, ONE_CHILD).unwrap();
+    sink(&kernel, "urn:iki:ledger:close", &[("item", &child)]);
+    resume_as_an_older_host(&kernel, &item_iri(&kernel, 1));
+    let json: serde_json::Value = serde_json::from_str(&source(
+        &kernel,
+        &revisit(&a),
+        &[("as", "application/json")],
+    ))
+    .unwrap();
+    assert_eq!(json["deferred"], false, "{json}");
+    assert_eq!(json["condition"], serde_json::Value::Null, "{json}");
+    assert_eq!(json["revisit_by"], serde_json::Value::Null, "{json}");
+    assert_eq!(json["dates"], serde_json::json!([]), "{json}");
+    let plain = source(&kernel, &revisit(&a), &[]);
+    assert_eq!(
+        plain,
+        "#1 is not deferred, so it has no revisit date or condition\n"
+    );
 }
 
 fn narrow(verbs: &[&str]) -> Capability {

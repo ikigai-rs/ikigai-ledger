@@ -7843,6 +7843,30 @@ impl DeferEndpoint {
             now,
         )
         .await?;
+        // ★ A fresh deferral must not inherit a stale trigger (ledger #4935, the review of
+        // PR 183): an older host resumes an item by retracting only `ledger:deferred`, which
+        // leaves its revisit condition behind. Every Sink arm removes that condition in its own
+        // update, guarded so that it holds only while the item is not deferred, read before the
+        // flag is set; a repeated deferral of an item that is deferred keeps its condition.
+        let not_deferred = format!(
+            "FILTER NOT EXISTS {{ <{}> <{}> true }}",
+            item.iri,
+            v::DEFERRED
+        );
+        let revisit_lists = if sink {
+            condition::lists_use(client, &item.iri, condition::Use::Revisit).await?
+        } else {
+            Default::default()
+        };
+        let orphaned = |guard: &str| {
+            condition::removal_when(
+                client,
+                &item.iri,
+                &revisit_lists,
+                condition::Use::Revisit,
+                &format!("{not_deferred} {guard}"),
+            )
+        };
         let operations = match (inv.request.verb, &revisit) {
             (Verb::Delete, _) => {
                 let mut ops = vec![
@@ -7861,34 +7885,38 @@ impl DeferEndpoint {
                 ops.push(edit_event(client, &item.iri, edit, &who, now)?);
                 ops
             }
-            (Verb::Sink, None) => vec![
+            (Verb::Sink, None) => {
                 // A fresh deferral clears a date an older host left behind when it resumed the
                 // item without clearing it (the design's "Upgrade from older versions"). The
                 // check is a clause of this update, read before the flag is set below; a
                 // repeated deferral of an item that is deferred keeps its date.
-                retract_when(
+                let mut ops = vec![retract_when(
                     client,
                     &item.iri,
                     v::REVISIT_BY,
-                    &format!(
-                        "FILTER NOT EXISTS {{ <{}> <{}> true }}",
-                        item.iri,
-                        v::DEFERRED
-                    ),
-                ),
-                replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
-                touch_dated(client, &item.iri, now, claimed, ""),
-                edit_event(client, &item.iri, edit, &who, now)?,
-            ],
+                    &not_deferred,
+                )];
+                ops.extend(orphaned("")?);
+                ops.extend([
+                    replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
+                    touch_dated(client, &item.iri, now, claimed, ""),
+                    edit_event(client, &item.iri, edit, &who, now)?,
+                ]);
+                ops
+            }
             (Verb::Sink, Some(date)) => {
                 let value = revisit_literal(date)?;
                 match &expected {
-                    None => vec![
-                        replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
-                        replace_one(client, &item.iri, v::REVISIT_BY, &value),
-                        touch_dated(client, &item.iri, now, claimed, ""),
-                        edit_event(client, &item.iri, edit, &who, now)?,
-                    ],
+                    None => {
+                        let mut ops = orphaned("")?;
+                        ops.extend([
+                            replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
+                            replace_one(client, &item.iri, v::REVISIT_BY, &value),
+                            touch_dated(client, &item.iri, now, claimed, ""),
+                            edit_event(client, &item.iri, edit, &who, now)?,
+                        ]);
+                        ops
+                    }
                     Some(expect) => {
                         // ★ The compare-and-set is a clause of every operation, read before
                         // the date write (which goes last): the store holds its write lock
@@ -7906,13 +7934,12 @@ impl DeferEndpoint {
                                 client,
                                 &item.iri,
                                 v::REVISIT_BY,
-                                &format!(
-                                    "FILTER NOT EXISTS {{ <{}> <{}> true }}",
-                                    item.iri,
-                                    v::DEFERRED
-                                ),
+                                &not_deferred,
                             ));
                         }
+                        // The orphaned condition goes only when the compare-and-set matches,
+                        // so a mismatch still writes nothing.
+                        ops.extend(orphaned(&guard)?);
                         ops.extend([
                             format!(
                                 "INSERT {{ {} }} WHERE {{ {} }}",
@@ -8214,8 +8241,19 @@ impl Endpoint for RevisitEndpoint {
                             "ledger": client.ledger().name(),
                             "item": json::item_ref(client.ledger(), item.number, &item.iri),
                             "deferred": item.deferred,
-                            "revisit_by": if item.deferred { dates.clone() } else { Vec::new() },
-                            "condition": signal.as_ref().map(condition::Signal::json),
+                            // One shape with the item document's `revisit` member, and a date
+                            // or a condition on an item that is not deferred is ignored, as the
+                            // plain face says (ledger #4935, the review of PR 183).
+                            "revisit_by": match (item.deferred, dates.as_slice()) {
+                                (true, [one]) => Some(one.clone()),
+                                _ => None,
+                            },
+                            "dates": if item.deferred { dates.clone() } else { Vec::new() },
+                            "condition": if item.deferred {
+                                signal.as_ref().map(condition::Signal::json)
+                            } else {
+                                None
+                            },
                         }))
                         .map_err(|e| Error::Endpoint(format!("the revisit JSON: {e}")))?,
                     )
