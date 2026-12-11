@@ -2640,10 +2640,25 @@ fn filter_inputs(desc: Description) -> Description {
     )
     .input(
         ArgSpec::new("deferred")
-            .summary("include (default), exclude, or only.")
+            .summary(
+                "include (default), exclude, or only; or a review mode over open deferred \
+                 items: `due` (one valid revisit date on or before `as_of`, which it needs), \
+                 `undated` (no revisit date) or `uncheckable` (a revisit date that is not \
+                 exactly one valid date). Nothing here resumes an item.",
+            )
             .class(v::ext::XSD_STRING)
-            .one_of(["include", "exclude", "only"])
+            .one_of(["include", "exclude", "only", "due", "undated", "uncheckable"])
             .default_value("include")
+            .optional(),
+    )
+    .input(
+        ArgSpec::new("as_of")
+            .summary(
+                "The calendar date `deferred=due` is asked on, YYYY-MM-DD: required with it and \
+                 refused with any other mode. The ledger reads no clock; a new day is a new \
+                 request.",
+            )
+            .class(v::ext::XSD_DATE)
             .optional(),
     )
     .input(
@@ -2683,6 +2698,7 @@ async fn listing_filter(inv: &Invocation<'_>, client: &StoreClient<'_, '_>) -> R
     };
     let mut filter = parsed_listing_filter(inv)?;
     filter.parent = parent;
+    revisit_filter(inv, &mut filter)?;
     Ok(filter)
 }
 
@@ -2721,20 +2737,75 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
             "include" => Deferred::Include,
             "exclude" => Deferred::Exclude,
             "only" => Deferred::Only,
+            "due" => Deferred::Due,
+            "undated" => Deferred::Undated,
+            "uncheckable" => Deferred::Uncheckable,
             // Refused, never substituted: a typo (`exlude`) read as `include` answered
             // a different question, with exactly the items the caller asked to leave out.
             other => {
                 return Err(Error::InvalidArgument {
                     name: "deferred".to_string(),
-                    detail: format!("`{other}` is not one of include, exclude, only"),
+                    detail: format!(
+                        "`{other}` is not one of include, exclude, only, due, undated, \
+                         uncheckable"
+                    ),
                 })
             }
         },
+        as_of: None,
         text: inv.optional_str("text")?.map(str::to_string),
         search: parsed_search(inv)?,
         limit: 0,
         offset: 0,
     })
+}
+
+/// `as_of=` and the review modes of `deferred=` (ledger #4916): `due` needs a strict `as_of`, every
+/// other mode refuses one, and each review mode refuses a `status` other than open, rather than
+/// quietly changing what it means. Nothing here reads a clock.
+fn revisit_filter(inv: &Invocation<'_>, filter: &mut Filter) -> Result<()> {
+    let as_of = inv
+        .optional_str("as_of")?
+        .map(|value| {
+            parse_date_named(
+                "as_of",
+                "is the calendar date `deferred=due` is asked on, chosen by the caller",
+                value,
+            )
+        })
+        .transpose()?;
+    let review = matches!(
+        filter.deferred,
+        Deferred::Due | Deferred::Undated | Deferred::Uncheckable
+    );
+    match (filter.deferred, as_of) {
+        (Deferred::Due, None) => {
+            return Err(Error::InvalidArgument {
+                name: "as_of".to_string(),
+                detail: "`deferred=due` needs `as_of=YYYY-MM-DD`: the ledger reads no clock, so \
+                         the caller says which day it asks about"
+                    .to_string(),
+            })
+        }
+        (Deferred::Due, Some(date)) => filter.as_of = Some(date),
+        (_, Some(_)) => {
+            return Err(Error::InvalidArgument {
+                name: "as_of".to_string(),
+                detail: "`as_of` is only for `deferred=due`".to_string(),
+            })
+        }
+        _ => {}
+    }
+    if review && filter.status != Status::Open {
+        // `status` defaults to open, so a different one was sent.
+        return Err(Error::InvalidArgument {
+            name: "status".to_string(),
+            detail: "the review modes of `deferred=` (due, undated, uncheckable) list open items \
+                     only: leave `status` out, or send open"
+                .to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn since_arg(inv: &Invocation<'_>, name: &str) -> Result<Option<String>> {
@@ -3294,10 +3365,16 @@ fn replace_one_of(
 /// 2026-02-30   refused, and so are 2026-7-21, 2026-13-01 and 2026-07-21T00:00:00Z
 /// ```
 fn parse_date(value: &str) -> Result<String> {
+    parse_date_named("raised", "is when the claim arose", value)
+}
+
+/// [`parse_date`] for the argument `name`, whose meaning `means` finishes the refusal's
+/// sentence (`revisit_by`, `as_of`, `if_revisit_by`: ledger #4916).
+fn parse_date_named(name: &str, means: &str, value: &str) -> Result<String> {
     let refused = |why: &str| Error::InvalidArgument {
-        name: "raised".to_string(),
+        name: name.to_string(),
         detail: format!(
-            "`{value}` is not a date: {why}. `raised` is when the claim arose, as \
+            "`{value}` is not a date: {why}. `{name}` {means}, as \
              `YYYY-MM-DD` (an `xsd:date`, no time and no zone)"
         ),
     };
@@ -7650,45 +7727,113 @@ impl DeferEndpoint {
     ) -> Result<Representation> {
         // Refuse an unreadable note before changing the item.
         inv.optional_str("content")?;
+        let (revisit, expected) = parse_revisit(inv)?;
         let now = now_ms(inv)?;
         let item = require_item(client, inv.inline_str("item")?).await?;
         if let Some(token) = token {
             token.on_item(&item.iri);
         }
-        let (update, said, edit) = match inv.request.verb {
-            Verb::Sink => (
-                replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
-                "deferred",
-                "defer",
-            ),
-            Verb::Delete => (retract(client, &item.iri, v::DEFERRED), "resumed", "resume"),
-            other => return Err(unsupported("ledger-defer", other)),
-        };
+        let sink = inv.request.verb == Verb::Sink;
+        let said = if sink { "deferred" } else { "resumed" };
+        let edit = if sink { "defer" } else { "resume" };
         // A deferral or a resume an import principal dated at its source (ledger #2939).
         let (claimed, who) = importer_dated(
             inv,
             client,
             self.participants.as_deref(),
-            if edit == "defer" {
-                "a deferral"
-            } else {
-                "a resume"
-            },
+            if sink { "a deferral" } else { "a resume" },
             &item,
             now,
         )
         .await?;
-        guarded_update(
-            client,
-            &[&item.iri],
-            &batch(&[
-                update,
+        let operations = match (inv.request.verb, &revisit) {
+            (Verb::Delete, _) => vec![
+                retract(client, &item.iri, v::DEFERRED),
+                // Resuming clears the date, so a later deferral cannot inherit it (ledger #4916).
+                retract(client, &item.iri, v::REVISIT_BY),
                 touch_dated(client, &item.iri, now, claimed, ""),
                 edit_event(client, &item.iri, edit, &who, now)?,
-            ]),
-        )
-        .await?;
-        let answer = plain(format!("{} {said}\n", item.short()));
+            ],
+            (Verb::Sink, None) => vec![
+                // A fresh deferral clears a date an older host left behind when it resumed the
+                // item without clearing it (the design's "Upgrade from older versions"). The
+                // check is a clause of this update, read before the flag is set below; a
+                // repeated deferral of an item that is deferred keeps its date.
+                retract_when(
+                    client,
+                    &item.iri,
+                    v::REVISIT_BY,
+                    &format!(
+                        "FILTER NOT EXISTS {{ <{}> <{}> true }}",
+                        item.iri,
+                        v::DEFERRED
+                    ),
+                ),
+                replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
+                touch_dated(client, &item.iri, now, claimed, ""),
+                edit_event(client, &item.iri, edit, &who, now)?,
+            ],
+            (Verb::Sink, Some(date)) => {
+                let value = revisit_literal(date)?;
+                match &expected {
+                    None => vec![
+                        replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
+                        replace_one(client, &item.iri, v::REVISIT_BY, &value),
+                        touch_dated(client, &item.iri, now, claimed, ""),
+                        edit_event(client, &item.iri, edit, &who, now)?,
+                    ],
+                    Some(expect) => {
+                        // ★ The compare-and-set is a clause of every operation, read before
+                        // the date write (which goes last): the store holds its write lock
+                        // across the one update request, so of two racing writers at most one
+                        // matches, and a mismatch writes nothing, not even an event.
+                        let guard = revisit_guard(&item.iri, expect)?;
+                        let event = event_iri(&item.iri, "edit", now)?;
+                        vec![
+                            format!(
+                                "INSERT {{ {} }} WHERE {{ {} }}",
+                                client.in_graph(&edit_event_triples(
+                                    &event, &item.iri, edit, &who, now
+                                )),
+                                client.in_graph(&format!("{} {guard}", live(&item.iri)))
+                            ),
+                            revise(client, &item.iri, &event),
+                            touch_dated(client, &item.iri, now, claimed, &guard),
+                            replace_one_when(
+                                client,
+                                &item.iri,
+                                v::DEFERRED,
+                                &boolean(true),
+                                &guard,
+                            ),
+                            replace_one_when(client, &item.iri, v::REVISIT_BY, &value, &guard),
+                        ]
+                    }
+                }
+            }
+            (other, _) => return Err(unsupported("ledger-defer", other)),
+        };
+        guarded_update(client, &[&item.iri], &batch(&operations)).await?;
+        if let (Some(date), Some(expect)) = (&revisit, &expected) {
+            // The outcome is read back, as the keyed append does: a stored date equal to the
+            // requested one is success (this covers an idempotent rerun).
+            let stored = stored_revisit(client, &item.iri).await?;
+            if stored != [date.clone()] {
+                let held = match stored.as_slice() {
+                    [] => "none".to_string(),
+                    many => many.join(", "),
+                };
+                return Err(Error::Conflict(format!(
+                    "{} was not given the revisit date {date}: it holds {held}, and this write \
+                     expected {expect}, so nothing was written",
+                    item.short()
+                )));
+            }
+        }
+        let answer = match &revisit {
+            Some(date) if sink => plain(format!("{} {said}, to revisit by {date}\n", item.short())),
+            _ => plain(format!("{} {said}\n", item.short())),
+        };
         match inv.optional_str("content")?.map(str::trim) {
             Some(note) if !note.is_empty() => {
                 write_note(client, &item.iri, note, &who, now, token, |_| Ok(answer)).await
@@ -7723,6 +7868,31 @@ impl DeferEndpoint {
                         .class(v::ext::XSD_STRING)
                         .optional(),
                 )
+                .input(
+                    ArgSpec::new("revisit_by")
+                        .summary(
+                            "The date the deferred item is due for review: a strict calendar \
+                             date, YYYY-MM-DD (an xsd:date, no time and no zone), chosen by the \
+                             caller. Replaces an earlier date when supplied; an omitted \
+                             argument keeps one. Refused (InvalidArgument) when malformed. \
+                             Nothing resumes the item when the date passes (ledger #4916).",
+                        )
+                        .class(v::ext::XSD_DATE)
+                        .optional(),
+                )
+                .input(
+                    ArgSpec::new("if_revisit_by")
+                        .summary(
+                            "A compare-and-set for `revisit_by=`, used only with it: `none` \
+                             (the item must hold no date) or a YYYY-MM-DD (it must hold exactly \
+                             that date). The check is a clause of the write itself; when the \
+                             stored date differs the write is refused (Conflict) naming the \
+                             stored date, or `none`, and the expected one, and nothing is \
+                             written. A stored date equal to `revisit_by` is a success.",
+                        )
+                        .class(v::ext::XSD_STRING)
+                        .optional(),
+                )
                 .input(created_arg("a deferral"))
                 .output(PLAIN),
                 CAP_WRITE,
@@ -7747,6 +7917,93 @@ impl DeferEndpoint {
                 CAP_WRITE,
             ))
     }
+}
+
+/// `revisit_by=` and `if_revisit_by=` on the defer Sink (ledger #4916): the validated date, and
+/// the compare-and-set's expectation, `Some(None)`-style as [`Expect`].
+fn parse_revisit(inv: &Invocation<'_>) -> Result<(Option<String>, Option<Expect>)> {
+    let date = inv
+        .optional_str("revisit_by")?
+        .map(|value| {
+            parse_date_named(
+                "revisit_by",
+                "is the date the deferred item is due for review",
+                value,
+            )
+        })
+        .transpose()?;
+    let expected = match inv.optional_str("if_revisit_by")?.map(str::trim) {
+        None => None,
+        Some(_) if inv.request.verb != Verb::Sink => {
+            return Err(Error::InvalidArgument {
+                name: "if_revisit_by".to_string(),
+                detail: "it guards a `revisit_by=` write on the defer Sink, and a resume sets no \
+                         date"
+                    .to_string(),
+            })
+        }
+        Some(_) if date.is_none() => {
+            return Err(Error::InvalidArgument {
+                name: "if_revisit_by".to_string(),
+                detail: "it is used only together with `revisit_by=`; send both, or neither"
+                    .to_string(),
+            })
+        }
+        Some("none") => Some(Expect::None),
+        Some(text) => Some(Expect::Date(parse_date_named(
+            "if_revisit_by",
+            "is `none` (expect no date) or the date the item must hold now",
+            text,
+        )?)),
+    };
+    Ok((date, expected))
+}
+
+/// What `if_revisit_by=` expects the item to hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Expect {
+    None,
+    Date(String),
+}
+
+impl std::fmt::Display for Expect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Expect::None => f.write_str("none"),
+            Expect::Date(date) => f.write_str(date),
+        }
+    }
+}
+
+fn revisit_literal(date: &str) -> Result<String> {
+    ikigai_store::sparql::typed_literal(date, v::ext::XSD_DATE, "revisit_by")
+}
+
+/// The compare-and-set's clause: no date at all, or exactly this date.
+fn revisit_guard(item: &str, expect: &Expect) -> Result<String> {
+    Ok(match expect {
+        Expect::None => format!(
+            "FILTER NOT EXISTS {{ <{item}> <{}> ?anyDate }}",
+            v::REVISIT_BY
+        ),
+        Expect::Date(date) => format!("<{item}> <{}> {} .", v::REVISIT_BY, revisit_literal(date)?),
+    })
+}
+
+/// Every lexical form of the item's `revisitBy`, sorted.
+async fn stored_revisit(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<String>> {
+    let rows = client
+        .select(&format!(
+            "SELECT ?date WHERE {{ {} }}",
+            client.in_graph(&format!("<{item}> <{}> ?date", v::REVISIT_BY))
+        ))
+        .await?;
+    let mut dates: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.get("date").map(|d| d.value.clone()))
+        .collect();
+    dates.sort();
+    Ok(dates)
 }
 
 // ---------------------------------------------------------------------------- link
