@@ -450,6 +450,16 @@ fn script() -> Vec<Step> {
             at("defer"),
             &[("item", "#1"), ("content", "not this quarter")],
         ),
+        // The revisit date of the deferred #1 (ledger #4935): read under read:, written and
+        // removed under write:.
+        step(
+            "ledger-revisit",
+            Verb::Sink,
+            at("item:1:revisit"),
+            &[("content", "2026-12-20")],
+        ),
+        step("ledger-revisit", Verb::Source, at("item:1:revisit"), &[]),
+        step("ledger-revisit", Verb::Delete, at("item:1:revisit"), &[]),
         step("ledger-defer", Verb::Delete, at("defer"), &[("item", "#1")]),
         step(
             "ledger-close",

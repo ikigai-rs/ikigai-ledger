@@ -226,7 +226,7 @@ fn the_revisit_resource_reads_replaces_and_removes_the_date() {
         plain,
         "#1 is deferred, revisit by 2026-12-20; revisit condition: none\n"
     );
-    let answer = sink(&kernel, &revisit(&a), &[("revisit_by", "2027-01-05")]);
+    let answer = sink(&kernel, &revisit(&a), &[("content", "2027-01-05")]);
     assert_eq!(answer, "#1 stays deferred, to revisit by 2027-01-05\n");
     let json: serde_json::Value = serde_json::from_str(&source(
         &kernel,
@@ -257,9 +257,9 @@ fn the_revisit_resource_reads_replaces_and_removes_the_date() {
         &kernel,
         Verb::Sink,
         &revisit(&a),
-        &[("revisit_by", "2026-13-01")],
+        &[("content", "2026-13-01")],
     ) {
-        Err(Error::InvalidArgument { name, .. }) => assert_eq!(name, "revisit_by"),
+        Err(Error::InvalidArgument { name, .. }) => assert_eq!(name, "content"),
         other => panic!("expected InvalidArgument, got {other:?}"),
     }
     // An item that is not deferred takes no date here.
@@ -268,7 +268,7 @@ fn the_revisit_resource_reads_replaces_and_removes_the_date() {
         &kernel,
         Verb::Sink,
         &revisit(&a),
-        &[("revisit_by", "2027-01-05")]
+        &[("content", "2027-01-05")]
     )
     .is_err());
 }
@@ -356,7 +356,7 @@ fn the_grants_the_design_names_are_the_ones_enforced() {
     // The revisit resource: Source is read:, Sink and Delete are write:.
     try_as(&kernel, &reader, Verb::Source, &revisit(&a), &[]).unwrap();
     assert!(try_as(&kernel, &writer, Verb::Source, &revisit(&a), &[]).is_err());
-    let date = [("revisit_by", "2026-12-20")];
+    let date = [("content", "2026-12-20")];
     assert!(try_as(&kernel, &reader, Verb::Sink, &revisit(&a), &date).is_err());
     try_as(&kernel, &writer, Verb::Sink, &revisit(&a), &date).unwrap();
     assert!(try_as(&kernel, &reader, Verb::Delete, &revisit(&a), &[]).is_err());

@@ -8242,9 +8242,9 @@ impl Endpoint for RevisitEndpoint {
                 let sink = verb == Verb::Sink;
                 let date = if sink {
                     Some(parse_date_named(
-                        "revisit_by",
+                        "content",
                         "is the date the deferred item is due for review",
-                        inv.inline_str("revisit_by")?,
+                        inv.inline_str("content")?.trim(),
                     )?)
                 } else {
                     None
@@ -8256,7 +8256,7 @@ impl Endpoint for RevisitEndpoint {
                         name: "item".to_string(),
                         detail: format!(
                             "{} is not deferred, and a revisit date belongs to a deferral: defer \
-                             it with revisit_by= instead. Nothing was written.",
+                             it with revisit_by= on the defer Sink instead. Nothing was written.",
                             item.short()
                         ),
                     });
@@ -8335,8 +8335,10 @@ impl Endpoint for RevisitEndpoint {
                     .input(ledger_arg("item:{id}:revisit"))
                     .input(flight::item_id_input())
                     .input(
-                        ArgSpec::new("revisit_by")
-                            .summary("The new date, YYYY-MM-DD (an xsd:date, no time, no zone).")
+                        ArgSpec::new("content")
+                            .summary(
+                                "The new revisit date, YYYY-MM-DD (an xsd:date, no time, no zone).",
+                            )
                             .class(v::ext::XSD_DATE),
                     )
                     .output(PLAIN),

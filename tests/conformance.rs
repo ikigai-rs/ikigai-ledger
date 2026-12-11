@@ -120,6 +120,9 @@ fn seeded() -> (Kernel, String, String, String) {
             &[("content", CONDITION)],
         );
     }
+    // #9 is deferred (ledger #4935): the walk reads, replaces and removes its revisit date.
+    let revisit = append_iri(&kernel, "A revisit fixture", &[]);
+    sink(&kernel, "urn:iki:ledger:defer", &[("item", &revisit)]);
     let id = |iri: &str| {
         iri.rsplit(':')
             .next()
@@ -402,6 +405,14 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
         .fixture(
             Fixture::new("ledger-evidence-kind", Verb::Exists).binding("name", "github-pull"),
         )
+        .fixture(Fixture::new("ledger-revisit", Verb::Source).binding("id", "9"))
+        .fixture(
+            Fixture::new("ledger-revisit", Verb::Sink)
+                .binding("id", "9")
+                .arg("content", "2026-12-20"),
+        )
+        .fixture(Fixture::new("ledger-revisit", Verb::Delete).binding("id", "9"))
+        .cacheable("ledger-revisit")
         .cacheable("ledger-condition")
         .cacheable("ledger-condition-met")
         .pure("ledger-evidence-kind")
@@ -533,6 +544,7 @@ fn the_walk_reaches_every_resource_this_crate_binds() {
             "ledger-policy",
             "ledger-purge",
             "ledger-reopen",
+            "ledger-revisit",
             "ledger-sessions",
             "ledger-stalled",
             "ledger-sweep-replays",
