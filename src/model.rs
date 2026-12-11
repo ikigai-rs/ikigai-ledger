@@ -53,6 +53,8 @@ pub struct Filter {
     pub holder: Holder,
     /// Whether deferred items are included.
     pub deferred: Deferred,
+    /// The caller's calendar date for [`Deferred::Due`], `YYYY-MM-DD`, never a clock.
+    pub as_of: Option<String>,
     /// A case-insensitive substring of the title, or of the fields `search.fields` names.
     /// ONE substring, spaces and all: `search.words` is the several-words form.
     pub text: Option<String>,
@@ -251,6 +253,12 @@ pub enum Deferred {
     Exclude,
     /// Deferred only, so "what did I put off" is answerable.
     Only,
+    /// Deferred, with one valid `revisitBy` on or before [`Filter::as_of`] (ledger #4916).
+    Due,
+    /// Deferred, with no `revisitBy` at all: never due, listed apart.
+    Undated,
+    /// Deferred, with a `revisitBy` that is not exactly one valid date: reported, never due.
+    Uncheckable,
 }
 
 /// One item, as the store holds it.
@@ -1333,6 +1341,34 @@ fn filter_clauses(filter: &Filter) -> Result<String> {
             v::DEFERRED
         )),
         Deferred::Only => clauses.push_str(&format!("?item <{}> true .\n", v::DEFERRED)),
+        Deferred::Due => {
+            // Exactly one value, a well-formed xsd:date, on or before the caller's date. The
+            // lexical forms compare as strings (see `ledger:raised` on why not as dates).
+            let as_of = filter.as_of.as_deref().unwrap_or_default();
+            clauses.push_str(&format!(
+                "?item <{deferred}> true . ?item <{by}> ?revisitDue .\n\
+                 FILTER(DATATYPE(?revisitDue) = <{date}> && REGEX(STR(?revisitDue), \"^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$\") && STR(?revisitDue) <= {as_of})\n\
+                 FILTER NOT EXISTS {{ ?item <{by}> ?revisitOther . FILTER(?revisitOther != ?revisitDue) }}\n",
+                deferred = v::DEFERRED,
+                by = v::REVISIT_BY,
+                date = v::ext::XSD_DATE,
+                as_of = literal(as_of),
+            ));
+        }
+        Deferred::Undated => clauses.push_str(&format!(
+            "?item <{}> true .\nFILTER NOT EXISTS {{ ?item <{}> ?revisitAny }}\n",
+            v::DEFERRED,
+            v::REVISIT_BY
+        )),
+        Deferred::Uncheckable => clauses.push_str(&format!(
+            "?item <{deferred}> true . ?item <{by}> ?revisitBad .\n\
+             FILTER(EXISTS {{ ?item <{by}> ?revisitOther . FILTER(?revisitOther != ?revisitBad) }} \
+             || DATATYPE(?revisitBad) != <{date}> \
+             || !REGEX(STR(?revisitBad), \"^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$\"))\n",
+            deferred = v::DEFERRED,
+            by = v::REVISIT_BY,
+            date = v::ext::XSD_DATE,
+        )),
     }
     if filter.is_title_text() {
         if let Some(text) = &filter.text {

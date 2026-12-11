@@ -150,6 +150,7 @@ pub mod ledger;
 pub mod lifecycle;
 pub mod model;
 pub mod policy;
+pub mod revisit_migration;
 pub mod select;
 pub mod shapes;
 pub mod sparql;

@@ -248,6 +248,8 @@ term! {
     PRIORITY => "priority";
     /// `ledger:deferred`
     DEFERRED => "deferred";
+    /// `ledger:revisitBy` — the date a deferred item is due for review (an `xsd:date`).
+    REVISIT_BY => "revisitBy";
     /// `ledger:about`
     ABOUT => "about";
     /// `ledger:revision`

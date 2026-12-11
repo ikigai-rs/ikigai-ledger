@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Revisit dates on deferred items (ledger #4916, first part of `docs/design/deferred-revisit.md`). `defer` takes `revisit_by=YYYY-MM-DD` (an `xsd:date`, refused with `InvalidArgument` naming `revisit_by` when malformed); a supplied date replaces the earlier one, an omitted one keeps it, and a resume clears it. `if_revisit_by=none|YYYY-MM-DD` makes the write a compare-and-set, a clause of the write's own update: when the stored date differs the write is refused with `Conflict` naming the stored date (or `none`) and the expected one, and nothing is written, not even the event. `items` and `count` take `deferred=due as_of=YYYY-MM-DD` (open deferred items with one valid date on or before `as_of`; the ledger reads no clock and a due item is never resumed), `deferred=undated` and `deferred=uncheckable` (a date that is not exactly one valid date). Review modes refuse a `status` other than open. **Upgrade:** items deferred before this release have no date and read as `undated`; no stored data changes. Not in this release yet: the revisit wake condition, `deferred=triggered`, the `:revisit` resource and the body-date migration tool.
+
 - The "oldest claim first" query in the README orders by `COALESCE(STR(?raised), STR(?created))`. oxigraph 0.5.14 (spareval 0.2.10) orders an `xsd:date` apart from an `xsd:dateTime`, as SPARQL 1.1 allows, so the typed form put every raised item before every hand-filed one; `tests/raised.rs` failed on any fresh resolve from 2026-12-09. **Upgrade:** a saved query that orders by `COALESCE(?raised, ?created)` should take the `STR` form; nothing stored changes.
 
 ## 0.27.6
