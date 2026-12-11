@@ -139,6 +139,8 @@ fn read_script() -> Vec<(&'static str, Verb, String)> {
         ("ledger-claim", Verb::Source, at("claim")),
         // A close condition (ledger #4825): read under the read row, on an item without one.
         ("ledger-condition", Verb::Source, at("item:1:condition")),
+        // A revisit date (ledger #4935): read under the read row, on an item without one.
+        ("ledger-revisit", Verb::Source, at("item:1:revisit")),
         (
             "ledger-condition-met",
             Verb::Exists,
