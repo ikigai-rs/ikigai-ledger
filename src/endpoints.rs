@@ -666,8 +666,18 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
                 lifecycles: Arc::clone(&lifecycles),
             },
         )
-        .bind(LedgerGrammar::action("items"), ItemsEndpoint)
-        .bind(LedgerGrammar::action("count"), CountEndpoint)
+        .bind(
+            LedgerGrammar::action("items"),
+            ItemsEndpoint {
+                kinds: Arc::clone(&kinds),
+            },
+        )
+        .bind(
+            LedgerGrammar::action("count"),
+            CountEndpoint {
+                kinds: Arc::clone(&kinds),
+            },
+        )
         .bind(LedgerGrammar::action("counts"), counts::CountsEndpoint)
         .bind(
             LedgerGrammar::action("backfill-closed-at"),
@@ -711,6 +721,13 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             },
         )
         .bind(ItemPartGrammar::part("history"), history::HistoryEndpoint)
+        .bind(
+            ItemPartGrammar::part("revisit"),
+            RevisitEndpoint {
+                kinds: Arc::clone(&kinds),
+                participants: participants.clone(),
+            },
+        )
         .bind(
             ItemPartGrammar::part("condition"),
             condition::ConditionEndpoint {
@@ -2101,7 +2118,9 @@ fn shape_args(description: Description) -> Description {
 // --------------------------------------------------------------------------- items
 
 #[derive(Clone)]
-struct ItemsEndpoint;
+struct ItemsEndpoint {
+    kinds: condition::Kinds,
+}
 
 #[async_trait]
 impl Endpoint for ItemsEndpoint {
@@ -2138,7 +2157,7 @@ impl Endpoint for ItemsEndpoint {
         let mut broken = Vec::new();
         for (index, ledger) in ledgers.iter().enumerate() {
             let client = StoreClient::new(inv, ledger.clone());
-            let mut local = listing_filter(inv, &client).await?;
+            let mut local = listing_filter(inv, &client, &self.kinds).await?;
             local.limit = if union || top.is_some() {
                 filter.offset.saturating_add(limit)
             } else {
@@ -2484,7 +2503,9 @@ const COUNT_FACES: [&str; 2] = [PLAIN, JSON];
 /// item a hand edit made unreadable included (counted there too, reported only by the
 /// listing's footer). `tests/count.rs` holds the two equal over every filter.
 #[derive(Clone)]
-struct CountEndpoint;
+struct CountEndpoint {
+    kinds: condition::Kinds,
+}
 
 #[async_trait]
 impl Endpoint for CountEndpoint {
@@ -2498,7 +2519,7 @@ impl Endpoint for CountEndpoint {
         let mut total = 0usize;
         for ledger in &ledgers {
             let client = StoreClient::new(inv, ledger.clone());
-            let filter = listing_filter(inv, &client).await?;
+            let filter = listing_filter(inv, &client, &self.kinds).await?;
             let client_ref = &client;
             let count = text_index::narrowed(&client, filter, |filter| async move {
                 model::count_items(client_ref, &filter).await
@@ -2643,11 +2664,21 @@ fn filter_inputs(desc: Description) -> Description {
             .summary(
                 "include (default), exclude, or only; or a review mode over open deferred \
                  items: `due` (one valid revisit date on or before `as_of`, which it needs), \
-                 `undated` (no revisit date) or `uncheckable` (a revisit date that is not \
-                 exactly one valid date). Nothing here resumes an item.",
+                 `undated` (no revisit date), `triggered` (a revisit condition that holds now) \
+                 or `uncheckable` (a revisit date that is not exactly one valid date, or a \
+                 revisit condition that cannot be checked, which is never triggered). Nothing \
+                 here resumes an item.",
             )
             .class(v::ext::XSD_STRING)
-            .one_of(["include", "exclude", "only", "due", "undated", "uncheckable"])
+            .one_of([
+                "include",
+                "exclude",
+                "only",
+                "due",
+                "undated",
+                "uncheckable",
+                "triggered",
+            ])
             .default_value("include")
             .optional(),
     )
@@ -2690,7 +2721,11 @@ fn text_arg() -> ArgSpec {
 /// The filter `items` and `count` share — every argument but the page (`limit`, `offset`),
 /// which only a listing has. One parser, so `count`'s number is the listing's `total` for the
 /// same arguments, refusals included.
-async fn listing_filter(inv: &Invocation<'_>, client: &StoreClient<'_, '_>) -> Result<Filter> {
+async fn listing_filter(
+    inv: &Invocation<'_>,
+    client: &StoreClient<'_, '_>,
+    kinds: &condition::Checking,
+) -> Result<Filter> {
     // Resolved, so `parent=12`, `parent=#12` and the IRI mean one item, as `item=` does.
     let parent = match inv.optional_str("parent")?.map(str::trim) {
         None | Some("") => None,
@@ -2699,7 +2734,53 @@ async fn listing_filter(inv: &Invocation<'_>, client: &StoreClient<'_, '_>) -> R
     let mut filter = parsed_listing_filter(inv)?;
     filter.parent = parent;
     revisit_filter(inv, &mut filter)?;
+    if matches!(filter.deferred, Deferred::Triggered | Deferred::Uncheckable) {
+        filter.revisit_items = Some(revisit_candidates(client, filter.deferred, kinds).await?);
+    }
     Ok(filter)
+}
+
+/// The open deferred items whose revisit condition is met (`Triggered`), or cannot be checked
+/// (`Uncheckable`), as `<iri>` terms (ledger #4935). Each condition is evaluated on read from
+/// this ledger's graph alone, item by item, so the answer is cached on that graph's thread and
+/// paged and counted by the listing's own query; a condition that cannot be checked is never
+/// triggered.
+async fn revisit_candidates(
+    client: &StoreClient<'_, '_>,
+    mode: Deferred,
+    kinds: &condition::Checking,
+) -> Result<String> {
+    let rows = client
+        .select(&format!(
+            "SELECT DISTINCT ?item WHERE {{ {} }} ORDER BY ?item",
+            client.in_graph(&format!(
+                "?item <{}> ?c ; <{}> true ; <{}> <{}> .",
+                v::REVISIT_WHEN,
+                v::DEFERRED,
+                v::STATUS,
+                v::OPEN
+            ))
+        ))
+        .await?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let Some(item) = row.get("item") else {
+            continue;
+        };
+        let signal = condition::revisit_signal(client, &item.value, kinds).await?;
+        let keep = matches!(
+            (mode, signal),
+            (Deferred::Triggered, Some(condition::Signal::Met(_)))
+                | (
+                    Deferred::Uncheckable,
+                    Some(condition::Signal::Uncheckable(_))
+                )
+        );
+        if keep {
+            out.push(sparql::iri(&item.value, "item")?);
+        }
+    }
+    Ok(out.join(" "))
 }
 
 /// Validate filters even when no selected ledger is readable, without querying it.
@@ -2740,6 +2821,7 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
             "due" => Deferred::Due,
             "undated" => Deferred::Undated,
             "uncheckable" => Deferred::Uncheckable,
+            "triggered" => Deferred::Triggered,
             // Refused, never substituted: a typo (`exlude`) read as `include` answered
             // a different question, with exactly the items the caller asked to leave out.
             other => {
@@ -2747,12 +2829,13 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
                     name: "deferred".to_string(),
                     detail: format!(
                         "`{other}` is not one of include, exclude, only, due, undated, \
-                         uncheckable"
+                         uncheckable, triggered"
                     ),
                 })
             }
         },
         as_of: None,
+        revisit_items: None,
         text: inv.optional_str("text")?.map(str::to_string),
         search: parsed_search(inv)?,
         limit: 0,
@@ -2776,7 +2859,7 @@ fn revisit_filter(inv: &Invocation<'_>, filter: &mut Filter) -> Result<()> {
         .transpose()?;
     let review = matches!(
         filter.deferred,
-        Deferred::Due | Deferred::Undated | Deferred::Uncheckable
+        Deferred::Due | Deferred::Undated | Deferred::Uncheckable | Deferred::Triggered
     );
     match (filter.deferred, as_of) {
         (Deferred::Due, None) => {
@@ -2800,8 +2883,8 @@ fn revisit_filter(inv: &Invocation<'_>, filter: &mut Filter) -> Result<()> {
         // `status` defaults to open, so a different one was sent.
         return Err(Error::InvalidArgument {
             name: "status".to_string(),
-            detail: "the review modes of `deferred=` (due, undated, uncheckable) list open items \
-                     only: leave `status` out, or send open"
+            detail: "the review modes of `deferred=` (due, undated, uncheckable, triggered) list \
+                     open items only: leave `status` out, or send open"
                 .to_string(),
         });
     }
@@ -3014,6 +3097,7 @@ impl Endpoint for ItemEndpoint {
                             close: state,
                             ready: None,
                         },
+                        revisit: revisit_json(&client, &item, &self.kinds).await?,
                         ledger: client.ledger().name().to_string(),
                         item: json::items(
                             &client,
@@ -3041,6 +3125,19 @@ impl Endpoint for ItemEndpoint {
                 // #4825): every other item's detail is byte for byte what it was.
                 if let Some(report) = condition::report(&client, &item.iri, &self.kinds).await? {
                     text.push_str(&condition::detail_line(client.ledger(), &item, &report));
+                }
+                // One labeled line, only for a deferred item (ledger #4935): its date and its
+                // revisit condition in words. Every other item's detail is what it was.
+                if item.deferred {
+                    let (dates, signal) = revisit_words(&client, &item, &self.kinds).await?;
+                    text.push_str(&format!(
+                        "revisit: {}; condition {}\n",
+                        revisit_date_words(&dates),
+                        signal
+                            .as_ref()
+                            .map(condition::Signal::words)
+                            .unwrap_or_else(|| "none".to_string())
+                    ));
                 }
                 if !comments.is_empty() {
                     text.push_str(&format!("\n{} comment(s):\n", comments.len()));
@@ -7746,42 +7843,80 @@ impl DeferEndpoint {
             now,
         )
         .await?;
+        // ★ A fresh deferral must not inherit a stale trigger (ledger #4935, the review of
+        // PR 183): an older host resumes an item by retracting only `ledger:deferred`, which
+        // leaves its revisit condition behind. Every Sink arm removes that condition in its own
+        // update, guarded so that it holds only while the item is not deferred, read before the
+        // flag is set; a repeated deferral of an item that is deferred keeps its condition.
+        let not_deferred = format!(
+            "FILTER NOT EXISTS {{ <{}> <{}> true }}",
+            item.iri,
+            v::DEFERRED
+        );
+        let revisit_lists = if sink {
+            condition::lists_use(client, &item.iri, condition::Use::Revisit).await?
+        } else {
+            Default::default()
+        };
+        let orphaned = |guard: &str| {
+            condition::removal_when(
+                client,
+                &item.iri,
+                &revisit_lists,
+                condition::Use::Revisit,
+                &format!("{not_deferred} {guard}"),
+            )
+        };
         let operations = match (inv.request.verb, &revisit) {
-            (Verb::Delete, _) => vec![
-                retract(client, &item.iri, v::DEFERRED),
-                // Resuming clears the date, so a later deferral cannot inherit it (ledger #4916).
-                retract(client, &item.iri, v::REVISIT_BY),
-                touch_dated(client, &item.iri, now, claimed, ""),
-                edit_event(client, &item.iri, edit, &who, now)?,
-            ],
-            (Verb::Sink, None) => vec![
+            (Verb::Delete, _) => {
+                let mut ops = vec![
+                    retract(client, &item.iri, v::DEFERRED),
+                    // Resuming clears the date, so a later deferral cannot inherit it (ledger
+                    // #4916), and the revisit condition with it (ledger #4935).
+                    retract(client, &item.iri, v::REVISIT_BY),
+                ];
+                ops.extend(condition::removal(
+                    client,
+                    &item.iri,
+                    &condition::lists_use(client, &item.iri, condition::Use::Revisit).await?,
+                    condition::Use::Revisit,
+                )?);
+                ops.push(touch_dated(client, &item.iri, now, claimed, ""));
+                ops.push(edit_event(client, &item.iri, edit, &who, now)?);
+                ops
+            }
+            (Verb::Sink, None) => {
                 // A fresh deferral clears a date an older host left behind when it resumed the
                 // item without clearing it (the design's "Upgrade from older versions"). The
                 // check is a clause of this update, read before the flag is set below; a
                 // repeated deferral of an item that is deferred keeps its date.
-                retract_when(
+                let mut ops = vec![retract_when(
                     client,
                     &item.iri,
                     v::REVISIT_BY,
-                    &format!(
-                        "FILTER NOT EXISTS {{ <{}> <{}> true }}",
-                        item.iri,
-                        v::DEFERRED
-                    ),
-                ),
-                replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
-                touch_dated(client, &item.iri, now, claimed, ""),
-                edit_event(client, &item.iri, edit, &who, now)?,
-            ],
+                    &not_deferred,
+                )];
+                ops.extend(orphaned("")?);
+                ops.extend([
+                    replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
+                    touch_dated(client, &item.iri, now, claimed, ""),
+                    edit_event(client, &item.iri, edit, &who, now)?,
+                ]);
+                ops
+            }
             (Verb::Sink, Some(date)) => {
                 let value = revisit_literal(date)?;
                 match &expected {
-                    None => vec![
-                        replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
-                        replace_one(client, &item.iri, v::REVISIT_BY, &value),
-                        touch_dated(client, &item.iri, now, claimed, ""),
-                        edit_event(client, &item.iri, edit, &who, now)?,
-                    ],
+                    None => {
+                        let mut ops = orphaned("")?;
+                        ops.extend([
+                            replace_one(client, &item.iri, v::DEFERRED, &boolean(true)),
+                            replace_one(client, &item.iri, v::REVISIT_BY, &value),
+                            touch_dated(client, &item.iri, now, claimed, ""),
+                            edit_event(client, &item.iri, edit, &who, now)?,
+                        ]);
+                        ops
+                    }
                     Some(expect) => {
                         // ★ The compare-and-set is a clause of every operation, read before
                         // the date write (which goes last): the store holds its write lock
@@ -7789,7 +7924,23 @@ impl DeferEndpoint {
                         // matches, and a mismatch writes nothing, not even an event.
                         let guard = revisit_guard(&item.iri, expect)?;
                         let event = event_iri(&item.iri, "edit", now)?;
-                        vec![
+                        let mut ops = Vec::new();
+                        if *expect == Expect::None {
+                            // A date on an item that is not deferred is ignored, as
+                            // `ledger:revisitBy` says (ledger #4935): an older host's leftover
+                            // is cleared first, in this update, so `none` does not conflict
+                            // with it. A deferred item's date still does.
+                            ops.push(retract_when(
+                                client,
+                                &item.iri,
+                                v::REVISIT_BY,
+                                &not_deferred,
+                            ));
+                        }
+                        // The orphaned condition goes only when the compare-and-set matches,
+                        // so a mismatch still writes nothing.
+                        ops.extend(orphaned(&guard)?);
+                        ops.extend([
                             format!(
                                 "INSERT {{ {} }} WHERE {{ {} }}",
                                 client.in_graph(&edit_event_triples(
@@ -7807,7 +7958,8 @@ impl DeferEndpoint {
                                 &guard,
                             ),
                             replace_one_when(client, &item.iri, v::REVISIT_BY, &value, &guard),
-                        ]
+                        ]);
+                        ops
                     }
                 }
             }
@@ -8004,6 +8156,244 @@ async fn stored_revisit(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<
         .collect();
     dates.sort();
     Ok(dates)
+}
+
+// ---------------------------------------------------------------------------- revisit
+
+/// The item JSON document's `revisit` member: `None` (omitted) for an item that is not
+/// deferred, so every other item's document is what it was (ledger #4935).
+async fn revisit_json(
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    kinds: &condition::Checking,
+) -> Result<Option<serde_json::Value>> {
+    if !item.deferred {
+        return Ok(None);
+    }
+    let (dates, signal) = revisit_words(client, item, kinds).await?;
+    Ok(Some(serde_json::json!({
+        "revisit_by": match dates.as_slice() { [one] => Some(one.clone()), _ => None },
+        "dates": dates,
+        "condition": signal.as_ref().map(condition::Signal::json),
+    })))
+}
+
+/// `urn:iki:ledger:{ledger}:item:{id}:revisit` (ledger #4935, `docs/design/deferred-revisit.md`):
+/// a deferred item's revisit date and the signal of its revisit condition.
+///
+/// ```text
+/// Source  read:   whether deferred, its date or `no date`, and its revisit condition
+/// Sink    write:  replace the date (revisit_by=YYYY-MM-DD) on a deferred item
+/// Delete  write:  remove the date
+/// ```
+///
+/// Nothing here resumes the item: a due date or a met condition asks for review, not dispatch.
+#[derive(Clone)]
+struct RevisitEndpoint {
+    kinds: condition::Kinds,
+    participants: Participants,
+}
+
+/// The revisit date and condition of `item`, in words: the item's detail line and the
+/// revisit resource's plain face both say this.
+async fn revisit_words(
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    kinds: &condition::Checking,
+) -> Result<(Vec<String>, Option<condition::Signal>)> {
+    let dates = stored_revisit(client, &item.iri).await?;
+    let signal = condition::revisit_signal(client, &item.iri, kinds).await?;
+    Ok((dates, signal))
+}
+
+/// The date half in words: `revisit by 2026-12-20`, `no date`, or why it cannot be read.
+fn revisit_date_words(dates: &[String]) -> String {
+    match dates {
+        [] => "no date".to_string(),
+        [one] => format!("revisit by {one}"),
+        many => format!(
+            "a revisit date that cannot be checked, because it holds {} dates ({})",
+            many.len(),
+            many.join(", ")
+        ),
+    }
+}
+
+#[async_trait]
+impl Endpoint for RevisitEndpoint {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        let need = match inv.request.verb {
+            Verb::Source => Need::Read,
+            Verb::Sink | Verb::Delete => Need::Write,
+            other => return Err(unsupported("ledger-revisit", other)),
+        };
+        let client = StoreClient::new(inv, ledger_for(inv, need)?);
+        let id = flight::part_id(inv)?;
+        match inv.request.verb {
+            Verb::Source => {
+                let want = wanted_face(inv, &[PLAIN, JSON])?;
+                let item = require_item(&client, id).await?;
+                let (dates, signal) = revisit_words(&client, &item, &self.kinds).await?;
+                let repr = if want == JSON {
+                    json_repr(
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "schema": json::SCHEMA,
+                            "ledger": client.ledger().name(),
+                            "item": json::item_ref(client.ledger(), item.number, &item.iri),
+                            "deferred": item.deferred,
+                            // One shape with the item document's `revisit` member, and a date
+                            // or a condition on an item that is not deferred is ignored, as the
+                            // plain face says (ledger #4935, the review of PR 183).
+                            "revisit_by": match (item.deferred, dates.as_slice()) {
+                                (true, [one]) => Some(one.clone()),
+                                _ => None,
+                            },
+                            "dates": if item.deferred { dates.clone() } else { Vec::new() },
+                            "condition": if item.deferred {
+                                signal.as_ref().map(condition::Signal::json)
+                            } else {
+                                None
+                            },
+                        }))
+                        .map_err(|e| Error::Endpoint(format!("the revisit JSON: {e}")))?,
+                    )
+                } else if !item.deferred {
+                    // A date or a condition on an item that is not deferred is ignored.
+                    plain(format!(
+                        "{} is not deferred, so it has no revisit date or condition\n",
+                        item.short()
+                    ))
+                } else {
+                    plain(format!(
+                        "{} is deferred, {}; revisit condition: {}\n",
+                        item.short(),
+                        revisit_date_words(&dates),
+                        signal
+                            .as_ref()
+                            .map(condition::Signal::words)
+                            .unwrap_or_else(|| "none".to_string())
+                    ))
+                };
+                Ok(cached_in(repr, &client.ledger().graph()))
+            }
+            verb => {
+                let sink = verb == Verb::Sink;
+                let date = if sink {
+                    Some(parse_date_named(
+                        "content",
+                        "is the date the deferred item is due for review",
+                        inv.inline_str("content")?.trim(),
+                    )?)
+                } else {
+                    None
+                };
+                let now = now_ms(inv)?;
+                let item = require_item(&client, id).await?;
+                if !item.deferred {
+                    return Err(Error::InvalidArgument {
+                        name: "item".to_string(),
+                        detail: format!(
+                            "{} is not deferred, and a revisit date belongs to a deferral: defer \
+                             it with revisit_by= on the defer Sink instead. Nothing was written.",
+                            item.short()
+                        ),
+                    });
+                }
+                let who = attribution::resolve(
+                    inv,
+                    &client,
+                    self.participants.as_deref(),
+                    Dates::None,
+                    now,
+                )
+                .await?;
+                // Guarded on the deferral, so a resume that lands first leaves no date behind.
+                let deferred = format!("<{}> <{}> true .", item.iri, v::DEFERRED);
+                let write = match &date {
+                    Some(date) => replace_one_when(
+                        &client,
+                        &item.iri,
+                        v::REVISIT_BY,
+                        &revisit_literal(date)?,
+                        &deferred,
+                    ),
+                    None => retract(&client, &item.iri, v::REVISIT_BY),
+                };
+                guarded_update(
+                    &client,
+                    &[&item.iri],
+                    &batch(&[
+                        write,
+                        touch_dated(&client, &item.iri, now, None, ""),
+                        edit_event(&client, &item.iri, "defer", &who, now)?,
+                    ]),
+                )
+                .await?;
+                Ok(plain(match date {
+                    Some(date) => {
+                        format!("{} stays deferred, to revisit by {date}\n", item.short())
+                    }
+                    None => format!("{} stays deferred, with no revisit date\n", item.short()),
+                }))
+            }
+        }
+    }
+
+    fn name(&self) -> &str {
+        "ledger-revisit"
+    }
+
+    fn describe(&self) -> Description {
+        Description::new("ledger-revisit")
+            .title("A deferred item's revisit date")
+            .summary(
+                "Whether the item is deferred, its revisit date or `no date`, and its revisit \
+                 condition's signal (met, not met, or cannot be checked, with why). Nothing here \
+                 resumes the item (ledger #4935).",
+            )
+            .verb(Verb::Meta)
+            .action(read_action(
+                ikigai_core::ActionSpec::new(Verb::Source)
+                    .summary(
+                        "The date and the condition's signal, in words or JSON. Needs \
+                         `urn:cap:ledger:read:{ledger}`.",
+                    )
+                    .input(ledger_arg("item:{id}:revisit"))
+                    .input(flight::item_id_input())
+                    .input(as_arg(&[PLAIN, JSON]))
+                    .output(PLAIN)
+                    .output(JSON),
+            ))
+            .action(write_scopes(
+                ikigai_core::ActionSpec::new(Verb::Sink)
+                    .summary(
+                        "Replace the deferred item's revisit date, recorded as an edit. Needs \
+                         `urn:cap:ledger:write:{ledger}`.",
+                    )
+                    .input(ledger_arg("item:{id}:revisit"))
+                    .input(flight::item_id_input())
+                    .input(
+                        ArgSpec::new("content")
+                            .summary(
+                                "The new revisit date, YYYY-MM-DD (an xsd:date, no time, no zone).",
+                            )
+                            .class(v::ext::XSD_DATE),
+                    )
+                    .output(PLAIN),
+                CAP_WRITE,
+            ))
+            .action(write_scopes(
+                ikigai_core::ActionSpec::new(Verb::Delete)
+                    .summary(
+                        "Remove the revisit date; the item stays deferred. Needs \
+                         `urn:cap:ledger:write:{ledger}`.",
+                    )
+                    .input(ledger_arg("item:{id}:revisit"))
+                    .input(flight::item_id_input())
+                    .output(PLAIN),
+                CAP_WRITE,
+            ))
+    }
 }
 
 // ---------------------------------------------------------------------------- link
