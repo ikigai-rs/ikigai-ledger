@@ -94,26 +94,29 @@ All numbers are in milliseconds. "Before" is 0.27.6's queries (main at `89169ad`
 
 | Open items | Face | Cold, before | Cold, after | Warm | Answer bytes |
 |---:|---|---:|---:|---:|---:|
-| 1,000 | plain | 68.7 | 63.0 | 0.0 | 10,603 |
-| 1,000 | JSON | 167.6 | 154.0 | 0.1 | 274,933 |
-| 1,000 | JSON, omit | 160.5 | 154.8 | 0.2 | 229,180 |
-| 5,000 | plain | 332.8 | 291.7 | 0.1 | 51,214 |
-| 5,000 | JSON | 789.9 | 769.7 | 0.5 | 1,364,768 |
-| 5,000 | JSON, omit | 729.6 | 701.2 | 0.6 | 1,137,814 |
-| 20,000 | plain | 1,592.2 | 1,362.8 | 0.1 | 209,509 |
-| 20,000 | JSON | 4,100.1 | 3,938.4 | 1.9 | 5,475,644 |
-| 20,000 | JSON, omit | 3,704.0 | 3,520.7 | 1.6 | 4,563,188 |
-| 50,000 | plain | 5,210.4 | 4,509.2 | 0.3 | 523,086 |
-| 50,000 | JSON | 15,257.3 | 14,882.4 | 4.9 | 13,685,373 |
-| 50,000 | JSON, omit | 13,886.5 | 13,474.0 | 3.9 | 11,404,916 |
+| 1,000 | plain | 68.7 | 73.3 | 0.0 | 10,603 |
+| 1,000 | JSON | 167.6 | 174.9 | 0.1 | 274,933 |
+| 1,000 | JSON, omit | 160.5 | 153.5 | 0.2 | 229,180 |
+| 5,000 | plain | 332.8 | 312.8 | 0.1 | 51,214 |
+| 5,000 | JSON | 789.9 | 781.3 | 0.5 | 1,364,768 |
+| 5,000 | JSON, omit | 729.6 | 702.2 | 0.6 | 1,137,814 |
+| 20,000 | plain | 1,592.2 | 1,584.1 | 0.1 | 209,509 |
+| 20,000 | JSON | 4,100.1 | 4,515.4 | 1.9 | 5,475,644 |
+| 20,000 | JSON, omit | 3,704.0 | 4,037.4 | 1.6 | 4,563,188 |
+| 50,000 | plain | 5,210.4 | 4,611.5 | 0.3 | 523,086 |
+| 50,000 | JSON | 15,257.3 | 14,608.0 | 4.9 | 13,685,373 |
+| 50,000 | JSON, omit | 13,886.5 | 13,240.8 | 3.9 | 11,404,916 |
 
 "JSON, omit" is `as=application/json omit=body,comments,attribution comments=none`.
 `omit=` and `comments=` shape the JSON face only. On the plain face, which is what `next`
 answers with no query string, the ledger refuses them.
 
-Single samples move by several percent from run to run, and the JSON rows at 20,000 and
-50,000 are one call each. Read the JSON rows' small changes as noise: the fix does not
-touch what the JSON face adds.
+The fix removes about 0.45 s at 50,000 open items and about 0.18 s at 20,000 (the
+offers query, step 4); below that, its share is within the noise. Single samples move by
+several percent from run to run, and the JSON rows at 20,000 and 50,000 are one call each.
+The "after" column was measured while another job was using one core of the machine, so
+some "after" cells came out slower than "before". Read only the 50,000-item rows and the
+step tables as the fix's effect.
 
 The JSON face renders every excluded item in full. At 50,000 open items the answer is
 13.7 MB, and three quarters of its time is spent loading and rendering records that
@@ -148,14 +151,11 @@ After the fix, measured the same way (two calls, before and after):
 
 | Step | Before, ms | After, ms |
 |---|---:|---:|
-| Readiness SELECT | 3,253 / 3,257 | 3,210 / 3,093 |
+| Readiness SELECT | 3,253 / 3,257 | 3,275 / 3,240 |
 | Standing offers SELECT | 462 / 509 | 0.6 / 0.6 |
-| `label` scan | 687 / 657 | 691 / 668 |
-| Everything in the ledger (decoding, graph, rank, reload, render) | 744 / 610 | 738 / 604 |
-| **The whole call** | **5,200 / 5,090** | **4,692 / 4,419** |
-
-The readiness read gains little here because this fixture has one closed item per open
-item. With four, the same change saves a fifth of the query (step 4).
+| `label` scan | 687 / 657 | 692 / 671 |
+| Everything in the ledger (decoding, graph, rank, reload, render) | 744 / 610 | 743 / 592 |
+| **The whole call** | **5,200 / 5,090** | **4,764 / 4,558** |
 
 ### The readiness SELECT
 
@@ -258,12 +258,12 @@ After the fix, for the shapes the fix is about:
 
 | Shape | Cold ms, before | Cold ms, after |
 |---|---:|---:|
-| Queue (base) | 1,599.5 | 1,419.0 |
-| No closed history | 1,075.6 | 1,000.3 |
-| 4 closed per open | 2,768.6 | 2,312.4 |
+| Queue (base) | 1,599.5 | 1,509.0 |
+| No closed history | 1,075.6 | 1,004.6 |
+| 4 closed per open | 2,768.6 | 2,604.3 |
 
-The closed history still costs: the readiness read no longer visits closed items, but
-the `label` scan still reads every label in the graph, and the store's indexes are larger.
+The closed history still costs as much as before: the readiness read and the `label`
+scan still visit closed items, and the store's indexes are larger.
 
 These shapes move the cold cost:
 
@@ -300,11 +300,13 @@ After the fix, with a write every 200 ms:
 
 | Open items | Calls | Median ms | p90 ms | Calls under 5 ms |
 |---:|---:|---:|---:|---:|
-| 1,000 | 1,165,427 | 0.0 | 0.0 | 1,163,530 |
-| 5,000 | 252 | 317.1 | 331.8 | 0 |
-| 20,000 | 52 | 1,553.5 | 1,565.1 | 0 |
+| 1,000 | 1,011,478 | 0.0 | 0.0 | 1,009,751 |
+| 5,000 | 204 | 371.7 | 415.3 | 0 |
+| 20,000 | 52 | 1,666.8 | 1,726.8 | 0 |
 
-The fix lowers the cold cost and so moves the cliff a little. It does not remove it.
+The fix lowers the cold cost a little and so moves the cliff a little; it does not
+remove it. These "after" runs shared the machine with another job, which is why the
+5,000-item row is slower than before.
 
 The change is a cliff, not a slope. At 5,000 open items, a write every 500 ms keeps the
 median at the cached cost. A write every 200 ms puts every call at the cold cost, because
