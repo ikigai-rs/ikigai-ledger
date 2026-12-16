@@ -157,8 +157,9 @@ change on an edit.
 
 ### 10,000 and 50,000 items, `PROFILE_OTHER` 0 and 3,000,000
 
-**Not measured in this change.** The 50,000-item fixture (with its full-walk equality check)
-did not finish inside the worker's time box, and the 10,000-item run with 3,000,000 other
+**Not measured in this change.** The first 50,000-item run filled the ledger (about 6 minutes)
+and then failed in the fixture: its status-closing update, 4,000 items per update, passed the
+store's 1 MiB update limit (fixed: 1,500 per update); there was no time left to rerun it, and the 10,000-item run with 3,000,000 other
 quads was queued behind it. The command is the one above with `PROFILE_ITEMS=10000`,
 `PROFILE_OTHER=0,3000000`, and `PROFILE_ITEMS=50000`, each with a fresh `PROFILE_DIR`.
 
