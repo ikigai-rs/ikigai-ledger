@@ -1,0 +1,882 @@
+//! `next` against a queue-shaped ledger (ledger #5009). Manual, not part of the default run:
+//!
+//! ```sh
+//! cargo test --release --test next_profile -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! See `docs/next-profile.md` for the fixture, the tables and the diagnosis. Three tests:
+//!
+//! - `next_by_size`: 1,000, 5,000, 20,000 and 50,000 open items in a RocksDB store. A cold
+//!   `next` (after a graph write, which cuts the kernel's cached answer) and a warm one (the
+//!   same request again), for the plain face, the JSON face, and the JSON face with
+//!   `omit=body,comments,attribution comments=none`.
+//! - `next_steps`: at the largest size, each SELECT the store runs and each step in Rust,
+//!   timed separately, through the crate's public `select` and `model` functions.
+//! - `next_by_shape`: one size, the ledger's shape varied one property at a time.
+//!
+//! `NEXT_PROFILE_SIZES=1000,5000`, `NEXT_PROFILE_SHAPE_SIZE=20000` and
+//! `NEXT_PROFILE_SHAPES=queue,closed` (names that contain one of them) narrow a run;
+//! `NEXT_PROFILE_SPARQL=1` prints the text of each SELECT `next_steps` times. Sizes are open
+//! items; the fixture also holds closed items, their events and transitions, as a queue
+//! ledger that has run for a while does. One process, one thread, no contention: these are
+//! single-call costs, not an operator's tail latencies.
+mod common;
+use common::*;
+use ikigai_core::{Endpoint, Fallback, Kernel, Space, Verb};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const G: &str = "urn:iki:ledger:graph:default";
+const NS: &str = "https://ikigai-rs.dev/ns/ledger#";
+const DC: &str = "http://purl.org/dc/terms/";
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+/// What a queue ledger looks like, one property at a time.
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    /// Open items.
+    open: usize,
+    /// Closed items per open item: a queue's history.
+    closed_per_open: usize,
+    /// Percent of open items claimed by a worker on a lease.
+    claimed: usize,
+    /// Percent of the claimed items whose lease has run out.
+    expired: usize,
+    /// Percent of open items deferred.
+    deferred: usize,
+    /// Percent of open items that block the next item (`blocks` edges).
+    blocks: usize,
+    /// Percent of the claimed items with a live waiter queued on them.
+    waiting: usize,
+    /// Comments per item.
+    comments: usize,
+}
+
+impl Shape {
+    fn queue(open: usize) -> Shape {
+        Shape {
+            open,
+            closed_per_open: 1,
+            claimed: 30,
+            expired: 10,
+            deferred: 5,
+            blocks: 5,
+            waiting: 10,
+            comments: 1,
+        }
+    }
+}
+
+fn item(k: usize) -> String {
+    format!("urn:iki:ledger:default:item:q{k:08}00000000000000000")
+}
+
+fn ts(seconds: usize) -> String {
+    let base = 1_789_430_400u64 - 90 * 86_400; // ninety days before the clock starts
+    let at = base + seconds as u64;
+    format!(
+        "\"{}\"^^<{XSD}dateTime>",
+        ikigai_ledger::sparql::iso8601(at * 1000)
+    )
+}
+
+/// Turtle-ish N-Triples body for one item `k` (`open` or closed), its events, comments and
+/// transitions, in the shapes the ledger's own writes leave (see the probe in the doc).
+fn one(shape: &Shape, k: usize, open: bool, seq: &mut usize, out: &mut String) {
+    let it = item(k);
+    let pct = |p: usize, salt: usize| (k * 7919 + salt * 104_729) % 100 < p;
+    let created = ts(k * 10);
+    let modified = ts(k * 10 + 5);
+    out.push_str(&format!(
+        "<{it}> <{RDF_TYPE}> <{NS}Item>; <{NS}number> {k}; <{DC}title> \"queued job {k}\"; \
+         <{NS}body> \"Run the job for input {k}.\"; <{NS}status> <{NS}{}>; <{NS}priority> {}; \
+         <{DC}created> {created}; <{DC}modified> {modified}; <{NS}committedAt> {created}; \
+         <{NS}itemRevision> 2; <{NS}label> \"queue\"; <{NS}label> \"{}\".\n",
+        if open { "open" } else { "closed" },
+        k % 4,
+        ["gpu", "cpu", "io"][k % 3]
+    ));
+    *seq += 1;
+    out.push_str(&format!(
+        "<urn:iki:ledger:default:transition:seq:{s}> <{RDF_TYPE}> <{NS}Transition>; <{DC}created> {created}; \
+         <{NS}transitionEvent> <{it}>; <{NS}transitionItem> <{it}>; <{NS}transitionKind> \"filed\"; \
+         <{NS}transitionSeq> {s}.\n",
+        s = *seq
+    ));
+    for c in 0..shape.comments {
+        out.push_str(&format!(
+            "<urn:iki:ledger:default:comment:q{k:08}c{c:02}> <{RDF_TYPE}> <{NS}Comment>; <{DC}created> {modified}; \
+             <{NS}body> \"progress {c}\"; <{NS}committedAt> {modified}; <{NS}itemRevision> 2; <{NS}onItem> <{it}>.\n"
+        ));
+    }
+    let claimed = !open || pct(shape.claimed, 1);
+    if claimed {
+        let event = format!("{it}:claim:c{k:08}");
+        out.push_str(&format!(
+            "<{event}> <{RDF_TYPE}> <{NS}ClaimEvent>; <{DC}created> {modified}; <{NS}claimKind> <{NS}machine>; \
+             <{NS}claimedBy> \"worker-{w}\"; <{NS}committedAt> {modified}; <{NS}itemRevision> 1; <{NS}onItem> <{it}>.\n",
+            w = k % 64
+        ));
+        *seq += 1;
+        out.push_str(&format!(
+            "<urn:iki:ledger:default:transition:seq:{s}> <{RDF_TYPE}> <{NS}Transition>; <{DC}created> {modified}; \
+             <{NS}transitionEpoch> 1; <{NS}transitionEvent> <{event}>; <{NS}transitionItem> <{it}>; \
+             <{NS}transitionKind> \"claimed\"; <{NS}transitionSeq> {s}.\n",
+            s = *seq
+        ));
+    }
+    if open {
+        if claimed {
+            // The clock starts at 2026-09-15; a running lease ends after it, an expired one before.
+            let expires = if pct(shape.expired, 2) {
+                "\"2026-09-01T00:00:00Z\""
+            } else {
+                "\"2027-01-01T00:00:00Z\""
+            };
+            out.push_str(&format!(
+                "<{it}> <{NS}claimedBy> \"worker-{w}\"; <{NS}claimedAt> {modified}; <{NS}claimEpoch> 1; \
+                 <{NS}claimKind> <{NS}machine>; <{NS}lease> \"PT30M\"^^<{XSD}duration>; \
+                 <{NS}leaseExpires> {expires}^^<{XSD}dateTime>.\n",
+                w = k % 64
+            ));
+            if pct(shape.waiting, 3) {
+                out.push_str(&format!(
+                    "<{it}:wait:w{k:08}> <{RDF_TYPE}> <{NS}WaitPlace>; <{NS}waitsOn> <{it}>; \
+                     <{NS}waiter> \"waiter-{k}\"; <{NS}waiterPrincipal> <urn:next-profile:waiter>; \
+                     <{NS}askedAt> {modified}; <{NS}waitSeq> 1; \
+                     <{NS}waitExpires> \"2027-01-01T00:00:00Z\"^^<{XSD}dateTime>.\n"
+                ));
+            }
+        } else if pct(shape.deferred, 4) {
+            out.push_str(&format!("<{it}> <{NS}deferred> true.\n"));
+        }
+        if pct(shape.blocks, 5) {
+            out.push_str(&format!("<{it}> <{NS}blocks> <{}>.\n", item(k + 1)));
+        }
+    } else {
+        let at = ts(k * 10 + 7);
+        out.push_str(&format!(
+            "<{it}> <{NS}claimEpoch> 1; <{NS}closedAt> {at}; <{NS}closedReason> <{NS}done>.\n\
+             <{it}:status:s{k:08}> <{RDF_TYPE}> <{NS}StatusEvent>; <{DC}created> {at}; <{NS}closedReason> <{NS}done>; \
+             <{NS}committedAt> {at}; <{NS}eventSequence> 1; <{NS}itemRevision> 3; <{NS}onItem> <{it}>; \
+             <{NS}status> <{NS}closed>.\n\
+             <{it}:release:r{k:08}> <{RDF_TYPE}> <{NS}ReleaseEvent>; <{DC}created> {at}; <{NS}claimKind> <{NS}machine>; \
+             <{NS}claimedBy> \"worker-{w}\"; <{NS}committedAt> {at}; <{NS}itemRevision> 4; <{NS}onItem> <{it}>; \
+             <{NS}releaseReason> \"closed\".\n",
+            w = k % 64
+        ));
+        for kind in ["closed", "released"] {
+            *seq += 1;
+            out.push_str(&format!(
+                "<urn:iki:ledger:default:transition:seq:{s}> <{RDF_TYPE}> <{NS}Transition>; <{DC}created> {at}; \
+                 <{NS}transitionEpoch> 1; <{NS}transitionEvent> <{it}>; <{NS}transitionItem> <{it}>; \
+                 <{NS}transitionKind> \"{kind}\"; <{NS}transitionSeq> {s}.\n",
+                s = *seq
+            ));
+        }
+    }
+}
+
+/// Fill the default ledger: closed items first (the history), then the open ones.
+fn fill(kernel: &Kernel, shape: &Shape) {
+    let closed = shape.open * shape.closed_per_open;
+    let total = closed + shape.open;
+    let mut seq = 0;
+    let mut data = String::new();
+    let flush = |data: &mut String| {
+        if data.is_empty() {
+            return;
+        }
+        sink(
+            kernel,
+            "urn:iki:store:graph-update",
+            &[
+                ("graph", G),
+                (
+                    "content",
+                    &format!("INSERT DATA {{ GRAPH <{G}> {{ {data} }} }}"),
+                ),
+            ],
+        );
+        data.clear();
+    };
+    for k in 1..=total {
+        one(shape, k, k > closed, &mut seq, &mut data);
+        if data.len() > 700_000 {
+            flush(&mut data);
+        }
+    }
+    data.push_str(&format!(
+        "<urn:iki:ledger:default:counter> <{RDF_TYPE}> <{NS}Counter>; <{NS}lastNumber> {total}.\n\
+         <urn:iki:ledger:default:transition> <{NS}transitionHead> {seq}.\n"
+    ));
+    flush(&mut data);
+}
+
+// ------------------------------------------------------------------- the meter
+
+/// Each SELECT the store answered during a call: what kind, and how long it took at the
+/// store door (evaluation and serialization; the ledger's decoding is not in it).
+type Samples = Arc<Mutex<Vec<(String, Duration, String)>>>;
+
+fn kind_of(query: &str) -> String {
+    let scan = |p: &str| query.contains(&format!("<{NS}{p}> ?o"));
+    if query.starts_with("SELECT ?item ?kind ?number ?title ?status ?priority") {
+        "readiness".into()
+    } else if query.starts_with("SELECT ?item ?o WHERE") {
+        let p = ["label", "about", "blocks", "parent", "related", "causedBy"]
+            .into_iter()
+            .find(|p| scan(p))
+            .unwrap_or("?");
+        format!("scan {p}")
+    } else if query.contains("?mirror") {
+        "mirrors".into()
+    } else if query.contains(&format!("<{NS}offeredTo>")) {
+        "offers".into()
+    } else if query.starts_with("SELECT ?item ?kind ?number ?title ?body") {
+        "full records".into()
+    } else if query.starts_with("SELECT ?item ?child") {
+        "children".into()
+    } else {
+        format!("other: {}", &query[..query.len().min(60)])
+    }
+}
+
+struct Meter {
+    inner: Arc<dyn Space>,
+    samples: Samples,
+}
+struct MeterEndpoint {
+    inner: Arc<dyn Endpoint>,
+    samples: Samples,
+}
+impl Space for Meter {
+    fn resolve(
+        &self,
+        request: &ikigai_core::Request,
+        scope: &ikigai_core::Scope,
+    ) -> ikigai_core::Resolution {
+        let samples = self.samples.clone();
+        self.inner
+            .resolve(request, scope)
+            .map_endpoint(move |inner| Arc::new(MeterEndpoint { inner, samples }) as _)
+    }
+}
+#[async_trait::async_trait]
+impl Endpoint for MeterEndpoint {
+    async fn invoke(
+        &self,
+        inv: &ikigai_core::Invocation<'_>,
+    ) -> ikigai_core::Result<ikigai_core::Representation> {
+        let query = (inv.request.target.as_str() == "urn:iki:store:graph-select")
+            .then(|| inv.inline_str("query").ok().map(str::to_string))
+            .flatten();
+        let start = Instant::now();
+        let result = self.inner.invoke(inv).await;
+        if let Some(query) = query {
+            self.samples
+                .lock()
+                .unwrap()
+                .push((kind_of(&query), start.elapsed(), query));
+        }
+        result
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn describe(&self) -> ikigai_core::Description {
+        self.inner.describe()
+    }
+}
+
+// ------------------------------------------------------------------- the steps
+
+/// `next`'s pipeline, step by step, with a timer around each: run in place of the ledger's
+/// `next` endpoint when `steps` is set, so it has a real invocation and store client.
+struct Steps {
+    inner: Arc<dyn Space>,
+    on: Arc<AtomicBool>,
+    out: Arc<Mutex<Vec<(String, Duration)>>>,
+    samples: Samples,
+}
+struct StepsEndpoint {
+    inner: Arc<dyn Endpoint>,
+    on: Arc<AtomicBool>,
+    out: Arc<Mutex<Vec<(String, Duration)>>>,
+    samples: Samples,
+}
+impl Space for Steps {
+    fn resolve(
+        &self,
+        request: &ikigai_core::Request,
+        scope: &ikigai_core::Scope,
+    ) -> ikigai_core::Resolution {
+        let (on, out, samples) = (self.on.clone(), self.out.clone(), self.samples.clone());
+        self.inner
+            .resolve(request, scope)
+            .map_endpoint(move |inner| {
+                Arc::new(StepsEndpoint {
+                    inner,
+                    on,
+                    out,
+                    samples,
+                }) as _
+            })
+    }
+}
+impl StepsEndpoint {
+    fn selects_since(&self, from: usize) -> Duration {
+        self.samples.lock().unwrap()[from..]
+            .iter()
+            .map(|(_, d, _)| *d)
+            .sum()
+    }
+    fn mark(&self) -> usize {
+        self.samples.lock().unwrap().len()
+    }
+}
+#[async_trait::async_trait]
+impl Endpoint for StepsEndpoint {
+    async fn invoke(
+        &self,
+        inv: &ikigai_core::Invocation<'_>,
+    ) -> ikigai_core::Result<ikigai_core::Representation> {
+        use ikigai_ledger::{model, select, sparql::StoreClient, Ledger};
+        if !(self.on.load(Ordering::SeqCst) && inv.request.target.as_str() == "urn:iki:ledger:next")
+        {
+            return self.inner.invoke(inv).await;
+        }
+        let client = StoreClient::new(inv, Ledger::default());
+        let now = 1_789_430_400_000u64;
+        let mut filter = model::Filter::default();
+        filter.status = model::Status::Open;
+        let mut out = Vec::new();
+        // 1. The readiness read and its three scans, then decoding (JSON rows → items).
+        let mark = self.mark();
+        let start = Instant::now();
+        let open = model::load_open_for_readiness(&client).await?;
+        let load = start.elapsed();
+        let decoding = load.saturating_sub(self.selects_since(mark));
+        out.push((format!("load {} open items (whole)", open.len()), load));
+        out.push(("  of which decoding, in the ledger".into(), decoding));
+        drop(open);
+        // 2. The whole ready set: the load again, mirrors, blocks graph, cycle, leverage,
+        //    partition. Its Rust part is the call less its SELECTs less the decoding above.
+        let mark = self.mark();
+        let start = Instant::now();
+        let set = select::ready_at(&client, &filter, now).await?;
+        let ready = start.elapsed();
+        let selects = self.selects_since(mark);
+        out.push(("ready set (whole)".into(), ready));
+        out.push((
+            "  blocks graph, cycle check, leverage and partition".into(),
+            ready.saturating_sub(selects + decoding),
+        ));
+        // 3. Ranking.
+        let policy = ikigai_ledger::policy::PriorityRecency;
+        let start = Instant::now();
+        let mut selection = select::rank(&Ledger::default(), set, &policy, now, 3);
+        out.push(("rank (priority-recency)".into(), start.elapsed()));
+        // 4. The three ranked items, reloaded whole.
+        let start = Instant::now();
+        select::complete(&client, &mut selection).await?;
+        out.push(("complete the 3 ranked items".into(), start.elapsed()));
+        // 5. Rendering the plain face.
+        let start = Instant::now();
+        let text = selection.plain();
+        out.push((
+            format!("render plain ({} bytes)", text.len()),
+            start.elapsed(),
+        ));
+        *self.out.lock().unwrap() = out;
+        Ok(ikigai_core::Representation::new(
+            ikigai_core::ReprType::new("text/plain"),
+            text.into_bytes(),
+        ))
+    }
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn describe(&self) -> ikigai_core::Description {
+        self.inner.describe()
+    }
+}
+struct NoCache;
+impl ikigai_core::CachePolicy for NoCache {
+    fn admit(&self, _: &ikigai_core::EntryFacts<'_>) -> bool {
+        false
+    }
+    fn victim(&self, _: &[ikigai_core::EntryFacts<'_>]) -> Option<usize> {
+        None
+    }
+}
+
+struct Bench {
+    kernel: Kernel,
+    samples: Samples,
+    steps: Arc<AtomicBool>,
+    out: Arc<Mutex<Vec<(String, Duration)>>>,
+}
+
+fn bench(store: &ikigai_store::DurableStore, cached: bool) -> Bench {
+    let samples: Samples = Arc::new(Mutex::new(Vec::new()));
+    let steps = Arc::new(AtomicBool::new(false));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    // A 60 s budget, so a slow call is timed rather than refused at the operator's 15 s.
+    let budget = ikigai_store::TimeBudget::new(Duration::from_secs(60))
+        .with_ceiling(Duration::from_secs(60));
+    let space = Fallback::new(vec![
+        Arc::new(Meter {
+            inner: Arc::new(ikigai_store::space(store.clone().with_time_budget(budget))),
+            samples: samples.clone(),
+        }) as Arc<dyn Space>,
+        Arc::new(Steps {
+            inner: Arc::new(ikigai_ledger::space()),
+            on: steps.clone(),
+            out: out.clone(),
+            samples: samples.clone(),
+        }) as Arc<dyn Space>,
+    ]);
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(TickingClock::default()));
+    let kernel = if cached {
+        kernel
+    } else {
+        kernel.with_cache_policy(Arc::new(NoCache))
+    };
+    Bench {
+        kernel,
+        samples,
+        steps,
+        out,
+    }
+}
+
+fn open_store(name: &str) -> (ikigai_store::DurableStore, std::path::PathBuf) {
+    let path = std::path::PathBuf::from(format!("target/next-profile-{name}"));
+    let _ = std::fs::remove_dir_all(&path);
+    (ikigai_store::DurableStore::open(&path).unwrap(), path)
+}
+
+fn populated(name: &str, shape: &Shape) -> (ikigai_store::DurableStore, std::path::PathBuf) {
+    let (store, path) = open_store(name);
+    let kernel = kernel_over(store.clone());
+    let start = Instant::now();
+    fill(&kernel, shape);
+    eprintln!("filled {name} in {:?}", start.elapsed());
+    (store, path)
+}
+
+/// A write to the ledger's graph that changes nothing `next` reads: it cuts the cached answer.
+fn touch(kernel: &Kernel, n: usize) {
+    sink(
+        kernel,
+        "urn:iki:store:graph-update",
+        &[
+            ("graph", G),
+            (
+                "content",
+                &format!("INSERT DATA {{ GRAPH <{G}> {{ <urn:next-profile:touch> <urn:next-profile:n> {n} }} }}"),
+            ),
+        ],
+    );
+}
+
+fn ms(d: Duration) -> String {
+    format!("{:.1}", d.as_secs_f64() * 1000.0)
+}
+
+/// Cold (median of `runs`, each after a write) and warm, for one request.
+fn cold_warm(b: &Bench, args: &[(&str, &str)], runs: usize) -> (Duration, Duration, usize) {
+    let mut cold = Vec::new();
+    let mut bytes = 0;
+    for run in 0..runs {
+        touch(&b.kernel, run);
+        let start = Instant::now();
+        let answer = try_verb(&b.kernel, Verb::Source, "urn:iki:ledger:next", args)
+            .unwrap_or_else(|e| panic!("next {args:?}: {e}"));
+        cold.push(start.elapsed());
+        bytes = answer.len();
+    }
+    let start = Instant::now();
+    try_verb(&b.kernel, Verb::Source, "urn:iki:ledger:next", args).unwrap();
+    let warm = start.elapsed();
+    cold.sort();
+    (cold[cold.len() / 2], warm, bytes)
+}
+
+fn sizes(var: &str, default: &[usize]) -> Vec<usize> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.split(',').map(|n| n.trim().parse().unwrap()).collect())
+        .unwrap_or_else(|| default.to_vec())
+}
+
+const FACES: [(&str, &[(&str, &str)]); 3] = [
+    ("plain", &[]),
+    ("json", &[("as", "application/json")]),
+    (
+        "json omit",
+        &[
+            ("as", "application/json"),
+            ("omit", "body,comments,attribution"),
+            ("comments", "none"),
+        ],
+    ),
+];
+
+#[test]
+#[ignore]
+fn next_by_size() {
+    println!("| open items | face | cold ms (median of 3) | warm ms | answer bytes |");
+    println!("|---:|---|---:|---:|---:|");
+    for n in sizes("NEXT_PROFILE_SIZES", &[1000, 5000, 20000, 50000]) {
+        let (store, path) = populated(&format!("size-{n}"), &Shape::queue(n));
+        let b = bench(&store, true);
+        for (face, args) in FACES {
+            let runs = if n >= 20000 && face != "plain" { 1 } else { 3 };
+            let (cold, warm, bytes) = cold_warm(&b, args, runs);
+            println!("| {n} | {face} | {} | {} | {bytes} |", ms(cold), ms(warm));
+        }
+        drop(b);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+#[test]
+#[ignore]
+fn next_steps() {
+    let n = *sizes("NEXT_PROFILE_SIZES", &[50000]).last().unwrap();
+    let (store, path) = populated(&format!("steps-{n}"), &Shape::queue(n));
+    let b = bench(&store, false);
+    // The whole call first, each SELECT by kind.
+    for run in 0..2 {
+        b.samples.lock().unwrap().clear();
+        let start = Instant::now();
+        source(&b.kernel, "urn:iki:ledger:next", &[]);
+        let total = start.elapsed();
+        let samples = b.samples.lock().unwrap();
+        println!(
+            "\nrun {run}: whole plain `next` at {n} open items: {} ms",
+            ms(total)
+        );
+        println!("| SELECT | rows-independent ms |");
+        println!("|---|---:|");
+        for (kind, d, query) in samples.iter() {
+            println!("| {kind} | {} |", ms(*d));
+            if run == 0 && std::env::var("NEXT_PROFILE_SPARQL").is_ok() {
+                println!("```sparql\n{query}\n```");
+            }
+        }
+        let selects: Duration = samples.iter().map(|(_, d, _)| *d).sum();
+        println!("| (all SELECTs) | {} |", ms(selects));
+        println!("| (the rest, in the ledger) | {} |", ms(total - selects));
+    }
+    // Then the steps, in place of the endpoint.
+    b.steps.store(true, Ordering::SeqCst);
+    for run in 0..2 {
+        b.samples.lock().unwrap().clear();
+        source(&b.kernel, "urn:iki:ledger:next", &[]);
+        println!("\nrun {run}: steps at {n} open items");
+        println!("| step | ms |");
+        println!("|---|---:|");
+        for (step, d) in b.out.lock().unwrap().iter() {
+            println!("| {step} | {} |", ms(*d));
+        }
+    }
+    drop(b);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// A request's arguments.
+type Args = &'static [(&'static str, &'static str)];
+
+#[test]
+#[ignore]
+fn next_by_shape() {
+    let n = *sizes("NEXT_PROFILE_SHAPE_SIZE", &[20000]).last().unwrap();
+    let base = Shape::queue(n);
+    let shapes: Vec<(&str, Shape, Args)> = vec![
+        ("queue (base)", base, &[]),
+        (
+            "no closed history",
+            Shape {
+                closed_per_open: 0,
+                ..base
+            },
+            &[],
+        ),
+        (
+            "4 closed per open",
+            Shape {
+                closed_per_open: 4,
+                ..base
+            },
+            &[],
+        ),
+        ("nothing claimed", Shape { claimed: 0, ..base }, &[]),
+        (
+            "90% claimed",
+            Shape {
+                claimed: 90,
+                ..base
+            },
+            &[],
+        ),
+        (
+            "90% claimed, all expired",
+            Shape {
+                claimed: 90,
+                expired: 100,
+                ..base
+            },
+            &[],
+        ),
+        ("no blocks edges", Shape { blocks: 0, ..base }, &[]),
+        (
+            "50% block the next (chains)",
+            Shape { blocks: 50, ..base },
+            &[],
+        ),
+        (
+            "waiters on 100% of claimed",
+            Shape {
+                waiting: 100,
+                ..base
+            },
+            &[],
+        ),
+        (
+            "5 comments per item",
+            Shape {
+                comments: 5,
+                ..base
+            },
+            &[],
+        ),
+        ("base, labels=gpu", base, &[("labels", "gpu")]),
+        ("base, without=gpu", base, &[("without", "gpu")]),
+    ];
+    println!("\n{n} open items");
+    println!("| shape | plain cold ms (median of 3) | plain warm ms | answer bytes |");
+    println!("|---|---:|---:|---:|");
+    let only = std::env::var("NEXT_PROFILE_SHAPES").ok();
+    for (name, shape, args) in shapes {
+        if only
+            .as_deref()
+            .is_some_and(|only| !only.split(',').any(|o| name.contains(o)))
+        {
+            continue;
+        }
+        let (store, path) = populated(&format!("shape-{n}"), &shape);
+        let b = bench(&store, true);
+        let (cold, warm, bytes) = cold_warm(&b, args, 3);
+        println!("| {name} | {} | {} | {bytes} |", ms(cold), ms(warm));
+        drop(b);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// The readiness SELECT and the label scan, as `next` sends them and with one change each,
+/// straight at the store door, over a queue with `NEXT_PROFILE_CLOSED` (default 4) closed
+/// items per open one. Each variant's rows are compared with the original's, as a multiset.
+#[test]
+#[ignore]
+fn next_query_variants() {
+    let n = *sizes("NEXT_PROFILE_SHAPE_SIZE", &[20000]).last().unwrap();
+    let closed = std::env::var("NEXT_PROFILE_CLOSED")
+        .map(|c| c.parse().unwrap())
+        .unwrap_or(4);
+    let shape = Shape {
+        closed_per_open: closed,
+        ..Shape::queue(n)
+    };
+    let (store, path) = populated(&format!("variants-{n}"), &shape);
+    let b = bench(&store, false);
+    source(&b.kernel, "urn:iki:ledger:next", &[]);
+    let sent: Vec<(String, String)> = b
+        .samples
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(kind, _, query)| (kind.clone(), query.clone()))
+        .collect();
+    let readiness = sent
+        .iter()
+        .find(|(k, _)| k == "readiness")
+        .unwrap()
+        .1
+        .clone();
+    let label = sent
+        .iter()
+        .find(|(k, _)| k == "scan label")
+        .unwrap()
+        .1
+        .clone();
+    let offers = sent.iter().find(|(k, _)| k == "offers").unwrap().1.clone();
+    let open = format!("<{NS}status> <{NS}open>");
+    let exists = format!("FILTER EXISTS {{ ?item {open} }}");
+    // Each query in its 0.27.6 form and in this branch's, whichever of the two was sent.
+    let sub = "SELECT ?item ?number ?title ?status WHERE { ";
+    let bound = format!("{sub}?item {open} . ");
+    let readiness_old = if readiness.contains(&exists) {
+        readiness.clone()
+    } else {
+        readiness.replace(&bound, sub).replacen(
+            "?status .\n }",
+            &format!("?status .\n {exists} }}"),
+            1,
+        )
+    };
+    let readiness_new = readiness_old
+        .replace(&format!(" {exists}"), "")
+        .replace(sub, &bound);
+    let scan = format!("<{NS}label> ?o .");
+    let label_new = format!("{scan} ?item {open} .");
+    let label_old = label.replace(&label_new, &scan);
+    let label_new = label_old.replace(&scan, &label_new);
+    let about = sent
+        .iter()
+        .find(|(k, _)| k == "scan about")
+        .unwrap()
+        .1
+        .clone();
+    let about_scan = format!("<{NS}about> ?o .");
+    let about_open = about.replace(&about_scan, &format!("{about_scan} ?item {open} ."));
+    let joined = format!("?item {open} .");
+    let offers_old = offers.replace(&exists, &joined);
+    let offers_new = offers_old.replace(&joined, &exists);
+    let variants: Vec<(&str, String)> = vec![
+        ("readiness, 0.27.6", readiness_old.clone()),
+        ("readiness, open bound first", readiness_new),
+        (
+            "readiness, 0.27.6 without ORDER BY",
+            readiness_old[..readiness_old.find(" ORDER BY").unwrap()].to_string(),
+        ),
+        ("label scan, 0.27.6", label_old),
+        ("label scan, open subjects only", label_new),
+        ("about scan, 0.27.6", about),
+        ("about scan, open subjects only", about_open),
+        ("offers, 0.27.6", offers_old),
+        ("offers, open as a filter", offers_new),
+    ];
+    println!("\n{n} open items, {closed} closed per open");
+    println!("| query | ms (median of 3) | rows | same rows as 0.27.6 |");
+    println!("|---|---:|---:|---|");
+    let rows = |answer: &str| {
+        let json: serde_json::Value = serde_json::from_str(answer).unwrap();
+        let mut rows: Vec<String> = json["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.to_string())
+            .collect();
+        rows.sort();
+        rows
+    };
+    let mut reference: Option<Vec<String>> = None;
+    for (name, query) in variants {
+        let mut times = Vec::new();
+        let mut answer = String::new();
+        for run in 0..3 {
+            touch(&b.kernel, run);
+            let start = Instant::now();
+            answer = try_verb(
+                &b.kernel,
+                Verb::Source,
+                "urn:iki:store:graph-select",
+                &[("graph", G), ("query", &query)],
+            )
+            .unwrap();
+            times.push(start.elapsed());
+        }
+        times.sort();
+        let got = rows(&answer);
+        if name.ends_with("0.27.6") {
+            reference = Some(got.clone());
+        }
+        let same = reference.as_ref() == Some(&got);
+        println!("| {name} | {} | {} | {same} |", ms(times[1]), got.len());
+        if std::env::var("NEXT_PROFILE_SPARQL").is_ok() {
+            println!("```sparql\n{query}\n```");
+        }
+    }
+    drop(b);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// `next` under a steady write rate, as a busy queue sees it: one thread writes to the ledger's
+/// graph every `NEXT_PROFILE_WRITE_MS` (default 200 ms, five writes a second), and four
+/// readers call plain `next` in a loop for 20 s. A write cuts the cached answer, and an answer
+/// a write cut while it was being computed is not cached at all (`cut-in-flight`), so once a
+/// cold `next` takes longer than the gap between writes, nearly every call is cold.
+#[test]
+#[ignore]
+fn next_under_writes() {
+    let every: u64 = std::env::var("NEXT_PROFILE_WRITE_MS")
+        .map(|c| c.parse().unwrap())
+        .unwrap_or(200);
+    println!("\nwrites every {every} ms, 4 readers, 20 s");
+    println!("| open items | calls | median ms | p90 ms | max ms | calls under 5 ms |");
+    println!("|---:|---:|---:|---:|---:|---:|");
+    for n in sizes("NEXT_PROFILE_SIZES", &[1000, 5000, 20000]) {
+        let (store, path) = populated(&format!("writes-{n}"), &Shape::queue(n));
+        let b = Arc::new(bench(&store, true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (b, stop) = (b.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut i = 0;
+                while !stop.load(Ordering::SeqCst) {
+                    touch(&b.kernel, i);
+                    i += 1;
+                    std::thread::sleep(Duration::from_millis(every));
+                }
+            })
+        };
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let (b, stop) = (b.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut times = Vec::new();
+                    while !stop.load(Ordering::SeqCst) {
+                        let start = Instant::now();
+                        try_verb(&b.kernel, Verb::Source, "urn:iki:ledger:next", &[]).unwrap();
+                        times.push(start.elapsed());
+                    }
+                    times
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(20));
+        stop.store(true, Ordering::SeqCst);
+        writer.join().unwrap();
+        let mut times: Vec<Duration> = readers
+            .into_iter()
+            .flat_map(|r| r.join().unwrap())
+            .collect();
+        times.sort();
+        let at = |q: f64| times[((times.len() - 1) as f64 * q) as usize];
+        let fast = times
+            .iter()
+            .filter(|t| **t < Duration::from_millis(5))
+            .count();
+        println!(
+            "| {n} | {} | {} | {} | {} | {fast} |",
+            times.len(),
+            ms(at(0.5)),
+            ms(at(0.9)),
+            ms(*times.last().unwrap())
+        );
+        drop(b);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
