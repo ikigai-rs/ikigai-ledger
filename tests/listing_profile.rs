@@ -785,7 +785,7 @@ fn write_projection(kernel: &Kernel) {
             close.push_str(&format!("<{iri}> <{NS}status> <{NS}open> .\n"));
         }
     }
-    for chunk in close.lines().collect::<Vec<_>>().chunks(4_000) {
+    for chunk in close.lines().collect::<Vec<_>>().chunks(1_500) {
         let del = chunk.join("\n");
         let ins = del.replace(&format!("<{NS}open>"), &format!("<{NS}closed>"));
         sink(
