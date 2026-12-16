@@ -155,25 +155,48 @@ default order 0.2 ms, 12 quads (5 edges and 1 member in each of `all-modified` a
 `open-modified`), plus one member delete per set the item leaves. The `created` sets do not
 change on an edit.
 
-### 10,000 and 50,000 items, `PROFILE_OTHER` 0 and 3,000,000
+### 10,000 items, `PROFILE_OTHER` 0 and 3,000,000 (ms, cold / warm)
+
+| Read | all-modified | open-modified | all-created | open-created | lookups | quads |
+|---|---|---|---|---|---|---|
+| current, limit 1, other 0 | 182.0 / 177.5 | 146.3 / 143.0 | 182.0 / 178.4 | 147.1 / 143.3 | (whole set) | (whole set) |
+| keyed SPARQL, limit 1, other 0 | 185.8 / 182.7 | 131.9 / 129.0 | 189.0 / 184.9 | 130.1 / 126.6 | (whole set) | (whole set) |
+| projection first, limit 1, other 0 | 0.4 / 0.3 | 0.4 / 0.3 | 0.4 / 0.4 | 0.4 / 0.4 | 6 | 58 to 93 |
+| projection first, limit 50, other 0 | 1.4 / 1.2 | 1.8 / 1.6 | 1.3 / 1.2 | 1.7 / 1.7 | 21 to 30 | 109 to 140 |
+| projection deep, limit 50, other 0 | 1.4 / 1.3 | 1.9 / 1.8 | 1.3 / 1.2 | 1.8 / 1.6 | 21 to 31 | 140 to 201 |
+| current, limit 1, other 3M | 326.8 / 281.3 | 163.6 / 159.6 | 204.6 / 201.2 | 163.5 / 159.5 | (whole set) | (whole set) |
+| keyed SPARQL, limit 1, other 3M | 220.1 / 202.3 | 147.4 / 139.8 | 211.9 / 203.4 | 146.6 / 139.8 | (whole set) | (whole set) |
+| projection first, limit 1, other 3M | 0.4 / 0.3 | 0.4 / 0.4 | 0.5 / 0.4 | 0.5 / 0.4 | 6 | 58 to 93 |
+| projection first, limit 50, other 3M | 1.5 / 1.3 | 1.8 / 1.7 | 1.4 / 1.2 | 1.8 / 1.7 | 21 to 30 | 109 to 140 |
+| projection deep, limit 50, other 3M | 1.5 / 1.3 | 2.0 / 1.8 | 1.4 / 1.2 | 1.9 / 1.7 | 21 to 31 | 140 to 201 |
+
+Past the end: 0.4 ms, 6 lookups, at both store sizes; an empty set: 0.1 ms, 1 lookup. Raw cold
+samples, all-modified, other 3M: current 327.0, 326.1, 326.8, 327.6, 323.9; projection first
+limit 1 0.5, 0.4, 0.4, 0.4, 0.4; projection deep limit 50 1.5, 1.5, 1.5, 1.4, 1.4. Fill 44.5 s;
+projection and keys 2.7 s. Full walks equal the SPARQL order: 10,000 rows (all), 6,667 (open),
+both orders. Edit: ledger write 4.4 ms, projection insert 0.2 ms, 12 quads.
+
+From 5,000 to 10,000 items (other 0) today's selection doubles (88 to 182 ms) and the keyed
+SPARQL does too (86 to 186 ms); the projection's pages do not move (0.4 ms at limit 1, 1.3 to
+1.9 ms at limit 50), nor do their lookups and quads. 3,000,000 unrelated quads leave them
+unchanged too.
+
+### 50,000 items
 
 **Not measured in this change.** The first 50,000-item run filled the ledger (about 6 minutes)
 and then failed in the fixture: its status-closing update, 4,000 items per update, passed the
-store's 1 MiB update limit (fixed: 1,500 per update); there was no time left to rerun it, and the 10,000-item run with 3,000,000 other
-quads was queued behind it. The command is the one above with `PROFILE_ITEMS=10000`,
-`PROFILE_OTHER=0,3000000`, and `PROFILE_ITEMS=50000`, each with a fresh `PROFILE_DIR`.
+store's 1 MiB update limit (fixed: 1,500 per update); it has not been rerun. The command is the
+one above with `PROFILE_ITEMS=50000` and a fresh `PROFILE_DIR`.
 
 ## Verdict
 
-**Not yet decided by measurement; holds at 5,000 items and by construction.** At 5,000
-items the projection answers a first page or a deep cursor page in 0.3 to 1.8 ms against 60 to
-88 ms for today's selection and PR 167's keyed SPARQL: 50 to 250 times less. What it visits does
-not depend on the ledger's size: a page is five trie lookups to reach the newest (or the
-cursor's) minute bucket, then one lookup per further bucket or sibling until the page is full,
-so its lookups grow with the page and the write rate per minute, never with the items. The
-SPARQL paths visit every candidate (PR 167 measured 106.6 to 220.4 ms as the ledger doubled).
-The bound (no linear growth from 5,000 to 50,000) is expected to hold, but the 10,000 and
-50,000 numbers this item asks for were not taken here, so decision 2 is not yet confirmed:
-the next run of the harness at those sizes decides it, and only a miss there sends the storage
-extension route back to Brian. One known case does grow: items sharing a minute timestamp (a
-bulk import stamped alike) share one leaf that is read whole; a leaf split is the remedy.
+**Holds from 5,000 to 10,000 items; 50,000 not yet measured.** Doubling the ledger doubles
+today's selection and PR 167's keyed SPARQL (88 to 182 ms, 86 to 186 ms cold), while the
+projection's first and deep-cursor pages stay at 0.4 ms (limit 1) and 1.3 to 2.0 ms (limit 50),
+with the same lookups and quads visited, and 3,000,000 unrelated quads do not change them. By
+construction a page is five trie lookups to the newest (or the cursor's) minute bucket, then one
+lookup per further bucket until the page is full: it grows with the page and the writes per
+minute, never with the items. So decision 2 is expected to hold; the 50,000-item run confirms
+it, and only a miss there sends the storage extension route back to Brian. One case does grow:
+items sharing a minute timestamp (a bulk import stamped alike) share one leaf that is read
+whole; a leaf split is the remedy.
