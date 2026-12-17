@@ -6,14 +6,14 @@ The fixture in `tests/next_benchmark.rs` inserts 66,666 items of which 50,000 ar
 
 | Face | excluded | Answer bytes | Elapsed |
 |---|---|---:|---:|
-| plain | all | 645,641 | 8.174918174 s |
-| plain | count | 485 | 1.885156921 s |
-| plain | none | 394 | 1.901160322 s |
-| JSON | all | 9,669,229 | 39.806595021 s |
-| JSON | count | 1,957 | 6.920138163 s |
-| JSON | none | 1,870 | 1.943147968 s |
-| Turtle | all | 4,262,554 | 5.690637477 s |
-| Turtle | count | 3,593 | 2.945765922 s |
-| Turtle | none | 2,609 | 1.959964369 s |
+| plain | all | 645,641 | 7.566193984 s |
+| plain | count | 485 | 1.834471494 s |
+| plain | none | 394 | 1.833652223 s |
+| JSON | all | 9,669,229 | 39.887961347 s |
+| JSON | count | 1,957 | 6.769301553 s |
+| JSON | none | 1,870 | 1.833633116 s |
+| Turtle | all | 4,262,554 | 4.99047979 s |
+| Turtle | count | 3,593 | 1.830638438 s |
+| Turtle | none | 2,609 | 1.825906207 s |
 
-Raw output: `face=text/plain excluded=all elapsed=8.174918174s result=645641 bytes`; `face=text/plain excluded=count elapsed=1.885156921s result=485 bytes`; `face=text/plain excluded=none elapsed=1.901160322s result=394 bytes`; `face=application/json excluded=all elapsed=39.806595021s result=9669229 bytes`; `face=application/json excluded=count elapsed=6.920138163s result=1957 bytes`; `face=application/json excluded=none elapsed=1.943147968s result=1870 bytes`; `face=text/turtle excluded=all elapsed=5.690637477s result=4262554 bytes`; `face=text/turtle excluded=count elapsed=2.945765922s result=3593 bytes`; `face=text/turtle excluded=none elapsed=1.959964369s result=2609 bytes`.
+Raw output: `face=text/plain excluded=all elapsed=7.566193984s result=645641 bytes`; `face=text/plain excluded=count elapsed=1.834471494s result=485 bytes`; `face=text/plain excluded=none elapsed=1.833652223s result=394 bytes`; `face=application/json excluded=all elapsed=39.887961347s result=9669229 bytes`; `face=application/json excluded=count elapsed=6.769301553s result=1957 bytes`; `face=application/json excluded=none elapsed=1.833633116s result=1870 bytes`; `face=text/turtle excluded=all elapsed=4.99047979s result=4262554 bytes`; `face=text/turtle excluded=count elapsed=1.830638438s result=3593 bytes`; `face=text/turtle excluded=none elapsed=1.825906207s result=2609 bytes`.
