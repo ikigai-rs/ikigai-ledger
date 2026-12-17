@@ -1506,13 +1506,17 @@ pub(crate) async fn standing_offers(
     client: &StoreClient<'_, '_>,
     now: u64,
 ) -> Result<Vec<Standing>> {
+    // ★ "Open" is a FILTER over the union's few rows, never a pattern joined to it (ledger
+    // #5009): joined, the store started from the `status open` pattern and probed the union
+    // once per open item, which was 0.47 s of a 5.2 s `next` at 50,000 open items, with no
+    // offer or place anywhere. As a filter it costs what the offers and places cost.
     let rows = client
         .select(&format!(
             "SELECT DISTINCT ?item WHERE {{ {} }}",
             client.in_graph(&format!(
                 "{{ ?item <{to}> ?to }} UNION \
                  {{ ?place <{on}> ?item ; <{expires}> ?live . FILTER(?live > {at}) }}\n\
-                 ?item <{status}> <{open}> .\n\
+                 FILTER EXISTS {{ ?item <{status}> <{open}> }}\n\
                  FILTER NOT EXISTS {{ ?item <{by}> ?held }}",
                 to = v::OFFERED_TO,
                 on = v::WAITS_ON,
