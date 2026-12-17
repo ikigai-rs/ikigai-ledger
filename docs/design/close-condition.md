@@ -1,6 +1,7 @@
 # Design: a declared condition, for close and for readiness
 
 Status: **approved; step 1 built, step 2 in review** (ledger #4825 and ledger #4826).
+Step 1 includes computed waiting and stuck states (ledger #4830, in 0.27.8).
 The spike was ledger #4754. Brian approved the spike on 2026-12-06 as a design note only, asked that it design the condition
 language once, for the readiness condition ("hold until a condition holds") too, and then
 approved the build. Step 1, the close condition in one ledger, is built as the Recommendation
@@ -515,6 +516,24 @@ cost the listing work of ledger #4722 to #4734 removed. A listing filter
   vacuously, and each such edit is in the item's history. A condition whose set is empty and
   whose minimum is 1, the default, does not hold.
 
+## Waiting or stuck as things stand
+
+The close-condition read classifies each row without storing anything. An open party, a
+principal who has not acknowledged, or a principal with registered evidence still missing is
+waiting. A closed party without a done close or its required evidence, a principal whose
+withdrawal left no acknowledgment standing, an unregistered kind reported missing, or an
+unreadable close in another ledger needs a person. A shortage of parties is waiting while
+an existing party in that requirement is waiting, and needs a person otherwise. A stale
+list during a racing read is waiting, not stuck.
+
+The condition is met with no missing rows, stuck with only rows that need a person, and
+waiting otherwise. The plain, JSON and Turtle faces and the read-granted `…:stuck` Exists
+say which. The doctor checks open items and offers a remedy. The inventory counts the same
+open items using one query per readable graph, not per condition. That query reuses the same
+missing pattern without the write-scoping lists, which it does not need in one read snapshot.
+Neither close enforcement nor `next` changes. A stuck condition can change after a reopen,
+a new party, a new acknowledgment, or a change to the declaration or host configuration.
+
 ## Ready
 
 With `ledger:readyWhen`, `next` adds one exclusion to the ready set, beside blocked, deferred,
@@ -532,8 +551,8 @@ ready condition are checked, in one query over all of them (the template with `?
 not one query per item. A first claim or takeover checks only its own item's ready condition
 inside its update. It refuses an unmet condition with `Conflict` and names what is missing.
 The existing holder can renew even after readiness changes. Any caller with the claim grant may
-send `early=true` to skip this check; the claim event records `ledger:claimedEarly true`. The
-override does not bypass any other claim rule.
+send `early=true`. The claim event records `ledger:claimedEarly true` only when the claim bypasses
+an unmet ready condition. The override does not bypass any other claim rule.
 
 - **It composes with `blocks`.** `blocks` stays the edge for "this cannot start until that is
   closed". A ready condition is for what `blocks` cannot say: evidence of a kind, a principal's

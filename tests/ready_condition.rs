@@ -582,3 +582,42 @@ fn ready_and_revisit_conditions_are_independent_after_the_merge() {
         "true\n"
     );
 }
+
+#[test]
+fn early_without_an_unmet_condition_records_a_plain_claim() {
+    let kernel = host();
+    append(&kernel, "Check the release", &[]);
+    append(&kernel, "Ordinary item", &[]);
+    declare(&kernel, JOB_RAN);
+    try_as(
+        &kernel,
+        &job(),
+        Verb::Sink,
+        ACK,
+        &[
+            ("item", "1"),
+            ("when", "ready"),
+            ("requirement", "1"),
+            ("evidence", RUN),
+        ],
+    )
+    .unwrap();
+    assert_eq!(ok(&kernel, Verb::Exists, MET, &[]), "true\n");
+    for item in ["2", "1"] {
+        let answer = sink(
+            &kernel,
+            "urn:iki:ledger:claim",
+            &[("item", item), ("content", "worker"), ("early", "true")],
+        );
+        assert!(answer.contains("claimed by worker"), "{answer}");
+        let history = source(&kernel, &format!("urn:iki:ledger:item:{item}:history"), &[]);
+        assert!(
+            history.lines().any(|line| line.ends_with("  claim worker")),
+            "{history}"
+        );
+    }
+    let events: Value = serde_json::from_str(&select(&kernel,
+        "SELECT ?e WHERE { GRAPH <urn:iki:ledger:graph:default> { ?e <https://ikigai-rs.dev/ns/ledger#claimedEarly> ?value . } }"
+    )).unwrap();
+    assert_eq!(events["results"]["bindings"], serde_json::json!([]));
+}

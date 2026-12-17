@@ -742,8 +742,16 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
         )
         .bind(
             ItemPartGrammar::with_value_then("condition:use", "use", "met"),
-            condition::MetEndpoint {
+            condition::ConditionExists {
                 kinds: Arc::clone(&kinds),
+                stuck: false,
+            },
+        )
+        .bind(
+            ItemPartGrammar::with_value_then("condition:use", "use", "stuck"),
+            condition::ConditionExists {
+                kinds: Arc::clone(&kinds),
+                stuck: true,
             },
         )
         .bind(
@@ -972,9 +980,12 @@ fn cached_in(repr: Representation, graph: &str) -> Representation {
 /// one, and the store hangs a graph-confined read on that graph's thread.
 /// `tests/listing_cache.rs` keeps both halves.
 fn cached_in_ledgers(repr: Representation, ledgers: &[Ledger]) -> Representation {
+    with_ledger_threads(repr.cacheable(), ledgers)
+}
+
+fn with_ledger_threads(repr: Representation, ledgers: &[Ledger]) -> Representation {
     ledgers.iter().fold(
-        repr.cacheable()
-            .depends_on(ikigai_store::UPDATE_THREAD)
+        repr.depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD),
         |repr, ledger| repr.depends_on(ikigai_store::graph_thread(&ledger.graph())),
     )
@@ -7271,28 +7282,23 @@ impl Endpoint for ClaimEndpoint {
                     && item.claimed_by.as_deref() == Some(holder.as_str())
                     && same_claimant(recorded, caller);
                 let check_ready = !existing_holder && !early;
-                let has_ready = if check_ready {
-                    let report = condition::report_for(
-                        &client,
-                        &item.iri,
-                        &self.kinds,
-                        condition::Use::Ready,
-                    )
-                    .await?;
-                    if let Some(report) = &report {
-                        if !report.met() {
-                            return Err(condition::ready_claim_refusal(
-                                &client,
-                                &item,
-                                report,
-                                &self.kinds,
-                            ));
-                        }
-                    }
-                    report.is_some()
+                let ready_report = if existing_holder {
+                    None
                 } else {
-                    false
+                    condition::report_for(&client, &item.iri, &self.kinds, condition::Use::Ready)
+                        .await?
                 };
+                let unmet = ready_report.as_ref().filter(|report| !report.met());
+                if let Some(report) = unmet {
+                    if !early {
+                        return Err(condition::ready_claim_refusal(
+                            &client,
+                            &item,
+                            report,
+                            &self.kinds,
+                        ));
+                    }
+                }
                 // ★ The claim queue (ledger #4455): a free item may stand offered to a waiter.
                 // This claim settles an offer that ended first (the next waiter's claim is what
                 // passes it on), and is refused while one stands to another waiter. The cheap
@@ -7322,7 +7328,7 @@ impl Endpoint for ClaimEndpoint {
                 let marker = format!("{}:claim-ready:{}", item.iri, mint_id(now)?);
                 let gate = condition::Gate::Checked;
                 let (ready_open, ready_guard, ready_close) = if check_ready {
-                    let check = if has_ready {
+                    let check = if ready_report.is_some() {
                         let lists =
                             condition::lists_use(&client, &item.iri, condition::Use::Ready).await?;
                         let pattern = condition::Use::Ready.swap(
@@ -7372,7 +7378,7 @@ impl Endpoint for ClaimEndpoint {
                         lease.as_ref(),
                         &Attribution::committer(inv)?,
                         now,
-                        early && !existing_holder,
+                        unmet.is_some(),
                     )?,
                 ];
                 // The override is recorded while the offer it passed is still there to name.
@@ -7753,7 +7759,7 @@ impl ClaimEndpoint {
                     )
                     .input(
                         ArgSpec::new("early")
-                            .summary("`true` to claim before the ready condition holds; recorded on the claim event.")
+                            .summary("`true` to claim before the ready condition holds. The claim records an early start only if the condition is unmet.")
                             .class(v::ext::XSD_BOOLEAN)
                             .one_of(["true", "false"])
                             .default_value("false")
@@ -9710,7 +9716,7 @@ impl Endpoint for LedgersEndpoint {
         // survives closing and deleting everything, so it, and not the item count, is
         // what says a ledger is there at all.
         //
-        // ★ ONE query, one door, for every caller. Through the narrow door the dataset is
+        // ★ One totals query per graph, followed by the same readiness reads as next. Through the narrow door the dataset is
         // exactly `FROM <G> FROM NAMED <G>`, so `GRAPH ?g` can only bind G and the grouping
         // yields the one row for that ledger. The branch below is about where the candidate
         // ledgers come from, never about what is asked of them.
@@ -9718,7 +9724,7 @@ impl Endpoint for LedgersEndpoint {
         // ⚠ The counter is found by a DISTINCT subquery, not joined: a join multiplies
         // every item row by the number of counter subjects, and a second one (a hand edit,
         // or an item typed `ledger:Counter` before append refused that) doubled every count.
-        let query = format!(
+        let totals = format!(
             "SELECT ?g (COUNT(DISTINCT ?item) AS ?items) \
              (COUNT(DISTINCT ?openItem) AS ?open) WHERE {{\n  \
              {{ SELECT DISTINCT ?g WHERE {{ GRAPH ?g {{ ?counter <{type_}> <{counter_class}> }} }} }}\n  \
@@ -9777,44 +9783,71 @@ impl Endpoint for LedgersEndpoint {
             granted
         };
 
-        let now = ReadClock::read(inv)?.now;
+        let clock = ReadClock::read(inv)?;
+        let mut deadline = None;
         let mut found = Vec::new();
-        for ledger in candidates {
+        for ledger in &candidates {
             let client = StoreClient::new(inv, ledger.clone());
-            // At most one row: the scoped dataset holds one graph.
-            if let Some(row) = client.select(&query).await?.first() {
-                let (set, _) =
-                    dispatch_ready(&client, &Filter::default(), now, false, None, &self.kinds)
-                        .await?;
+            // One snapshot per visible graph. The independent aggregate arm does not
+            // multiply item counts by gaps. LATERAL only evaluates its right side for a
+            // row from its left side. The graph-local EXISTS yields one row if any
+            // condition is declared, and none otherwise, so a ledger without conditions
+            // pays only for the totals and a predicate lookup.
+            use crate::condition as cond;
+            let graph = ledger.graph();
+            let graph_iri = crate::sparql::iri(&graph, "graph")?;
+            let query = format!(
+                "{}SELECT ?g ?items ?open {} WHERE {{ {{ {totals} }} UNION {{ \
+                 {{ FILTER EXISTS {{ GRAPH {graph_iri} {{ ?declaredItem ledger:closeWhen ?declaredCondition }} }} }} \
+                 LATERAL {{ {} }} }} }}",
+                cond::PREFIXES,
+                cond::OPEN_MISSING_COLUMNS,
+                cond::open_missing_pattern(&graph, &self.kinds, false)?,
+            );
+            let rows = client.select(&query).await?;
+            if let Some(row) = rows.iter().find(|row| row.contains_key("g")) {
+                let (set, offer_ends) = dispatch_ready(
+                    &client,
+                    &Filter::default(),
+                    clock.now,
+                    false,
+                    None,
+                    &self.kinds,
+                )
+                .await?;
+                deadline = deadline.into_iter().chain(offer_ends).min();
                 found.push((
                     ledger,
                     count(row, "items"),
                     count(row, "open"),
                     set.ready.len(),
+                    condition::stuck_open(&rows, &self.kinds).len(),
                 ));
             }
         }
         found.sort_by(|a, b| a.0.name().cmp(b.0.name()));
 
+        let cached = |repr| with_ledger_threads(clock.until(repr, deadline), &candidates);
         if want == JSON {
-            return Ok(json_face(json::render(&json::LedgersDocument {
+            return Ok(cached(json_repr(json::render(&json::LedgersDocument {
                 schema: json::SCHEMA,
                 ledgers: found
                     .iter()
-                    .map(|(ledger, total, open, ready)| json::LedgerSummary {
+                    .map(|(ledger, total, open, ready, stuck)| json::LedgerSummary {
                         name: ledger.name().to_string(),
                         graph: ledger.graph(),
                         open: *open,
-                        ready: *ready,
                         total: *total,
+                        ready: *ready,
+                        condition_stuck: *stuck,
                     })
                     .collect(),
-            })?));
+            })?)));
         }
 
         if want == TURTLE {
             let mut graph = Graph::new();
-            for (ledger, items, open, ready) in &found {
+            for (ledger, items, open, ready, stuck) in &found {
                 let Ok(subject) = oxrdf::NamedNode::new(ledger.prefix().trim_end_matches(':'))
                 else {
                     continue;
@@ -9835,12 +9868,13 @@ impl Endpoint for LedgersEndpoint {
                     v::OPEN_COUNT,
                     model::typed(&open.to_string(), v::ext::XSD_INTEGER),
                 );
+                push(v::READY_COUNT, oxrdf::Literal::from(*ready as u64).into());
                 push(
-                    v::READY_COUNT,
-                    model::typed(&ready.to_string(), v::ext::XSD_INTEGER),
+                    v::CONDITION_STUCK_COUNT,
+                    oxrdf::Literal::from(*stuck as u64).into(),
                 );
             }
-            return face(String::new(), Some(graph), want);
+            return Ok(cached(uncached_face(String::new(), Some(graph), want)?));
         }
 
         let mut text = if found.is_empty() {
@@ -9848,9 +9882,14 @@ impl Endpoint for LedgersEndpoint {
         } else {
             found
                 .iter()
-                .map(|(ledger, items, open, ready)| {
+                .map(|(ledger, items, open, ready, stuck)| {
+                    let extra = match stuck {
+                        0 => String::new(),
+                        1 => " (1 open item with a stuck close condition)".into(),
+                        n => format!(" ({n} open items with a stuck close condition)"),
+                    };
                     format!(
-                        "{:<24}  {open:>5} open  {ready:>5} ready  {items:>5} total  {}\n",
+                        "{:<24}  {open:>5} open  {items:>5} total  {ready:>5} ready  {}{extra}\n",
                         ledger.name(),
                         ledger.graph()
                     )
@@ -9858,7 +9897,7 @@ impl Endpoint for LedgersEndpoint {
                 .collect()
         };
         text.push_str(&format!("\n{} ledger(s)\n", found.len()));
-        face(text, None, want)
+        Ok(cached(plain(text)))
     }
 
     fn name(&self) -> &str {
@@ -9870,10 +9909,11 @@ impl Endpoint for LedgersEndpoint {
             Description::new("ledger-ledgers")
                 .title("Which ledgers exist")
                 .summary(
-                    "Every ledger this capability may read, with how many items each holds \
-                     and how many are ready for an unfiltered next, with the named graph it lives \n                     in. A ledger exists once something has \
-                     been filed in it; there is no create and no destroy, because the \
-                     capability is what makes one real. The listing is FILTERED by the \
+                    "Every ledger this capability may read, with how many items each holds, \
+                     how many are ready for an unfiltered next, the named graph it lives in, \
+                     and how many open items have a stuck close condition. A ledger exists \
+                     once something has been filed in it; there is no create and no destroy, \
+                     because the capability is what makes one real. The listing is filtered by the \
                      caller's own read grants, so it answers what you may read rather than \
                      what the store holds.",
                 )

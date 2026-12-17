@@ -2419,6 +2419,12 @@ pub async fn load_open_for_readiness(client: &StoreClient<'_, '_>) -> Result<Vec
     // value on a subject that also has open, including hand-edited multiple statuses.
     // Keep the store's ordering: it decides which row supplies single-valued fields when
     // a subject has multiple values, before items_from_rows sorts the resulting items.
+    //
+    // ⚠ So the inner select's shape is part of what `next` decides (ledger #5009). Starting it
+    // from `?item ledger:status ledger:open`, rather than filtering every item by `EXISTS`,
+    // returns the same rows a fifth faster on a ledger with four closed items per open one,
+    // but in another order: an item holding two priorities ranked by the other one, and
+    // `ranked_answer_matches_original_query` failed.
     let query = format!(
         "SELECT ?item ?kind ?number ?title ?status ?priority ?deferred ?holder ?created \
          ?modified ?state ?expires ?awaiting WHERE {{ {} }} \
@@ -2501,6 +2507,10 @@ const MULTIVALUED: &[&str] = &[
 /// [`fill_multivalued`] for a set too large to name: one scan per predicate in `predicates`
 /// over the whole graph, joined to `items` in Rust, so its cost is linear in the graph. The
 /// children are read when `parent` is among them.
+///
+/// ⚠ Not joined to `status open` (ledger #5009): the store then starts from the open items
+/// and probes the predicate once for each, so a sparse predicate (`about`, `blocks`) went
+/// from under 20 ms to 0.3 s at 50,000 open items.
 async fn fill_by_scan(
     client: &StoreClient<'_, '_>,
     items: &mut [Item],

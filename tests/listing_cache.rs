@@ -40,6 +40,15 @@ fn reads(ledger: &str) -> Vec<(String, Vec<(&'static str, &'static str)>)> {
 
 /// The bytes, whether the read was a cache hit, and how many store sub-requests it issued.
 fn read(kernel: &ikigai_core::Kernel, iri: &str, args: &[(&str, &str)]) -> (Vec<u8>, bool, usize) {
+    read_as(kernel, &Capability::root(), iri, args)
+}
+
+fn read_as(
+    kernel: &ikigai_core::Kernel,
+    capability: &Capability,
+    iri: &str,
+    args: &[(&str, &str)],
+) -> (Vec<u8>, bool, usize) {
     let trace = Arc::new(Trace::default());
     let mut request = Request::new(Verb::Source, Iri::parse(iri).unwrap());
     for (name, value) in args {
@@ -48,12 +57,8 @@ fn read(kernel: &ikigai_core::Kernel, iri: &str, args: &[(&str, &str)]) -> (Vec<
             ikigai_core::ArgRef::Inline(value.as_bytes().to_vec()),
         );
     }
-    let repr = futures::executor::block_on(kernel.issue_traced(
-        request,
-        &Capability::root(),
-        trace.clone(),
-    ))
-    .unwrap();
+    let repr = futures::executor::block_on(kernel.issue_traced(request, capability, trace.clone()))
+        .unwrap();
     let events = trace.0.lock().unwrap();
     let hit = events.len() == 1 && events[0].cache_hit;
     (repr.bytes, hit, events.len().saturating_sub(1))
@@ -339,4 +344,86 @@ fn next_with_ready_conditions_depends_on_its_own_graph_and_stays_cached_until_a_
     assert!(offered.contains("ready: 1"), "{offered}");
     assert!(cold.len() > 1, "acknowledging must invalidate next");
     assert_eq!(threads(&cold), expected);
+}
+
+#[test]
+fn a_stuck_condition_counts_on_the_inventoried_graphs_thread_only() {
+    let kernel = two_ledgers();
+    let condition = "urn:iki:ledger:alpha:item:1:condition";
+    let next = "urn:iki:ledger:alpha:next";
+    let cap = Capability::scoped(["urn:cap:ledger:read:alpha".to_string(), graph_read("alpha")]);
+    let inventory = || {
+        read_as(
+            &kernel,
+            &cap,
+            "urn:iki:ledger:ledgers",
+            &[("as", "application/json")],
+        )
+    };
+    // One totals and stuck-condition query plus the seven unfiltered readiness reads.
+    const COLD_READS: usize = 8;
+    let (undeclared, hit, store) = inventory();
+    assert!(!hit);
+    assert_eq!(store, COLD_READS);
+    assert!(std::str::from_utf8(&undeclared)
+        .unwrap()
+        .contains("\"condition_stuck\":0"));
+    assert_eq!(inventory(), (undeclared, true, 0));
+
+    sink(
+        &kernel,
+        condition,
+        &[(
+            "content",
+            r#"
+        @prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+        [] a ledger:Condition ; ledger:requires [
+            <http://www.w3.org/2000/01/rdf-schema#label> "child work" ;
+            ledger:partyLink ledger:parent
+        ] .
+    "#,
+        )],
+    );
+    let (before, hit, store) = inventory();
+    assert!(!hit);
+    assert_eq!(store, COLD_READS);
+    assert!(std::str::from_utf8(&before)
+        .unwrap()
+        .contains("\"condition_stuck\":1"));
+    let (ready, _, _) = read(&kernel, next, &[]);
+    assert!(inventory().1);
+    assert_eq!(read(&kernel, next, &[]), (ready, true, 0));
+
+    sink(
+        &kernel,
+        "urn:iki:ledger:beta:comment",
+        &[("item", "1"), ("content", "Elsewhere")],
+    );
+    assert_eq!(inventory(), (before.clone(), true, 0));
+    // next has no ready condition and keeps its existing write dependencies.
+    read(&kernel, next, &[]);
+    assert!(read(&kernel, next, &[]).1);
+
+    sink(
+        &kernel,
+        "urn:iki:ledger:alpha:append",
+        &[("content", "Party")],
+    );
+    sink(
+        &kernel,
+        "urn:iki:ledger:alpha:link",
+        &[("item", "2"), ("content", "1"), ("type", "parent")],
+    );
+    let (after, hit, store) = inventory();
+    assert!(!hit);
+    assert_eq!(store, COLD_READS);
+    assert_ne!(after, before);
+    assert!(std::str::from_utf8(&after)
+        .unwrap()
+        .contains("\"condition_stuck\":0"));
+    assert!(!read(&kernel, next, &[]).1);
+
+    delete(&kernel, condition, &[]);
+    assert_eq!(inventory(), (after.clone(), false, COLD_READS));
+    assert_eq!(inventory(), (after, true, 0));
 }

@@ -701,6 +701,9 @@ pub struct LedgerSummary {
     pub ready: usize,
     /// How many live items it holds, open and closed.
     pub total: i64,
+    /// Open items whose close condition cannot be met as things stand.
+    #[serde(default)]
+    pub condition_stuck: usize,
 }
 
 /// `count` (since 0.9.0): how many items a filter admits, and nothing else.

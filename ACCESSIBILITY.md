@@ -10,7 +10,7 @@ and how to report a barrier. It is not a conformance claim. Adapted from the
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-ledger/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-ledger/security/advisories/new) |
-| Last reviewed | 2026-11-15 |
+| Last reviewed | 2026-12-09 |
 
 ## What it emits that people read
 
@@ -169,7 +169,7 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   `epoch:` line.
 
 - **A close condition** (ledger #4825, `src/endpoints/condition.rs`): the condition's plain face
-  answers first in one line (`#12: close condition not met; 1 of 2 requirements met. No ready
+  answers first in one line (`#12: close condition is waiting; 1 of 2 requirements met. No ready
   condition.`), then a line per requirement with its number, its label and `met` or `not met` in
   a word and the parties counted in words (`2 of 3 parties done, at least 3 needed`), then an
   indented line per party whose status is words (`open`, `closed wontfix, not done`, `closed
@@ -198,12 +198,19 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   not its parties, or remove the condition under the write grant and check its parties by
   hand.`), never the store's sentence about the size of a query the caller never wrote. A
   principal is its full IRI, which is cumbersome when read aloud (see Known limitations).
+  Since ledger #4830, the condition's first line says `met`, `is waiting`, or
+  `cannot be met as things stand`. Missing parties and shortages carry `waiting` or
+  `needs a person` in words. A withdrawn acknowledgment is named in words. If one
+  party has both classes of gap, its line says so. The doctor's `condition-stuck` names
+  the open item and the first reason, with its own remedy line. The inventory names how
+  many open items have a stuck close condition when the count is positive, using a
+  singular or plural noun as needed. None of these states relies on a sign or color.
 
 - **Ready conditions** (ledger #4826) name the status and requirement in words on the
   item's detail and condition resource. `next` names the item and first missing part on a
   separate exclusion line, including when nothing is ready. A mixed or ready-only cycle
   reads as a sequence of items that wait for one another, and the refusal states how to
-  break it. The inventory labels each count as open, ready, or total. Declaring a ready
+  break it. The inventory labels each count in order as open, total, and ready. Declaring a ready
   condition warns in words that an older `next` can still offer the item. A disallowed
   override term is named with what to remove and that nothing was written. The doctor
   names an unregistered kind and the action that remedies it. A first claim refused by its
@@ -245,6 +252,7 @@ source review or run assistive technology. The result format follows the
 
 | Check | Result | Evidence |
 |---|---|---|
+| Inventory order, Meta wording, and plain claim history | Pass | Cargo 1.100.1, `cargo test --test ledgers --test ready_condition`. The starter parser reads open and total, the graph phrase stays on one line, and `early_without_an_unmet_condition_records_a_plain_claim` checks ordinary history for absent and met conditions. |
 | Ready claim refusal and early start | Pass | `cargo test --test ready_condition`: `a_blocks_edge_and_ready_condition_are_independent_and_claim_is_guarded` and `ready_claims_use_the_published_grants_and_record_early_starts`; the refusal names the missing requirement and remedy. No assistive technology was run. |
 | Plain item detail, listing, write answers, next, count and keyed detail | Pass | `cargo test`: `tests/faces.rs` pins the plain faces byte for byte, including `the_plain_item_detail_uses_readable_priority_and_comment_groups`, `the_plain_listing_uses_readable_priority`, `the_plain_write_answers_are_unchanged`, `the_plain_next_uses_real_plurals`, `the_plain_count_is_the_bare_number` and `a_keyed_items_plain_detail_gains_one_line`. Does not test how a terminal or assistive technology presents them. |
 | Epoch check and fenced refusals | Pass | `cargo test`: `tests/claim_epoch.rs`, including `the_check_answers_each_state`, `each_write_with_a_stale_epoch_is_refused_and_writes_nothing` and `each_write_with_the_epoch_of_a_released_claim_is_refused`. Checks wording and write safety; no usability evaluation. |
@@ -260,6 +268,11 @@ source review or run assistive technology. The result format follows the
 | Ready hold, first missing row, item faces and inventory count | Pass | `cargo test --test ready_condition --test ledgers --test audit_minors` (Cargo 1.100.1, rustc 1.100.1). Pins the empty ready answer and its named exclusion, the labeled item detail, condition resource, the JSON first missing row and inventory count in its plain, JSON and Turtle faces. |
 | Ready cycle, declaration, removal, refusal and doctor remedy | Pass | `cargo test --test ready_condition` (Cargo 1.100.1, rustc 1.100.1). The two cycle tests require named items connected by “waits for.” The close/ready separation and scheduled-job tests check the upgrade warning, removal answer and `ledger:overridable` refusal. The unknown-kind test checks the finding and its `when=ready` remedy. |
 | Ready-condition output source review | Pass | Reviewed the ready path in `src/select.rs`, `src/endpoints.rs` and `src/endpoints/condition.rs`. New exclusion and detail lines name their subjects without indentation alone, and the cycle path uses words. This does not evaluate a terminal, host or assistive technology. |
+| Waiting and stuck condition faces (ledger #4830) | Pass | `cargo test --test close_condition` and `cargo test --lib a_stale_list_is_waiting` (Cargo 1.100.1): exact plain, JSON and Turtle pins, no-condition pins, stale-read wording, mixed-class wording, and reopen and close transitions. |
+| Stuck doctor finding and remedy, and inventory counts (ledger #4830) | Pass | `cargo test --test close_condition --test ledgers --test listing_cache` (Cargo 1.100.1): finding and remedy wording, singular and plural inventory wording, one scoped totals and stuck query plus the readiness reads per cold inventory, and cache behavior across writes, including invalidation after the first declaration and last removal. |
+| Existing item and close output (ledger #4830) | Pass | `cargo test --test faces --test close_condition --test close_condition_gap --test close_condition_query_bound` (Cargo 1.100.1): existing faces, refusal and override behavior, and unchanged items without conditions. |
+| Revisit stuck refusal | Pass | `cargo test --test revisit_condition a_revisit_condition_triggers_when_it_holds_and_never_resumes_the_item` (Cargo 1.100.1): pins the refusal and checks the revisit met answer. |
+| State and class in words (ledger #4830) | Pass | Manual source review of `src/endpoints/condition.rs` and the inventory renderer in `src/endpoints.rs`, 2026-12-09. No new state is signaled by color, punctuation, or indentation alone. |
 | Browser presentation, zoom, reflow, contrast and themes | Blocked | No browser evaluation run. This library emits text, JSON and Turtle rather than a page; evaluation requires a host's rendered interface. No browser or version to report. |
 | Manual keyboard | Blocked | No person performed a keyboard pass in a host or terminal for this review. Library tests do not establish keyboard usability. |
 | Automated accessibility checker | Blocked | No axe or other accessibility checker run; no rendered host interface was evaluated. Rust tests are not an accessibility checker. |
@@ -322,6 +335,7 @@ accessibility run is promoted to Pass.
 | 2026-11-26 | The fair claim queue (ledger #4455) adds the `wait:item:{id}` face, a join's and a leave's answers, the `offers` sweep's answer, the `next` reason `offered to … until …`, and refusals, each one sentence that names the item, the waiter (and its principal), when the offer or the place ends, and what to do. Whether a waiter is offered is said in a word. No existing plain face changed: `tests/faces.rs` passes unchanged; `tests/claim_queue.rs` pins the new sentences. No browser, automated accessibility checker or assistive technology was used. |
 | 2026-11-26 | The fair claim queue's rework (hub review of PR 157): no new sentence shape. The offer refusal and `next`'s `offered to … until …` now name the same waiter and end for an offer that ended (the one it passed to); an offer to a lapsed place is no longer named at all. A dispatcher's claim that passes an offer answers as any claim does. `tests/claim_queue.rs` pins both sentences against each other; `tests/faces.rs` passes unchanged. No browser, automated accessibility checker or assistive technology was used. |
 | 2026-12-09 | A declared close condition (ledger #4825) adds the condition's plain face, one detail line on an item that carries one, the declare, remove, acknowledge, withdraw and override answers, the close refusal, the declaration refusals and three doctor checks, each in words as listed above; every status is a word and no sign stands alone. Every other face is unchanged: `tests/faces.rs` passes unchanged, and the doctor names the new checks only on a ledger that holds a condition. The new text is pinned in `tests/close_condition.rs` and `tests/close_condition_gap.rs`. The first review of PR 175 added the copy-bound refusal, a met resource's `use:ready` sentence of its own (it no longer speaks of `when=close` and writing, which an Exists does neither of), and exact pins for every refusal, both faces and each declaration (`tests/close_condition_at_scale.rs`). The second review added the query-bound sentences: the detail line and the refusals of an item with more parties than one check holds, in the ledger's words, and exact pins for six more declaration refusals (`tests/close_condition_query_bound.rs`, `tests/close_condition.rs`). No assistive technology was run. |
+| 2026-12-09 | The close condition says waiting or stuck as things stand (ledger #4830). The plain face says which and labels the reason in words. The doctor names the first reason and tells the reader how to act. The inventory says the number with a singular or plural noun. Condition refusals and the existing `next` output are unchanged. Automated text checks and manual source review only. No assistive technology was run. |
 | 2026-10-31 | First version. |
 | 2026-11-01 | `close closed-at=` (ledger #2819) adds refusals; each names the argument, the reason and the remedy in words. No plain face changed: `tests/faces.rs` passes unchanged. |
 | 2026-11-01 | Aliases (ledger #2828) add write answers (`scheme gh owned by …`, `gh:acme/web#12 names acme#12 …`, `… no longer names …`) and refusals, each naming in words the alias, the scheme, its owner or the item that already holds it, and the grant that would do. An alias value appears percent-encoded in an IRI (`acme%2Fweb%2312`), which may be cumbersome when read aloud; the decoded value is what every answer shows. No existing plain face changed: `tests/faces.rs` passes unchanged. |

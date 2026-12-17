@@ -268,6 +268,7 @@ called `default`. The capability column names the grant for **that** ledger.
 | `…:{ledger}:item:{id}:condition:use:{use}:met` | Exists | whether the named close, ready or revisit condition holds now; an uncheckable revisit condition is refused | `read:{ledger}` |
 | `…:{ledger}:acknowledgment` | Sink | a principal party's part of a condition, or its withdrawal | `comment:{ledger}` or `write:{ledger}`, with a principal the requirement lists |
 | `…:{ledger}:item:{id}:revisit` | Source · Sink · Delete | whether deferred, its revisit date or `no date`, and its revisit condition's signal / replace the date (`content=YYYY-MM-DD`) / remove it | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
+| `…:{ledger}:item:{id}:condition:use:close:stuck` | Exists | whether the close condition cannot be met as things stand | `read:{ledger}` |
 | `urn:iki:ledger:evidence-kind:name:{name}` | Source · Exists | an evidence kind this host registers: its label and IRI pattern | any `read:*` |
 | `…:{ledger}:history` | Sink | an import principal's past claim, release, edit and status events for one item; history only | `write:{ledger}`, and enrolled as `ledger:Importer` |
 | `urn:iki:ledger:ledgers` | Source | which ledgers exist | any `read:*` |
@@ -350,16 +351,40 @@ requirement lists counts:
 $ sink urn:iki:ledger:acknowledgment item=12 requirement=2 evidence=https://github.com/acme/lib/pull/88 <<< "Signed off for the 2.0 contract."
 acknowledged #12 for "the library's owner signs off" as urn:iki:host:gonk:client:owner: nothing more is needed from this party
 $ source urn:iki:ledger:item:12:condition
-#12: close condition not met; 1 of 2 requirements met. No ready condition.
+#12: close condition is waiting; 1 of 2 requirements met. No ready condition.
 requirement 1, each dependent repository moves its pin: not met; 1 of 3 parties done.
   #14 Move web's pin: done, with a pull request and a CI run.
-  #15 Move cli's pin: open.
-  #16 Move docs' pin: closed done, but without a CI run.
+  #15 Move cli's pin: open (waiting).
+  #16 Move docs' pin: closed done, but without a CI run (needs a person).
 requirement 2, the library's owner signs off: met; 1 of 1 party done.
   urn:iki:host:gonk:client:owner: acknowledged at 2026-12-06T18:20:00.000Z.
 $ sink urn:iki:ledger:close item=12
 #12 was not closed: its close condition is not met. Each dependent repository moves its pin: #15 is open; #16 is closed done without a CI run. Nothing was written. Read urn:iki:ledger:item:12:condition for what is missing, or send the close again with override= and the reason.
 ```
+
+A condition is **met** when nothing is missing, **waiting** when any missing row is
+`waiting`, and **stuck** when every missing row is `needs-a-person`. For instance, an open
+party or a signer with more evidence to send is waiting. A party closed without the required
+evidence, a withdrawn acknowledgment that has not been replaced, or a close that this ledger
+cannot read needs a person.
+
+In the example, #12 is waiting while #15 is open. If #15 closes done with its evidence
+and #16 still has no CI run, the first line becomes:
+
+```text
+#12: close condition cannot be met as things stand; 1 of 2 requirements met. No ready condition.
+```
+
+Stuck means **as things stand**. Reopening #16 makes #12 waiting again, and closing #16
+with its evidence makes #12 met. The JSON face has `close.state` and `class` on each entry
+in `close.missing`. Turtle uses `ledger:conditionState` and `ledger:missingClass`.
+`…:condition:use:close:stuck` is an Exists read under the same grant as `…:met`.
+
+The doctor lists open items with this condition under `condition-stuck`. Its remedy points
+to fixing the party, removing or declaring the condition again, or closing with a reason
+when an override is allowed. The `ledgers` inventory counts those open items per readable
+ledger as `condition_stuck` in JSON and `ledger:conditionStuckCount` in Turtle. Nothing is
+written by these reads, and a stuck condition does not change how a close is refused.
 
 - **Only `done` is governed.** `wontfix`, `duplicate`, `superseded` and `audit-no-change` close as
   before. A close of an item already closed joins its evidence and checks nothing.
@@ -408,9 +433,10 @@ returning an empty ready set. `items without=blocked` is unchanged: an unmet rea
 condition does not remove an item from that listing.
 A first `claim item=…` also checks the ready condition and refuses with `Conflict` when it is
 unmet, naming what is missing. A holder can renew an existing claim even if readiness later
-changes. To start early on purpose, send `early=true` with the same claim grant; the claim event
-records `ledger:claimedEarly true`, shown in the item's history as an early start. All other claim rules still apply. Closing the item does not
-check its ready condition.
+changes. To start early on purpose, send `early=true` with the same claim grant. Only a claim
+that bypasses an unmet ready condition records `ledger:claimedEarly true`. The item's history
+shows that early start. All other claim rules still apply. Closing the item does not check its
+ready condition.
 
 **Wait for one item to close.** If #1 deploys a release and #2 publishes it, use a
 `blocks` link. Closing #2 releases #1, without requiring any particular reason or evidence.
@@ -1156,7 +1182,7 @@ first".
 
 | resource | document |
 | --- | --- |
-| `ledgers` | `{schema, ledgers: [{name, graph, open, ready, total}]}` — the plain inventory’s rows in name order, filtered by the same read grants; `graph` is the graph IRI, counts are integers, `ready` agrees with an unfiltered `next` for that ledger, and an empty inventory has `ledgers: []` |
+| `ledgers` | `{schema, ledgers: [{name, graph, open, ready, total, condition_stuck}]}` — the plain inventory’s rows in name order, filtered by the same read grants; `graph` is the graph IRI, counts are integers, `ready` agrees with an unfiltered `next` for that ledger, and an empty inventory has `ledgers: []` |
 | `item:{id}` | `{schema, ledger, item}`, plus `conditions` if declared. An unmet ready condition has `waiting_on` in words. |
 | `items` | `{schema, ledger, count, total, offset, items: [item…], unreadable: [{iri, defects}]}` — `count` is the PAGE (`items`' length), `total` how many items the filter admits, `offset` how many the page skipped; `count < total` says the page is not the set. `unreadable` is the plain face's ⚠ footer, as data: the items NOT in `items`. An item listed with a stand-in timestamp carries its own `defects` instead |
 | `count` | `{schema, ledger, total}` — `items`' `total` for the same filter, without the page and without the corpus check behind `unreadable` |
