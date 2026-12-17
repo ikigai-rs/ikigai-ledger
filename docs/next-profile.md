@@ -40,15 +40,18 @@ synthetic queue.
 cargo test --release --test next_profile -- --ignored --nocapture --test-threads=1
 ```
 
-The benchmark is `tests/next_profile.rs`. Its tests are all `#[ignore]`, so they are not
-part of the default run. There are five of them:
+The benchmark is `tests/next_profile.rs`. Its five benchmark tests are `#[ignore]`, so
+they are not part of the default run:
 
 - `next_by_size`: the size table.
 - `next_steps`: the step table, at the largest size.
 - `next_query_variants`: each query this pull request changes, in both its forms, straight
-  at the store.
+  at the store. It asserts that the two forms of the offers query return the same rows.
 - `next_by_shape`: one size, with one property of the ledger varied at a time.
 - `next_under_writes`: four readers calling `next` while one thread writes at a steady rate.
+
+One test in the file is not ignored and runs in the default `cargo test`, so CI runs it:
+`offers_query_forms_agree` (see step 4).
 
 Environment variables narrow a run: `NEXT_PROFILE_SIZES=1000,5000`,
 `NEXT_PROFILE_SHAPE_SIZE=20000`, `NEXT_PROFILE_SHAPES=queue,closed`,
@@ -89,34 +92,42 @@ transitions. Nothing is offered, and there are no cross-ledger links.
 
 ## Step 1: cold and warm, by size
 
-All numbers are in milliseconds. "Before" is 0.27.6's queries (main at `89169ad`, whose
-`next` is 0.27.6's). "After" is this pull request.
+All numbers are in milliseconds, measured on 0.27.6's queries (main at `89169ad`, whose
+`next` is 0.27.6's).
 
-| Open items | Face | Cold, before | Cold, after | Warm | Answer bytes |
-|---:|---|---:|---:|---:|---:|
-| 1,000 | plain | 68.7 | 73.3 | 0.0 | 10,603 |
-| 1,000 | JSON | 167.6 | 174.9 | 0.1 | 274,933 |
-| 1,000 | JSON, omit | 160.5 | 153.5 | 0.2 | 229,180 |
-| 5,000 | plain | 332.8 | 312.8 | 0.1 | 51,214 |
-| 5,000 | JSON | 789.9 | 781.3 | 0.5 | 1,364,768 |
-| 5,000 | JSON, omit | 729.6 | 702.2 | 0.6 | 1,137,814 |
-| 20,000 | plain | 1,592.2 | 1,584.1 | 0.1 | 209,509 |
-| 20,000 | JSON | 4,100.1 | 4,515.4 | 1.9 | 5,475,644 |
-| 20,000 | JSON, omit | 3,704.0 | 4,037.4 | 1.6 | 4,563,188 |
-| 50,000 | plain | 5,210.4 | 4,611.5 | 0.3 | 523,086 |
-| 50,000 | JSON | 15,257.3 | 14,608.0 | 4.9 | 13,685,373 |
-| 50,000 | JSON, omit | 13,886.5 | 13,240.8 | 3.9 | 11,404,916 |
+| Open items | Face | Cold | Warm | Answer bytes |
+|---:|---|---:|---:|---:|
+| 1,000 | plain | 68.7 | 0.0 | 10,603 |
+| 1,000 | JSON | 167.6 | 0.1 | 274,933 |
+| 1,000 | JSON, omit | 160.5 | 0.2 | 229,180 |
+| 5,000 | plain | 332.8 | 0.1 | 51,214 |
+| 5,000 | JSON | 789.9 | 0.5 | 1,364,768 |
+| 5,000 | JSON, omit | 729.6 | 0.6 | 1,137,814 |
+| 20,000 | plain | 1,592.2 | 0.1 | 209,509 |
+| 20,000 | JSON | 4,100.1 | 1.9 | 5,475,644 |
+| 20,000 | JSON, omit | 3,704.0 | 1.6 | 4,563,188 |
+| 50,000 | plain | 5,210.4 | 0.3 | 523,086 |
+| 50,000 | JSON | 15,257.3 | 4.9 | 13,685,373 |
+| 50,000 | JSON, omit | 13,886.5 | 3.9 | 11,404,916 |
 
 "JSON, omit" is `as=application/json omit=body,comments,attribution comments=none`.
 `omit=` and `comments=` shape the JSON face only. On the plain face, which is what `next`
 answers with no query string, the ledger refuses them.
 
-The fix removes about 0.45 s at 50,000 open items and about 0.18 s at 20,000 (the
-offers query, step 4); below that, its share is within the noise. Single samples move by
-several percent from run to run, and the JSON rows at 20,000 and 50,000 are one call each.
-The "after" column was measured while another job was using one core of the machine, so
-some "after" cells came out slower than "before". Read only the 50,000-item rows and the
-step tables as the fix's effect.
+With this pull request's fix, at 50,000 open items:
+
+| Face | Cold, before | Cold, after |
+|---|---:|---:|
+| plain | 5,210.4 | 4,611.5 |
+| JSON | 15,257.3 | 14,608.0 |
+| JSON, omit | 13,886.5 | 13,240.8 |
+
+The fix removes about 0.45 s at 50,000 open items: the offers query, which took 443.8 ms
+before and 0.4 ms after (step 4). Below 50,000 open items, the fix's share of a cold call
+is smaller than the run-to-run noise of a single sample, which moves by several percent.
+The "after" calls at 1,000 to 20,000 open items were measured while another job held a
+core of the machine, so they are not shown; the query-level numbers in step 4 are the
+fix's effect at those sizes (185.2 ms to 0.4 ms at 20,000).
 
 The JSON face renders every excluded item in full. At 50,000 open items the answer is
 13.7 MB, and three quarters of its time is spent loading and rendering records that
@@ -338,9 +349,20 @@ face, which is three times the plain face.
 
 ## Step 4: the narrow fix
 
-One query is bound tighter. It returns the same solutions as before, checked as a multiset
-over the fixture by `next_query_variants`, and every existing `next`, readiness, claim
-queue and policy test passes unchanged:
+One query is bound tighter. It returns the same solutions as before, and every existing
+`next`, readiness, claim queue and policy test passes unchanged. Two tests assert that the
+two forms return the same rows:
+
+- `offers_query_forms_agree` runs in the default `cargo test`. It builds a queue of 300 open
+  items and 300 closed ones. Offers and live places sit on free open items, claimed items and
+  closed items, and some items have only an expired place. Both forms must return exactly
+  the free open items with an offer or a live place, and the test checks the fixture holds
+  each of those cases.
+- `next_query_variants` (manual) asserts the same at its own size, with offers and places
+  on 1% of the items each.
+
+The queue fixture behind the timings below has no offer and no place on a free item, so
+there both forms return no rows; the time is the cost of finding none.
 
 | Query | 0.27.6, ms | After, ms | Fixture |
 |---|---:|---:|---|

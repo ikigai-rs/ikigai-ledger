@@ -4,7 +4,7 @@
 //! cargo test --release --test next_profile -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! See `docs/next-profile.md` for the fixture, the tables and the diagnosis. Three tests:
+//! See `docs/next-profile.md` for the fixture, the tables and the diagnosis. The manual tests:
 //!
 //! - `next_by_size`: 1,000, 5,000, 20,000 and 50,000 open items in a RocksDB store. A cold
 //!   `next` (after a graph write, which cuts the kernel's cached answer) and a warm one (the
@@ -13,6 +13,13 @@
 //! - `next_steps`: at the largest size, each SELECT the store runs and each step in Rust,
 //!   timed separately, through the crate's public `select` and `model` functions.
 //! - `next_by_shape`: one size, the ledger's shape varied one property at a time.
+//! - `next_query_variants`: the SELECTs `next` sends, each with one change, at the store
+//!   door; the offers query's two forms are asserted to return the same rows.
+//! - `next_under_writes`: four readers calling `next` while a writer cuts the cache.
+//!
+//! One test here is NOT ignored and runs in the default `cargo test`:
+//! `offers_query_forms_agree`, which holds the narrow fix's offers query to 0.27.6's rows on a
+//! small queue with offers and places on free, claimed and closed items.
 //!
 //! `NEXT_PROFILE_SIZES=1000,5000`, `NEXT_PROFILE_SHAPE_SIZE=20000` and
 //! `NEXT_PROFILE_SHAPES=queue,closed` (names that contain one of them) narrow a run;
@@ -52,6 +59,10 @@ struct Shape {
     waiting: usize,
     /// Comments per item.
     comments: usize,
+    /// Percent of all items (open free, open claimed, closed) with a recorded offer and a
+    /// live place on them; the same share again with only a live place, and with only an
+    /// expired one. 0 in a queue: `next`'s offers query then finds nothing.
+    offered: usize,
 }
 
 impl Shape {
@@ -65,6 +76,7 @@ impl Shape {
             blocks: 5,
             waiting: 10,
             comments: 1,
+            offered: 0,
         }
     }
 }
@@ -84,9 +96,21 @@ fn ts(seconds: usize) -> String {
 
 /// Turtle-ish N-Triples body for one item `k` (`open` or closed), its events, comments and
 /// transitions, in the shapes the ledger's own writes leave (see the probe in the doc).
+/// Whether item `k` falls in the `p` percent a property picks with `salt`.
+fn pct(k: usize, p: usize, salt: usize) -> bool {
+    (k * 7919 + salt * 104_729) % 100 < p
+}
+
+/// The offer picks: a hash, not `pct`'s window, which would never place an offer on a
+/// claimed item (`pct`'s picks are windows of `19k mod 100`, so two of them overlap only when
+/// their windows do).
+fn offered(k: usize, p: usize, salt: u64) -> bool {
+    ((k as u64 ^ (salt << 40)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) % 100 < p as u64
+}
+
 fn one(shape: &Shape, k: usize, open: bool, seq: &mut usize, out: &mut String) {
     let it = item(k);
-    let pct = |p: usize, salt: usize| (k * 7919 + salt * 104_729) % 100 < p;
+    let pct = |p: usize, salt: usize| pct(k, p, salt);
     let created = ts(k * 10);
     let modified = ts(k * 10 + 5);
     out.push_str(&format!(
@@ -112,6 +136,27 @@ fn one(shape: &Shape, k: usize, open: bool, seq: &mut usize, out: &mut String) {
         ));
     }
     let claimed = !open || pct(shape.claimed, 1);
+    let place = |tag: &str, expires: &str| {
+        format!(
+            "<{it}:wait:{tag}{k:08}> <{RDF_TYPE}> <{NS}WaitPlace>; <{NS}waitsOn> <{it}>; \
+             <{NS}waiter> \"waiter-{tag}{k}\"; <{NS}waiterPrincipal> <urn:next-profile:waiter>; \
+             <{NS}askedAt> {modified}; <{NS}waitSeq> 2; \
+             <{NS}waitExpires> \"{expires}\"^^<{XSD}dateTime>.\n"
+        )
+    };
+    if offered(k, shape.offered, 6) {
+        out.push_str(&format!(
+            "<{it}> <{NS}offeredTo> <{it}:wait:o{k:08}>; \
+             <{NS}offerExpires> \"2027-01-01T00:00:00Z\"^^<{XSD}dateTime>; <{NS}offerAfterEpoch> 0.\n"
+        ));
+        out.push_str(&place("o", "2027-01-01T00:00:00Z"));
+    }
+    if offered(k, shape.offered, 7) {
+        out.push_str(&place("l", "2027-01-01T00:00:00Z"));
+    }
+    if offered(k, shape.offered, 8) {
+        out.push_str(&place("x", "2026-09-01T00:00:00Z"));
+    }
     if claimed {
         let event = format!("{it}:claim:c{k:08}");
         out.push_str(&format!(
@@ -695,6 +740,7 @@ fn next_query_variants() {
         .unwrap_or(4);
     let shape = Shape {
         closed_per_open: closed,
+        offered: 1,
         ..Shape::queue(n)
     };
     let (store, path) = populated(&format!("variants-{n}"), &shape);
@@ -719,7 +765,7 @@ fn next_query_variants() {
         .unwrap()
         .1
         .clone();
-    let offers = sent.iter().find(|(k, _)| k == "offers").unwrap().1.clone();
+    let (offers_old, offers_new) = offers_forms(&sent);
     let open = format!("<{NS}status> <{NS}open>");
     let exists = format!("FILTER EXISTS {{ ?item {open} }}");
     // Each query in its 0.27.6 form and in this branch's, whichever of the two was sent.
@@ -749,9 +795,6 @@ fn next_query_variants() {
         .clone();
     let about_scan = format!("<{NS}about> ?o .");
     let about_open = about.replace(&about_scan, &format!("{about_scan} ?item {open} ."));
-    let joined = format!("?item {open} .");
-    let offers_old = offers.replace(&exists, &joined);
-    let offers_new = offers_old.replace(&joined, &exists);
     let variants: Vec<(&str, String)> = vec![
         ("readiness, 0.27.6", readiness_old.clone()),
         ("readiness, open bound first", readiness_new),
@@ -803,10 +846,125 @@ fn next_query_variants() {
         }
         let same = reference.as_ref() == Some(&got);
         println!("| {name} | {} | {} | {same} |", ms(times[1]), got.len());
+        if name.starts_with("offers") {
+            assert!(same, "{name}: not the rows the 0.27.6 form returns");
+            assert_eq!(got.len(), expected_offers(&shape), "{name}");
+        }
         if std::env::var("NEXT_PROFILE_SPARQL").is_ok() {
             println!("```sparql\n{query}\n```");
         }
     }
+    drop(b);
+    drop(store);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// The standing-offers SELECT `next` sent, in its 0.27.6 form (open joined to the union) and
+/// in this branch's (open as a `FILTER EXISTS`), whichever of the two was sent.
+fn offers_forms(sent: &[(String, String)]) -> (String, String) {
+    let offers = &sent.iter().find(|(k, _)| k == "offers").unwrap().1;
+    let exists = format!("FILTER EXISTS {{ ?item <{NS}status> <{NS}open> }}");
+    let joined = format!("?item <{NS}status> <{NS}open> .");
+    let old = offers.replace(&exists, &joined);
+    let new = old.replace(&joined, &exists);
+    assert_ne!(old, new, "the offers query has neither form:\n{offers}");
+    (old, new)
+}
+
+/// The free open items the fixture gives a recorded offer or a live place: what the offers
+/// SELECT must return. Closed items, claimed items and items with only an expired place are
+/// left out.
+fn expected_offers(shape: &Shape) -> usize {
+    let closed = shape.open * shape.closed_per_open;
+    (closed + 1..=closed + shape.open)
+        .filter(|&k| !pct(k, shape.claimed, 1))
+        .filter(|&k| offered(k, shape.offered, 6) || offered(k, shape.offered, 7))
+        .count()
+}
+
+/// The item IRIs a SELECT returns, sorted.
+fn selected_items(kernel: &Kernel, query: &str) -> Vec<String> {
+    let answer = try_verb(
+        kernel,
+        Verb::Source,
+        "urn:iki:store:graph-select",
+        &[("graph", G), ("query", query)],
+    )
+    .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    let mut items: Vec<String> = json["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["item"]["value"].as_str().unwrap().to_string())
+        .collect();
+    items.sort();
+    items
+}
+
+/// The narrow fix keeps the offers SELECT's rows (ledger #5009), in the default test run: a
+/// small queue where offers and places sit on free open items, claimed items and closed
+/// items, and expired places on others. Both forms return exactly the free open items with
+/// an offer or a live place.
+#[test]
+fn offers_query_forms_agree() {
+    let shape = Shape {
+        offered: 10,
+        ..Shape::queue(300)
+    };
+    let closed = shape.open * shape.closed_per_open;
+    let all = 1..=closed + shape.open;
+    let open = closed + 1..=closed + shape.open;
+    // The fixture covers each case the filter must decide.
+    assert!(
+        all.clone()
+            .any(|k| k <= closed && offered(k, shape.offered, 6)),
+        "a closed offered item"
+    );
+    assert!(
+        open.clone()
+            .any(|k| pct(k, shape.claimed, 1) && offered(k, shape.offered, 6)),
+        "a claimed offered item"
+    );
+    assert!(
+        open.clone()
+            .any(|k| !pct(k, shape.claimed, 1) && offered(k, shape.offered, 6)),
+        "a free offered item"
+    );
+    assert!(
+        open.clone()
+            .any(|k| !pct(k, shape.claimed, 1) && offered(k, shape.offered, 7)),
+        "a free item with a live place"
+    );
+    assert!(
+        open.clone().any(|k| !pct(k, shape.claimed, 1)
+            && offered(k, shape.offered, 8)
+            && !offered(k, shape.offered, 6)
+            && !offered(k, shape.offered, 7)),
+        "a free item with only an expired place"
+    );
+    let (store, path) = populated("offers-agree", &shape);
+    let b = bench(&store, false);
+    source(&b.kernel, "urn:iki:ledger:next", &[]);
+    let sent: Vec<(String, String)> = b
+        .samples
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(kind, _, query)| (kind.clone(), query.clone()))
+        .collect();
+    let (old, new) = offers_forms(&sent);
+    let before = selected_items(&b.kernel, &old);
+    let after = selected_items(&b.kernel, &new);
+    let want: Vec<String> = open
+        .filter(|&k| !pct(k, shape.claimed, 1))
+        .filter(|&k| offered(k, shape.offered, 6) || offered(k, shape.offered, 7))
+        .map(item)
+        .collect();
+    assert_eq!(want.len(), expected_offers(&shape));
+    assert!(!want.is_empty());
+    assert_eq!(before, want, "the 0.27.6 form");
+    assert_eq!(after, want, "this branch's form");
     drop(b);
     drop(store);
     std::fs::remove_dir_all(path).unwrap();
