@@ -1,6 +1,6 @@
 # Design: a declared condition, for close and for readiness
 
-Status: **approved; step 1 built** (ledger #4825, in 0.27.6), with computed waiting and stuck states (ledger #4830, in 0.27.7). The spike was ledger #4754. Brian
+Status: **approved; step 1 built** (ledger #4825, in 0.27.6), with computed waiting and stuck states (ledger #4830, in 0.27.8). The spike was ledger #4754. Brian
 approved the spike on 2026-12-06 as a design note only, asked that it design the condition
 language once, for the readiness condition ("hold until a condition holds") too, and then
 approved the build. Step 1, the close condition in one ledger, is built as the Recommendation

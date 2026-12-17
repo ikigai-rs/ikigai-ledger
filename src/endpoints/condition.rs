@@ -1724,6 +1724,12 @@ impl Endpoint for ConditionExists {
                 })
             }
         };
+        if self.stuck && when == Use::Revisit {
+            return Err(Error::InvalidArgument {
+                name: "use".to_string(),
+                detail: "`stuck` is available for a close condition; ask about close.".to_string(),
+            });
+        }
         let item = match require_item(&client, id).await {
             Ok(item) => item,
             Err(Error::NotFound(_)) => {
@@ -1778,7 +1784,7 @@ impl Endpoint for ConditionExists {
                 "Does the item's close condition need a person?",
                 "`true` when the item carries a close condition that cannot be met as things stand. \
                  `false` when the condition is met or waiting, when the item has none, or when \
-                 there is no such item. `ready` is refused in this release.",
+                 there is no such item. `revisit` and `ready` are refused for this check.",
                 "Whether the close condition is stuck.",
                 "item:{id}:condition:use:{use}:stuck",
             )
@@ -1803,11 +1809,13 @@ impl Endpoint for ConditionExists {
                     .input(flight::item_id_input())
                     .input(
                         ArgSpec::new("use")
-                            .summary(
+                            .summary(if self.stuck {
+                                "`close`; `revisit` and `ready` are refused for this check."
+                            } else {
                                 "`close`, or `revisit` (ledger #4935: refused with Conflict when \
                                  it cannot be checked, never false). `ready` is refused in this \
-                                 release.",
-                            )
+                                 release."
+                            })
                             .class(v::ext::XSD_STRING)
                             .one_of(["close", "revisit", "ready"])
                             .binding(),
