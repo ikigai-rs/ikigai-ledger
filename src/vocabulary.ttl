@@ -1120,7 +1120,7 @@ ledger:revisitWhen a rdf:Property ;
 ledger:readyWhen a rdf:Property ;
     rdfs:range ledger:Condition ;
     rdfs:label "ready when" ;
-    rdfs:comment "From an item to its ready condition, at most one. next does not offer the item until it holds. Direct claim and close do not check it." .
+    rdfs:comment "From an item to its ready condition, at most one. next does not offer the item until it holds; a first claim checks it unless early=true. Renewals and closes do not check it." .
 
 ledger:Requirement a rdfs:Class ;
     rdfs:label "Requirement" ;

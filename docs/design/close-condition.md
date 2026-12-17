@@ -433,7 +433,7 @@ nothing, the close proceeds exactly as today. When it answers rows, the close is
   its evidence to the close that stands, and checks no condition, since it changes no status.
 - **A reopen keeps the condition.** Acknowledgments stay valid, because the requirement IRIs do
   not change. To ask every party again after a reopen, declare the condition again.
-- **The ready condition is not checked at close.** It governs `next`, not the verdict.
+- **The ready condition is not checked at close.** It governs `next` and first claims, not the verdict.
 
 ### Override
 
