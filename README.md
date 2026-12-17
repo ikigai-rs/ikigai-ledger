@@ -1300,6 +1300,22 @@ source urn:iki:ledger:count priority=0,1,none without_priority=1 labels=ready st
 
 The count is the listing's total for the same filters; paging does not change it.
 
+## Keyset pages: `cursor=`, behind a switch that is off
+
+`SpaceConfig::ordered_listing(true)` turns on the ordered projection's fast path (ledger #4995,
+`docs/design/ordered-listing.md`). **It is off by default**, and a host turns it on only after the
+key backfill (ledger #4996) has keyed every item and written the ledger's validity marker. With it
+on, `items` for the default listing (`sort` `-modified` or `created`, `status` open or all, no other
+filter, search or `ledgers=`) reads its page from the projection, answers a JSON `cursor` field on a
+page that has more rows (absent on the last page), and takes `cursor=` for the page after it.
+Anything else, or a ledger without a valid marker, takes today's query and answers what it always
+did. `cursor=` with `offset=` (other than the default 0), with another listing shape or with a
+cursor from another listing is refused with `InvalidArgument`. The plain face ends its page with
+`pass cursor=…`; the Turtle face accepts `cursor=` and carries none. **Every write through this
+crate clears the marker in its own update** (no writer maintains the sets yet), so until a backfill
+runs again the fast path is off; a raw `urn:iki:store:update` cannot be covered. The switch is
+process-wide. `next` has no `cursor=`.
+
 ## Sorting a listing
 
 `items sort=priority,-created` orders matching items by priority, then newest creation.
