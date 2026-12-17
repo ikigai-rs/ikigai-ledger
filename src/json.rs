@@ -663,6 +663,11 @@ pub struct ItemsDocument {
     /// document written before it, which is what those pages were.
     #[serde(default)]
     pub offset: usize,
+    /// The position after this page's last row, for `cursor=` (ledger #4995): present only on
+    /// a page served from the ordered projection that has more rows, absent on the last page
+    /// and on every page the SPARQL path serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
     /// The items, most recently updated first — the plain face's order.
     pub items: Vec<Item>,
     /// Items in the graph that could not be read and are therefore not in `items` — the

@@ -371,6 +371,20 @@ pub(crate) async fn select_in(inv: &Invocation<'_>, graph: &str, query: &str) ->
 /// Apply a SPARQL UPDATE to one named graph, through the narrow door, with the caller's
 /// capability. [`StoreClient`]'s writes come here with the graph they are scoped to.
 pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
+    // ★ The one choke point of every ledger write: with the ordered projection's switch on, a
+    // write that no projection maintainer covers clears the validity marker in the SAME update.
+    let cleared;
+    let update = match crate::order::live_ledger(graph).filter(|_| crate::order::enabled()) {
+        Some(ledger) => {
+            cleared = format!(
+                "{} ;\n{}",
+                update.trim_end().trim_end_matches(';'),
+                crate::order::invalidation(graph, ledger)
+            );
+            cleared.as_str()
+        }
+        None => update,
+    };
     let target = ikigai_core::Iri::parse(STORE_GRAPH_UPDATE).expect("a constant IRI");
     inv.issue(
         Request::new(Verb::Sink, target)

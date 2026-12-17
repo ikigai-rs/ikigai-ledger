@@ -118,6 +118,7 @@ use crate::json;
 use crate::ledger::{ItemPartGrammar, Ledger, LedgerGrammar};
 use crate::lifecycle::Lifecycles;
 use crate::model::{self, Deferred, Filter, Holder, Item, Status};
+use crate::order;
 use crate::policy::{OrderingPolicy, Policies};
 use crate::select;
 use crate::sparql::{self, boolean, datetime, integer, literal, StoreClient};
@@ -449,6 +450,7 @@ pub struct SpaceConfig {
     resend_window: std::time::Duration,
     evidence_kinds: Vec<crate::condition::EvidenceKind>,
     condition_query_bytes: usize,
+    ordered_listing: bool,
 }
 
 impl Default for SpaceConfig {
@@ -463,11 +465,21 @@ impl Default for SpaceConfig {
             resend_window: replay::DEFAULT_WINDOW,
             evidence_kinds: Vec::new(),
             condition_query_bytes: crate::condition::DEFAULT_QUERY_BYTES,
+            ordered_listing: false,
         }
     }
 }
 
 impl SpaceConfig {
+    /// Turn the ordered projection's fast path on (ledger #4995; off by default). A host does
+    /// this only after the key backfill (ledger #4996) has run. See `docs/design/ordered-listing.md`.
+    ///
+    /// ⚠ The switch is process-wide: the last [`space_with`] decides.
+    pub fn ordered_listing(mut self, on: bool) -> Self {
+        self.ordered_listing = on;
+        self
+    }
+
     /// The evidence kinds a close condition may require (ledger #4825), replacing any given
     /// before. None by default: the crate OFFERS three in
     /// [`crate::condition::shipped_evidence_kinds`], and a host registers them, as it registers
@@ -630,6 +642,7 @@ pub fn space_with_policies(policies: Vec<Arc<dyn OrderingPolicy>>) -> EndpointSp
 ///
 /// On an empty policy list, as [`space_with_policies`] does.
 pub fn space_with(config: SpaceConfig) -> EndpointSpace {
+    crate::order::set_enabled(config.ordered_listing);
     let policies = Arc::new(Policies::new(config.policies));
     let participants: Participants = config.participants.map(Arc::from);
     let lifecycles = Arc::new(config.lifecycles);
@@ -2117,6 +2130,136 @@ fn shape_args(description: Description) -> Description {
 
 // --------------------------------------------------------------------------- items
 
+/// The args a keyset page can answer exactly: the default listing's sort and a status of open or
+/// all, and the page, face and shape knobs.
+const ORDERED_ARGS: [&str; 7] = [
+    "sort", "status", "limit", "cursor", "as", "omit", "comments",
+];
+
+/// Arguments the kernel fills in at their default on every request. They narrow nothing at the
+/// default, so a request that carries them there is still the default listing; at any other value
+/// (or any argument not named here or above: a filter, `search`, `ledgers`) it is another shape.
+/// `offset=0` is the default, so a caller's explicit `offset=0` cannot be told from none.
+const ORDERED_DEFAULTS: [(&str, &str); 6] = [
+    ("offset", "0"),
+    ("deferred", "include"),
+    ("holder", "any"),
+    ("match", "title"),
+    ("search_mode", "all"),
+    ("whole_word", "false"),
+];
+
+/// The projection's set for this request, `None` when the request is not a declared shape.
+fn ordered_set(inv: &Invocation<'_>, union: bool, relevance: bool) -> Result<Option<order::Set>> {
+    if union || relevance {
+        return Ok(None);
+    }
+    for name in inv.request.args.keys() {
+        let name = name.as_str();
+        if ORDERED_ARGS.contains(&name) {
+            continue;
+        }
+        match ORDERED_DEFAULTS.iter().find(|(known, _)| *known == name) {
+            Some((_, default)) if inv.optional_str(name)?.map(str::trim) == Some(*default) => {}
+            _ => return Ok(None),
+        }
+    }
+    let open = match inv.optional_str("status")?.unwrap_or("open") {
+        "open" => true,
+        "all" => false,
+        _ => return Ok(None),
+    };
+    let modified = match inv.optional_str("sort")?.map(str::trim) {
+        None | Some("-modified") => true,
+        Some("created") => false,
+        _ => return Ok(None),
+    };
+    Ok(Some(match (open, modified) {
+        (true, true) => order::Set::OpenModified,
+        (false, true) => order::Set::AllModified,
+        (true, false) => order::Set::OpenCreated,
+        (false, false) => order::Set::AllCreated,
+    }))
+}
+
+type OrderedPage = (Vec<Item>, usize, Option<String>, Vec<(String, Vec<String>)>);
+
+/// A page from the ordered projection, or `None` for today's query. Refuses `cursor=` with
+/// `offset=`, and a cursor the listing cannot honor, with `InvalidArgument`.
+async fn ordered_page(
+    inv: &Invocation<'_>,
+    ledgers: &[Ledger],
+    union: bool,
+    relevance: bool,
+    filter: &Filter,
+    kinds: &condition::Kinds,
+    limit: usize,
+) -> Result<Option<OrderedPage>> {
+    let cursor = inv.optional_str("cursor")?;
+    if cursor.is_some() && inv.optional_str("offset")?.is_some_and(|o| o.trim() != "0") {
+        return Err(Error::InvalidArgument {
+            name: "cursor".to_string(),
+            detail: "`cursor=` and `offset=` page differently; pass one of them".to_string(),
+        });
+    }
+    let refuse = |detail: &str| Error::InvalidArgument {
+        name: "cursor".to_string(),
+        detail: detail.to_string(),
+    };
+    let Some(set) = ordered_set(inv, union, relevance)? else {
+        return match cursor {
+            Some(_) => Err(refuse(
+                "`cursor=` pages the default listing (sort -modified or created, status open \
+                 or all, no other filter); this request is another shape",
+            )),
+            None => Ok(None),
+        };
+    };
+    let Some(ledger) = ledgers.first().filter(|_| ledgers.len() == 1) else {
+        return Ok(None);
+    };
+    let client = StoreClient::new(inv, ledger.clone());
+    if !order::enabled() || !order::valid(&client).await? {
+        return match cursor {
+            Some(_) => Err(refuse(
+                "the ordered listing is not available (switched off, or its keys are not \
+                 current); page with `offset=` instead",
+            )),
+            None => Ok(None),
+        };
+    }
+    let after = cursor
+        .map(|c| order::decode_cursor(c, ledger.name(), set))
+        .transpose()?;
+    let mut keys = order::page(&client, set, after.as_deref(), limit.saturating_add(1)).await?;
+    let more = keys.len() > limit;
+    keys.truncate(limit);
+    let mut items = Vec::with_capacity(keys.len());
+    for key in &keys {
+        match model::load_item(&client, order::key_iri(key)).await? {
+            Some(item) => items.push(item),
+            // A key whose item is gone or unreadable: the projection is stale, so take
+            // today's path rather than answer a page that differs from it.
+            None => return Ok(None),
+        }
+    }
+    let next = if more {
+        keys.last()
+            .map(|k| order::encode_cursor(ledger.name(), set, k))
+    } else {
+        None
+    };
+    let mut local = listing_filter(inv, &client, kinds).await?;
+    local.status = filter.status;
+    let total = model::count_items(&client, &local).await?;
+    let broken = if model::may_have_defects(&client).await? {
+        model::defects(&client).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Some((items, total, next, broken)))
+}
+
 #[derive(Clone)]
 struct ItemsEndpoint {
     kinds: condition::Kinds,
@@ -2155,7 +2298,21 @@ impl Endpoint for ItemsEndpoint {
         let mut entries = Vec::new();
         let mut total = 0usize;
         let mut broken = Vec::new();
-        for (index, ledger) in ledgers.iter().enumerate() {
+        let mut next_cursor: Option<String> = None;
+        // ★ The ordered projection (ledger #4995): a keyset page when the shape is one the
+        // projection answers exactly, the switch is on and the ledger's marker is valid.
+        // `Some` means entries, total and the cursor are decided; anything else is today's path.
+        let fast =
+            ordered_page(inv, &ledgers, union, relevance, &filter, &self.kinds, limit).await?;
+        let fast_served = fast.is_some();
+        let ledgers_slice: &[Ledger] = if fast_served { &[] } else { &ledgers };
+        if let Some((items, counted, cursor, broke)) = fast {
+            entries.extend(items.into_iter().map(|item| (0usize, item)));
+            total = counted;
+            next_cursor = cursor;
+            broken = broke;
+        }
+        for (index, ledger) in ledgers_slice.iter().enumerate() {
             let client = StoreClient::new(inv, ledger.clone());
             let mut local = listing_filter(inv, &client, &self.kinds).await?;
             local.limit = if union || top.is_some() {
@@ -2210,17 +2367,19 @@ impl Endpoint for ItemsEndpoint {
         // offset + limit candidates: no later item can reach this page. Ties break by number,
         // then ledger name, then IRI, independently of the order and duplication of names in
         // the argument.
-        sort.apply(&mut entries, &ledgers)?;
-        if let Some(scores) = &scores {
-            entries.sort_by(|(ai, a), (bi, b)| {
-                text_index::score(scores, *bi, b).total_cmp(&text_index::score(scores, *ai, a))
-            });
+        if !fast_served {
+            sort.apply(&mut entries, &ledgers)?;
+            if let Some(scores) = &scores {
+                entries.sort_by(|(ai, a), (bi, b)| {
+                    text_index::score(scores, *bi, b).total_cmp(&text_index::score(scores, *ai, a))
+                });
+            }
+            entries = entries
+                .into_iter()
+                .skip(filter.offset)
+                .take(limit)
+                .collect();
         }
-        entries = entries
-            .into_iter()
-            .skip(filter.offset)
-            .take(limit)
-            .collect();
         let (sources, mut items): (Vec<usize>, Vec<Item>) = entries.into_iter().unzip();
         // Where each row matched a search of bodies or comments, for the plain face's
         // `matched in` lines (ledger #3803), through each row's own graph client. A title is
@@ -2299,6 +2458,7 @@ impl Endpoint for ItemsEndpoint {
                 count: rendered.len(),
                 total: Some(total),
                 offset: filter.offset,
+                cursor: next_cursor.clone(),
                 items: rendered,
                 unreadable: broken
                     .iter()
@@ -2349,7 +2509,16 @@ impl Endpoint for ItemsEndpoint {
             // build and, in a release one, wrapped into a footer that sent the reader back to
             // the start.
             let last = filter.offset.saturating_add(limit).min(total);
-            if filter.offset == 0 && last == total {
+            if fast_served {
+                // A keyset page: it says its own size and the cursor, never an offset.
+                match &next_cursor {
+                    Some(cursor) => out.push_str(&format!(
+                        "\n{} of {total} item(s) — pass cursor={cursor} for the next page\n",
+                        items.len()
+                    )),
+                    None => out.push_str(&format!("\n{} item(s), the last page\n", items.len())),
+                }
+            } else if filter.offset == 0 && last == total {
                 out.push_str(&format!("\n{total} item(s)\n"));
             } else {
                 out.push_str(&format!(
