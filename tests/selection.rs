@@ -290,6 +290,7 @@ fn exclusion_modes_preserve_default_and_isolate_cached_answers() {
     append(&kernel, "Blocked", &[]);
     append(&kernel, "Held", &[]);
     append(&kernel, "Deferred", &[]);
+    append(&kernel, "Also deferred", &[]);
     blocks(&kernel, "#1", "#2");
     sink(
         &kernel,
@@ -297,6 +298,7 @@ fn exclusion_modes_preserve_default_and_isolate_cached_answers() {
         &[("item", "#3"), ("content", "worker")],
     );
     sink(&kernel, "urn:iki:ledger:defer", &[("item", "#4")]);
+    sink(&kernel, "urn:iki:ledger:defer", &[("item", "#5")]);
     for face in ["text/plain", "application/json", "text/turtle"] {
         let default = source(&kernel, "urn:iki:ledger:next", &[("as", face)]);
         let all = source(
@@ -342,8 +344,14 @@ fn exclusion_modes_preserve_default_and_isolate_cached_answers() {
             )
         );
         if face == "text/plain" {
-            for reason in ["blocked", "claimed", "deferred"] {
-                assert!(count.contains(&format!("{reason}: 1")), "{count}");
+            for (reason, total) in [("blocked", 1), ("claimed", 1), ("deferred", 2)] {
+                assert!(count.contains(&format!("{reason}: {total}")), "{count}");
+                assert_eq!(
+                    all.lines()
+                        .filter(|line| line.contains(&format!(": {reason}")))
+                        .count(),
+                    total
+                );
             }
             assert!(!none.contains("excluded"));
         } else if face == "application/json" {
@@ -362,8 +370,21 @@ fn exclusion_modes_preserve_default_and_isolate_cached_answers() {
             assert!(none.get("excluded").is_none());
             assert!(none.get("excluded_counts").is_none());
         } else {
-            for reason in ["blocked", "claimed", "deferred"] {
-                assert!(count.contains(reason), "{count}");
+            let quads: Vec<_> = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::Turtle)
+                .for_reader(count.as_bytes())
+                .map(Result::unwrap)
+                .collect();
+            for (reason, total) in [("blocked", "1"), ("claimed", "1"), ("deferred", "2")] {
+                let node = quads
+                    .iter()
+                    .find(|q| {
+                        q.predicate.as_str() == "https://ikigai-rs.dev/ns/ledger#reason"
+                            && q.object.to_string() == format!("\"{reason}\"")
+                    })
+                    .unwrap();
+                assert!(quads.iter().any(|q| q.subject == node.subject
+                    && q.predicate.as_str() == "https://ikigai-rs.dev/ns/ledger#exclusionSize"
+                    && q.object.to_string().starts_with(&format!("\"{total}\""))));
             }
             assert!(!count.contains("_:"));
             assert!(!none.contains("_:"));
