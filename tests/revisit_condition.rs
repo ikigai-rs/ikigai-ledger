@@ -89,6 +89,20 @@ fn a_revisit_condition_triggers_when_it_holds_and_never_resumes_the_item() {
         &format!("SELECT ?c WHERE {{ GRAPH ?g {{ ?i <{NS}revisitWhen> ?c }} }}"),
     );
     assert!(stored.contains(":condition:revisit:"), "{stored}");
+    let stuck = format!(
+        "urn:iki:ledger:item:{}:condition:use:revisit:stuck",
+        number(&a)
+    );
+    match try_verb(&kernel, Verb::Exists, &stuck, &[]) {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "use");
+            assert_eq!(
+                detail,
+                "`stuck` is available for a close condition; ask about close."
+            );
+        }
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
     // Not met: not triggered, and the Exists says false.
     assert_eq!(ok(&kernel, Verb::Exists, &met(&a), &[]).trim(), "false");
     assert!(!deferred(&kernel, "triggered").contains("Waiting on a child"));
