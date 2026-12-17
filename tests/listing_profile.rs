@@ -642,3 +642,468 @@ fn keyed_selection_by_store_size() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The ordered projection (ledger #4995): a prototype of `docs/design/ordered-listing.md`.
+//
+// ```text
+// PROFILE_DIR=/tmp/proj-5k PROFILE_ITEMS=5000 PROFILE_OTHER=0,3000000 \
+//   PROFILE_COMMENTS=0 PROFILE_LINKS=0 PROFILE_EVENTS=0 \
+//   cargo test --release --test listing_profile projection -- --ignored --nocapture
+// ```
+//
+// The projection is ordinary quads in its own graph, read with exact-term lookups only (a
+// fixed subject and predicate, one `SELECT` each, no `ORDER BY`, no `FILTER`): a trie over the
+// fixed-width key's time prefix (year, month, day, hour), whose leaves are minute buckets; a
+// bucket's members are literals `rest|iri` sorted in the reader, `rest` being the key after the
+// minute (seconds and milliseconds, then the inverted canonical number). A page walks the trie
+// newest-first (default) or oldest-first (`created`) from the cursor until it is full.
+//
+// The fixture writes the projection in bulk from the data (the backfill this item does not
+// ship) and closes every third item by a direct status write (a fixture shortcut, so 50,000
+// items fill in minutes): a mixed status population. Before any timing, a full walk of every
+// set by cursor at `limit=50` must equal the current SPARQL order exactly.
+
+const PROJ: &str = "urn:iki:ledger:order:graph:default";
+const CHILD: &str = "https://ikigai-rs.dev/ns/ledger#orderChild";
+const MEMBER: &str = "https://ikigai-rs.dev/ns/ledger#orderMember";
+/// The trie's internal segments over the key's first 10 digits (YYYY MM DD hh); the leaf is
+/// the minute (2 more digits). Fan-out is at most 60 below the year.
+const SEGMENTS: [usize; 4] = [4, 2, 2, 2];
+const LEAF: usize = 12;
+
+fn set_name(sort: Option<&str>, open: bool) -> String {
+    format!(
+        "{}-{}",
+        if open { "open" } else { "all" },
+        if sort.is_some() {
+            "created"
+        } else {
+            "modified"
+        }
+    )
+}
+
+fn node_iri(set: &str, prefix: &str) -> String {
+    format!("urn:iki:ledger:order:set:{set}:node:{prefix}")
+}
+
+/// 17 digits of a canonical `xsd:dateTime` (`YYYY-MM-DDThh:mm:ss(.fff)?Z`), `None` otherwise.
+fn time_digits(t: &str) -> Option<String> {
+    let t = t.strip_suffix('Z')?;
+    let (main, frac) = t.split_once('.').unwrap_or((t, ""));
+    if main.len() != 19 || frac.len() > 3 {
+        return None;
+    }
+    let mut out: String = main.chars().filter(|c| c.is_ascii_digit()).collect();
+    if out.len() != 14 {
+        return None;
+    }
+    out.push_str(&format!("{frac:0<3}"));
+    Some(out)
+}
+
+fn invert(digits: &str) -> String {
+    digits
+        .chars()
+        .map(|c| char::from(b'9' - (c as u8 - b'0')))
+        .collect()
+}
+
+/// The fixed-width key: time (inverted for descending), inverted 18-digit number, then `|iri`.
+fn order_key(sort: Option<&str>, time: &str, number: u64, iri: &str) -> String {
+    let t = match sort {
+        None => invert(time),
+        Some(_) => time.to_string(),
+    };
+    format!("{t}{}|{iri}", invert(&format!("{number:018}")))
+}
+
+fn bindings(answer: &str, var: &str) -> Vec<String> {
+    let json: serde_json::Value = serde_json::from_str(answer).expect("SPARQL JSON");
+    json["results"]["bindings"]
+        .as_array()
+        .expect("bindings")
+        .iter()
+        .filter_map(|b| b[var]["value"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Every item with its canonical number, created (MIN) and modified (MAX), and open status.
+#[allow(clippy::type_complexity)]
+fn item_facts(kernel: &Kernel) -> Vec<(String, u64, Option<String>, Option<String>, bool)> {
+    let query = format!(
+        "SELECT ?item (MAX(STR(?number)) AS ?n) (MIN(STR(?created)) AS ?c) (MAX(STR(?modified)) AS ?m) \
+         (MAX(?status = <{NS}open>) AS ?open) WHERE {{ GRAPH <{G}> {{ {}OPTIONAL {{ ?item <{DCT}created> ?created }}\n\
+         OPTIONAL {{ ?item <{DCT}modified> ?modified }} }} }} GROUP BY ?item",
+        listed()
+    );
+    let answer = select(kernel, &query);
+    let json: serde_json::Value = serde_json::from_str(&answer).expect("SPARQL JSON");
+    json["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let s = |v: &str| b[v]["value"].as_str().map(str::to_string);
+            (
+                s("item").unwrap(),
+                s("n").unwrap().parse().unwrap(),
+                s("c"),
+                s("m"),
+                s("open").as_deref() == Some("true"),
+            )
+        })
+        .collect()
+}
+
+/// The quads that put one key in `set`: the trie edges on its path, and its bucket membership.
+fn key_quads(set: &str, key: &str) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    for len in SEGMENTS.iter().chain(std::iter::once(&(LEAF - 10))) {
+        let parent = node_iri(set, &key[..at]);
+        out.push_str(&format!(
+            "<{parent}> <{CHILD}> \"{}\" .\n",
+            &key[at..at + len]
+        ));
+        at += len;
+    }
+    out.push_str(&format!(
+        "<{}> <{MEMBER}> \"{}\" .\n",
+        node_iri(set, &key[..LEAF]),
+        &key[LEAF..]
+    ));
+    out
+}
+
+/// Close every third item (a direct status write) and write all four sets.
+fn write_projection(kernel: &Kernel) {
+    let mut close = String::new();
+    for (iri, number, ..) in item_facts(kernel) {
+        if number % 3 == 0 {
+            close.push_str(&format!("<{iri}> <{NS}status> <{NS}open> .\n"));
+        }
+    }
+    for chunk in close.lines().collect::<Vec<_>>().chunks(1_500) {
+        let del = chunk.join("\n");
+        let ins = del.replace(&format!("<{NS}open>"), &format!("<{NS}closed>"));
+        sink(
+            kernel,
+            "urn:iki:store:update",
+            &[(
+                "content",
+                &format!("DELETE DATA {{ GRAPH <{G}> {{ {del} }} }};\nINSERT DATA {{ GRAPH <{G}> {{ {ins} }} }}"),
+            )],
+        );
+    }
+    let mut quads: Vec<String> = Vec::new();
+    for (iri, number, created, modified, open) in item_facts(kernel) {
+        for sort in [None, Some("created")] {
+            let time = match sort {
+                None => modified.clone().or(created.clone()),
+                Some(_) => created.clone().or(modified.clone()),
+            };
+            let Some(time) = time.as_deref().and_then(time_digits) else {
+                continue; // a missing or malformed time: the fallback path's business
+            };
+            let key = order_key(sort, &time, number, &iri);
+            quads.push(key_quads(&set_name(sort, false), &key));
+            if open {
+                quads.push(key_quads(&set_name(sort, true), &key));
+            }
+        }
+    }
+    for chunk in quads.chunks(1_000) {
+        sink(
+            kernel,
+            "urn:iki:store:update",
+            &[(
+                "content",
+                &format!("INSERT DATA {{ GRAPH <{PROJ}> {{ {} }} }}", chunk.concat()),
+            )],
+        );
+    }
+}
+
+/// What one page read did: lookups issued and quads they returned.
+#[derive(Default, Debug)]
+struct Visits {
+    lookups: usize,
+    quads: usize,
+}
+
+fn lookup(kernel: &Kernel, subject: &str, predicate: &str, visits: &mut Visits) -> Vec<String> {
+    let answer = select(
+        kernel,
+        &format!("SELECT ?o WHERE {{ GRAPH <{PROJ}> {{ <{subject}> <{predicate}> ?o }} }}"),
+    );
+    let mut out = bindings(&answer, "o");
+    visits.lookups += 1;
+    visits.quads += out.len();
+    out.sort();
+    out
+}
+
+/// One page of `set` after `cursor` (a full key, exclusive), at most `limit` keys.
+fn projection_page(
+    kernel: &Kernel,
+    set: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    visits: &mut Visits,
+) -> Vec<String> {
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        kernel: &Kernel,
+        set: &str,
+        prefix: &str,
+        bound: Option<&str>,
+        limit: usize,
+        out: &mut Vec<String>,
+        visits: &mut Visits,
+    ) {
+        if out.len() >= limit {
+            return;
+        }
+        if prefix.len() == LEAF {
+            for rest in lookup(kernel, &node_iri(set, prefix), MEMBER, visits) {
+                let key = format!("{prefix}{rest}");
+                if bound.is_some_and(|b| key.as_str() <= b) {
+                    continue;
+                }
+                out.push(key);
+                if out.len() >= limit {
+                    return;
+                }
+            }
+            return;
+        }
+        for seg in lookup(kernel, &node_iri(set, prefix), CHILD, visits) {
+            let next = format!("{prefix}{seg}");
+            let inner = match bound {
+                Some(b) if b[..next.len()] > *next.as_str() => continue,
+                Some(b) if b[..next.len()] == *next.as_str() => Some(b),
+                _ => None,
+            };
+            walk(kernel, set, &next, inner, limit, out, visits);
+            if out.len() >= limit {
+                return;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(kernel, set, "", cursor, limit, &mut out, visits);
+    out
+}
+
+fn key_iri(key: &str) -> String {
+    key.split_once('|').unwrap().1.to_string()
+}
+
+/// The current order of `set` as ids, by SPARQL (status open when `open`).
+fn current_ids(kernel: &Kernel, sort: Option<&str>, open: bool) -> Vec<String> {
+    let mut inner = selection_part(sort, 1_000_000_000);
+    if open {
+        let filtered = format!("{}?item <{NS}status> <{NS}open> .\n", listed());
+        inner = inner.replace(&listed(), &filtered);
+    }
+    all_items(&select(
+        kernel,
+        &format!("SELECT ?item WHERE {{ GRAPH <{G}> {{ {inner} }} }}"),
+    ))
+}
+
+/// (cold median, warm median, raw cold samples) of a closure over a fresh handle each cold run.
+fn cold_warm_with(dir: &str, mut read: impl FnMut(&Kernel)) -> (f64, f64, Vec<f64>) {
+    let mut cold = Vec::new();
+    for _ in 0..5 {
+        let kernel = reopen(dir);
+        let start = Instant::now();
+        read(&kernel);
+        cold.push(ms(start.elapsed()));
+    }
+    let raw = cold.clone();
+    cold.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let kernel = reopen(dir);
+    read(&kernel);
+    let warm = median(5, || read(&kernel));
+    (cold[2], ms(warm), raw)
+}
+
+#[test]
+#[ignore = "a measurement: run by hand with --ignored --nocapture"]
+fn projection_selection_by_store_size() {
+    let dir = std::env::var("PROFILE_DIR").expect("PROFILE_DIR names the persistent store");
+    let items = param("PROFILE_ITEMS", 5000);
+    let sizes: Vec<usize> = std::env::var("PROFILE_OTHER")
+        .unwrap_or_else(|_| "0,3000000".into())
+        .split(',')
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let mut other = 0;
+    {
+        let kernel = reopen(&dir);
+        let started = Instant::now();
+        fill(&kernel, items);
+        let filled = started.elapsed();
+        write_projection(&kernel);
+        for sort in [None, Some("created")] {
+            write_keys(&kernel, sort, items);
+        }
+        println!(
+            "\nfilled {items} items in {:.1}s, projection and keys in {:.1}s",
+            filled.as_secs_f64(),
+            (started.elapsed() - filled).as_secs_f64()
+        );
+        // Equivalence: a full cursor walk of every set equals the SPARQL order.
+        for sort in [None, Some("created")] {
+            for open in [false, true] {
+                let set = set_name(sort, open);
+                let want = current_ids(&kernel, sort, open);
+                let mut got = Vec::new();
+                let mut cursor: Option<String> = None;
+                loop {
+                    let mut v = Visits::default();
+                    let page = projection_page(&kernel, &set, cursor.as_deref(), 50, &mut v);
+                    got.extend(page.iter().map(|k| key_iri(k)));
+                    if page.len() < 50 {
+                        break;
+                    }
+                    cursor = page.last().cloned();
+                }
+                assert_eq!(got.len(), want.len(), "{set}: as many rows");
+                assert!(got == want, "{set}: the same order as the SPARQL listing");
+                println!(
+                    "{set}: full walk equals the SPARQL order ({} rows)",
+                    got.len()
+                );
+            }
+        }
+    }
+    println!("\n{items} items; cold median of 5 (reopen), warm median of 5 (one handle), ms");
+    println!(
+        "{:>8} {:<44} {:>8} {:>8} {:>7} {:>6} raw cold",
+        "other", "read", "cold", "warm", "lookups", "quads"
+    );
+    for want in sizes {
+        {
+            let kernel = reopen(&dir);
+            add_other(&kernel, &mut other, want);
+        }
+        for sort in [None, Some("created")] {
+            for open in [false, true] {
+                let set = set_name(sort, open);
+                // The cursor deep into the set: the key at half the set.
+                let kernel = reopen(&dir);
+                let mut v = Visits::default();
+                let total = current_ids(&kernel, sort, open).len();
+                let deep = projection_page(&kernel, &set, None, total / 2, &mut v)
+                    .last()
+                    .cloned();
+                let last = projection_page(&kernel, &set, None, total, &mut Visits::default())
+                    .last()
+                    .cloned();
+                drop(kernel);
+                let tag = |s: &str| format!("{set} {s}");
+                let row = |name: String, (c, w, raw): (f64, f64, Vec<f64>), v: &Visits| {
+                    let raw: Vec<String> = raw.iter().map(|r| format!("{r:.1}")).collect();
+                    println!(
+                        "{want:>8} {name:<44} {c:>8.1} {w:>8.1} {:>7} {:>6} {}",
+                        v.lookups,
+                        v.quads,
+                        raw.join(",")
+                    );
+                };
+                let s = sort;
+                row(
+                    tag("current limit=1"),
+                    cold_warm_with(&dir, |k| {
+                        select(k, &current_query(s, open, 0));
+                    }),
+                    &Visits::default(),
+                );
+                row(
+                    tag("keyed limit=1"),
+                    cold_warm_with(&dir, |k| {
+                        select(k, &keyed_query(s, open, 0));
+                    }),
+                    &Visits::default(),
+                );
+                for (place, cursor) in [
+                    ("first", None),
+                    ("deep", deep.clone()),
+                    ("past-end", last.clone()),
+                ] {
+                    for limit in [1, 50] {
+                        let mut v = Visits::default();
+                        let timing = cold_warm_with(&dir, |k| {
+                            v = Visits::default();
+                            projection_page(k, &set, cursor.as_deref(), limit, &mut v);
+                        });
+                        row(
+                            tag(&format!("projection {place} limit={limit}")),
+                            timing,
+                            &v,
+                        );
+                    }
+                }
+            }
+        }
+        // An empty set.
+        let mut v = Visits::default();
+        let timing = cold_warm_with(&dir, |k| {
+            v = Visits::default();
+            projection_page(k, "empty-modified", None, 50, &mut v);
+        });
+        row_empty(want, timing, &v);
+        // Single-item edit: the ledger's own edit, then its projection maintenance.
+        let kernel = reopen(&dir);
+        let item = (items / 2).to_string();
+        let start = Instant::now();
+        sink(
+            &kernel,
+            "urn:iki:ledger:label",
+            &[("item", &item), ("content", "bench-edit")],
+        );
+        let edit = ms(start.elapsed());
+        let facts = item_facts(&kernel);
+        let (iri, number, created, modified, open) = facts
+            .iter()
+            .find(|f| f.1 == items as u64 / 2)
+            .cloned()
+            .unwrap();
+        let t = time_digits(modified.as_deref().or(created.as_deref()).unwrap()).unwrap();
+        let key = order_key(None, &t, number, &iri);
+        let mut ins = key_quads(&set_name(None, false), &key);
+        if open {
+            ins.push_str(&key_quads(&set_name(None, true), &key));
+        }
+        let quads = ins.lines().count();
+        let start = Instant::now();
+        sink(
+            &kernel,
+            "urn:iki:store:update",
+            &[(
+                "content",
+                &format!("INSERT DATA {{ GRAPH <{PROJ}> {{ {ins} }} }}"),
+            )],
+        );
+        let maintain = ms(start.elapsed());
+        println!(
+            "{want:>8} edit: ledger write {edit:.1} ms; projection insert {maintain:.1} ms, {quads} quads \
+             (plus 1 member delete per set it leaves)"
+        );
+    }
+}
+
+fn row_empty(want: usize, (c, w, raw): (f64, f64, Vec<f64>), v: &Visits) {
+    let raw: Vec<String> = raw.iter().map(|r| format!("{r:.1}")).collect();
+    println!(
+        "{want:>8} {:<44} {c:>8.1} {w:>8.1} {:>7} {:>6} {}",
+        "empty set limit=50",
+        v.lookups,
+        v.quads,
+        raw.join(",")
+    );
+}
