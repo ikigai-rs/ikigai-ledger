@@ -164,7 +164,7 @@ fn scheduled_job_holds_next_until_its_principal_acknowledges() {
     append(&kernel, "Check the release", &[]);
     let declared = declare(&kernel, JOB_RAN);
     assert!(declared.starts_with("declared a ready condition on #1 with 1 requirement"));
-    assert!(declared.ends_with("next on a host older than 0.27.7 can offer this item without checking its ready condition\n"));
+    assert!(declared.ends_with("a host without ready-condition support can offer or claim this item without checking its ready condition\n"));
     let next = source(&kernel, NEXT, &[]);
     assert_eq!(next, format!("nothing is ready (1 open item excluded)\npolicy: priority-recency\n  not #1: waiting on its ready condition: release job has run: {JOB} has not acknowledged\n"));
     let excluded = &json(&kernel, NEXT)["excluded"][0];
@@ -217,7 +217,7 @@ fn scheduled_job_holds_next_until_its_principal_acknowledges() {
 }
 
 #[test]
-fn a_blocks_edge_and_ready_condition_are_independent_and_listing_and_claim_are_unchanged() {
+fn a_blocks_edge_and_ready_condition_are_independent_and_claim_is_guarded() {
     let kernel = host();
     append(&kernel, "Check the release", &[]);
     append(&kernel, "Publish the release", &[]);
@@ -230,12 +230,18 @@ fn a_blocks_edge_and_ready_condition_are_independent_and_listing_and_claim_are_u
         source(&kernel, "urn:iki:ledger:items", &[("without", "blocked")])
             .contains("Check the release")
     );
-    let claim = sink(
+    let claim = try_verb(
         &kernel,
+        Verb::Sink,
         "urn:iki:ledger:claim",
         &[("item", "1"), ("content", "dispatcher")],
     );
-    assert!(claim.contains("claimed"), "{claim}");
+    match claim {
+        Err(Error::Conflict(message)) => {
+            assert!(message.contains("Release job has run"), "{message}")
+        }
+        other => panic!("expected a ready condition refusal: {other:?}"),
+    }
 }
 
 #[test]
@@ -407,4 +413,172 @@ fn closing_an_item_does_not_consult_its_unmet_ready_condition() {
     ready(&kernel, 0);
     close(&kernel, "1", "");
     assert_eq!(json(&kernel, NEXT)["excluded"], serde_json::json!([]));
+}
+
+#[test]
+fn ready_claims_use_the_published_grants_and_record_early_starts() {
+    let kernel = host();
+    append(&kernel, "Check the release", &[]);
+    declare(&kernel, JOB_RAN);
+    let worker = Capability::scoped([
+        "urn:cap:ledger:claim:default".to_string(),
+        graph_read("default"),
+        graph_write("default"),
+    ])
+    .with_principal("urn:example:worker")
+    .unwrap();
+    let first = try_as(
+        &kernel,
+        &worker,
+        Verb::Sink,
+        "urn:iki:ledger:default:claim",
+        &[("item", "1"), ("content", "worker")],
+    );
+    assert!(
+        matches!(first, Err(Error::Conflict(ref detail)) if detail.contains("Release job has run") && detail.contains("early=true")),
+        "{first:?}"
+    );
+    let early = try_as(
+        &kernel,
+        &worker,
+        Verb::Sink,
+        "urn:iki:ledger:claim",
+        &[
+            ("item", "1"),
+            ("content", "worker"),
+            ("early", "true"),
+            ("lease", "1h"),
+        ],
+    )
+    .unwrap();
+    assert!(early.contains("claimed"), "{early}");
+    let event = select(&kernel, "SELECT ?e WHERE { GRAPH <urn:iki:ledger:graph:default> { ?e a <https://ikigai-rs.dev/ns/ledger#ClaimEvent> ; <https://ikigai-rs.dev/ns/ledger#claimedEarly> true . } }");
+    assert!(event.contains(":claim:"), "{event}");
+    let history = source(&kernel, "urn:iki:ledger:item:1:history", &[]);
+    assert!(
+        history.contains("started early, bypassing the ready condition"),
+        "{history}"
+    );
+    let history_json = source(
+        &kernel,
+        "urn:iki:ledger:item:1:history",
+        &[("as", "application/json")],
+    );
+    let history_json: Value = serde_json::from_str(&history_json).unwrap();
+    assert!(
+        history_json["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["claimed_early"] == true),
+        "{history_json}"
+    );
+    for args in [
+        vec![
+            ("item", "1"),
+            ("content", "worker"),
+            ("renew", "true"),
+            ("lease", "1h"),
+        ],
+        vec![("item", "1"), ("content", "worker"), ("lease", "1h")],
+    ] {
+        let renewed = try_as(&kernel, &worker, Verb::Sink, "urn:iki:ledger:claim", &args).unwrap();
+        assert!(
+            renewed.contains("renewed") || renewed.contains("claimed"),
+            "{renewed}"
+        );
+    }
+}
+
+#[test]
+fn claim_succeeds_once_the_ready_condition_is_met_and_without_a_condition() {
+    let kernel = host();
+    append(&kernel, "Check the release", &[]);
+    append(&kernel, "Ordinary item", &[]);
+    declare(&kernel, JOB_RAN);
+    let refused = try_verb(
+        &kernel,
+        Verb::Sink,
+        "urn:iki:ledger:claim",
+        &[("item", "1"), ("content", "worker")],
+    );
+    assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+    try_as(
+        &kernel,
+        &job(),
+        Verb::Sink,
+        ACK,
+        &[
+            ("item", "1"),
+            ("when", "ready"),
+            ("requirement", "1"),
+            ("evidence", RUN),
+        ],
+    )
+    .unwrap();
+    let worker = Capability::scoped([
+        "urn:cap:ledger:claim:default".to_string(),
+        graph_read("default"),
+        graph_write("default"),
+    ]);
+    for item in ["1", "2"] {
+        let answer = try_as(
+            &kernel,
+            &worker,
+            Verb::Sink,
+            "urn:iki:ledger:default:claim",
+            &[("item", item), ("content", "worker")],
+        )
+        .unwrap();
+        assert!(answer.contains("claimed"), "{answer}");
+    }
+}
+
+#[test]
+fn ready_and_revisit_conditions_are_independent_after_the_merge() {
+    let kernel = host();
+    append(&kernel, "Review release", &[]);
+    append(&kernel, "Evidence task", &[]);
+    link(&kernel, "2", "1", "parent");
+    declare(&kernel, JOB_RAN);
+    sink(&kernel, "urn:iki:ledger:defer", &[("item", "1")]);
+    let revisit = r#"@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+[] a ledger:Condition ; ledger:requires [ rdfs:label "task closed" ; ledger:partyLink ledger:parent ] ."#;
+    sink(
+        &kernel,
+        CONDITION,
+        &[("when", "revisit"), ("content", revisit)],
+    );
+    assert_eq!(ok(&kernel, Verb::Exists, MET, &[]), "false\n");
+    assert_eq!(
+        ok(
+            &kernel,
+            Verb::Exists,
+            "urn:iki:ledger:item:1:condition:use:revisit:met",
+            &[]
+        ),
+        "false\n"
+    );
+    close(&kernel, "2", "");
+    assert_eq!(
+        ok(
+            &kernel,
+            Verb::Exists,
+            "urn:iki:ledger:item:1:condition:use:revisit:met",
+            &[]
+        ),
+        "true\n"
+    );
+    assert_eq!(ok(&kernel, Verb::Exists, MET, &[]), "false\n");
+    delete(&kernel, CONDITION, &[("when", "ready")]);
+    assert_eq!(
+        ok(
+            &kernel,
+            Verb::Exists,
+            "urn:iki:ledger:item:1:condition:use:revisit:met",
+            &[]
+        ),
+        "true\n"
+    );
 }

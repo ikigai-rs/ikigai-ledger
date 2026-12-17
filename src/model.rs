@@ -53,6 +53,12 @@ pub struct Filter {
     pub holder: Holder,
     /// Whether deferred items are included.
     pub deferred: Deferred,
+    /// The caller's calendar date for [`Deferred::Due`], `YYYY-MM-DD`, never a clock.
+    pub as_of: Option<String>,
+    /// For [`Deferred::Triggered`] and [`Deferred::Uncheckable`]: the items whose revisit
+    /// condition the endpoint found met, or found it could not check, as validated `<iri>`
+    /// terms separated by spaces (ledger #4935). Set by the endpoint, never by a caller.
+    pub(crate) revisit_items: Option<String>,
     /// A case-insensitive substring of the title, or of the fields `search.fields` names.
     /// ONE substring, spaces and all: `search.words` is the several-words form.
     pub text: Option<String>,
@@ -251,6 +257,15 @@ pub enum Deferred {
     Exclude,
     /// Deferred only, so "what did I put off" is answerable.
     Only,
+    /// Deferred, with one valid `revisitBy` on or before [`Filter::as_of`] (ledger #4916).
+    Due,
+    /// Deferred, with no `revisitBy` at all: never due, listed apart.
+    Undated,
+    /// Deferred, with a `revisitBy` that is not exactly one valid date, or a revisit condition
+    /// that cannot be checked: reported, never due nor triggered (ledger #4935).
+    Uncheckable,
+    /// Deferred, with a revisit condition (`ledger:revisitWhen`) that holds now (ledger #4935).
+    Triggered,
 }
 
 /// One item, as the store holds it.
@@ -1171,6 +1186,12 @@ pub(crate) fn validate_since(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// The lexical form of a REAL calendar date, `YYYY-MM-DD` (ledger #4916): month 01 to 12, a day
+/// that month has, and 29 February only in a leap year (divisible by 4, and not by 100 unless by
+/// 400). A stored `"2026-02-30"^^xsd:date` or `"2026-13-01"` is uncheckable, never due: the
+/// store keeps an ill-formed literal as written, so its datatype alone does not say it is valid.
+const REVISIT_CALENDAR_DATE: &str = "^([0-9]{4}-((0[13578]|1[02])-(0[1-9]|[12][0-9]|3[01])|(0[469]|11)-(0[1-9]|[12][0-9]|30)|02-(0[1-9]|1[0-9]|2[0-8]))|([0-9]{2}([02468][48]|[13579][26]|[2468]0)|([02468][048]|[13579][26])00)-02-29)$";
+
 /// The WHERE-clause fragment a [`Filter`] becomes.
 ///
 /// # ⚠ Why these values are still built as terms and not passed as `bindings=`
@@ -1333,6 +1354,53 @@ fn filter_clauses(filter: &Filter) -> Result<String> {
             v::DEFERRED
         )),
         Deferred::Only => clauses.push_str(&format!("?item <{}> true .\n", v::DEFERRED)),
+        Deferred::Due => {
+            // Exactly one value, a real calendar date typed xsd:date, on or before the caller's date. The
+            // lexical forms compare as strings (see `ledger:raised` on why not as dates).
+            let as_of = filter.as_of.as_deref().unwrap_or_default();
+            clauses.push_str(&format!(
+                "?item <{deferred}> true . ?item <{by}> ?revisitDue .\n\
+                 FILTER(DATATYPE(?revisitDue) = <{date}> && REGEX(STR(?revisitDue), \"{REVISIT_CALENDAR_DATE}\") && STR(?revisitDue) <= {as_of})\n\
+                 FILTER NOT EXISTS {{ ?item <{by}> ?revisitOther . FILTER(?revisitOther != ?revisitDue) }}\n",
+                deferred = v::DEFERRED,
+                by = v::REVISIT_BY,
+                date = v::ext::XSD_DATE,
+                as_of = literal(as_of),
+            ));
+        }
+        Deferred::Undated => clauses.push_str(&format!(
+            "?item <{}> true .\nFILTER NOT EXISTS {{ ?item <{}> ?revisitAny }}\n",
+            v::DEFERRED,
+            v::REVISIT_BY
+        )),
+        // Uncheckable is either half (ledger #4935): a date that is not exactly one valid date,
+        // or a revisit condition the endpoint could not check, listed in `revisit_items`. One
+        // FILTER on `?item`, so an item both halves name is one row, not two.
+        Deferred::Uncheckable => clauses.push_str(&format!(
+            "?item <{deferred}> true .\n\
+             FILTER(EXISTS {{ ?item <{by}> ?revisitBad . \
+             FILTER(EXISTS {{ ?item <{by}> ?revisitOther . FILTER(?revisitOther != ?revisitBad) }} \
+             || DATATYPE(?revisitBad) != <{date}> \
+             || !REGEX(STR(?revisitBad), \"{REVISIT_CALENDAR_DATE}\")) }} \
+             || ?item IN ({listed}))\n",
+            deferred = v::DEFERRED,
+            by = v::REVISIT_BY,
+            date = v::ext::XSD_DATE,
+            listed = filter
+                .revisit_items
+                .as_deref()
+                .unwrap_or_default()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(", "),
+        )),
+        // The items whose revisit condition the endpoint found met (ledger #4935): the
+        // condition is evaluated on read, item by item, never in this query.
+        Deferred::Triggered => clauses.push_str(&format!(
+            "?item <{}> true .\nVALUES ?item {{ {} }}\n",
+            v::DEFERRED,
+            filter.revisit_items.as_deref().unwrap_or_default()
+        )),
     }
     if filter.is_title_text() {
         if let Some(text) = &filter.text {

@@ -264,9 +264,10 @@ called `default`. The capability column names the grant for **that** ledger.
 | `…:{ledger}:sessions` | Source | every session summary in the ledger, newest first, paged; item ids only | `summaries:{ledger}` or `read:{ledger}` |
 | `…:{ledger}:sessions` | Sink | `plan` or `move` the summaries an earlier version left in the ledger graph into the session graph | `write:{ledger}` |
 | `…:{ledger}:item:{id}:history` | Source | every event on the item, in commit order, with what each edit changed | `read:{ledger}` |
-| `…:{ledger}:item:{id}:condition` | Source · Sink · Delete | the item's close and ready conditions: what each requirement and party still lacks / declare or remove one (`when=close` or `when=ready`, Turtle to declare) | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
-| `…:{ledger}:item:{id}:condition:use:{use}:met` | Exists | whether the named close or ready condition holds now | `read:{ledger}` |
+| `…:{ledger}:item:{id}:condition` | Source · Sink · Delete | the item's close, ready and revisit conditions / declare or remove one (`when=close`, `ready`, or `revisit`, Turtle to declare) | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
+| `…:{ledger}:item:{id}:condition:use:{use}:met` | Exists | whether the named close, ready or revisit condition holds now; an uncheckable revisit condition is refused | `read:{ledger}` |
 | `…:{ledger}:acknowledgment` | Sink | a principal party's part of a condition, or its withdrawal | `comment:{ledger}` or `write:{ledger}`, with a principal the requirement lists |
+| `…:{ledger}:item:{id}:revisit` | Source · Sink · Delete | whether deferred, its revisit date or `no date`, and its revisit condition's signal / replace the date (`content=YYYY-MM-DD`) / remove it | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
 | `urn:iki:ledger:evidence-kind:name:{name}` | Source · Exists | an evidence kind this host registers: its label and IRI pattern | any `read:*` |
 | `…:{ledger}:history` | Sink | an import principal's past claim, release, edit and status events for one item; history only | `write:{ledger}`, and enrolled as `ledger:Importer` |
 | `urn:iki:ledger:ledgers` | Source | which ledgers exist | any `read:*` |
@@ -405,8 +406,11 @@ matches unfiltered `next` before ranking and limiting. An item can also have a `
 which keeps its own reason. A cycle through either kind of dependency is named instead of
 returning an empty ready set. `items without=blocked` is unchanged: an unmet ready
 condition does not remove an item from that listing.
-**A direct `claim item=…` can still claim an item held by a ready condition.** The condition
-governs offers from `next`, not claims or closes.
+A first `claim item=…` also checks the ready condition and refuses with `Conflict` when it is
+unmet, naming what is missing. A holder can renew an existing claim even if readiness later
+changes. To start early on purpose, send `early=true` with the same claim grant; the claim event
+records `ledger:claimedEarly true`, shown in the item's history as an early start. All other claim rules still apply. Closing the item does not
+check its ready condition.
 
 **Wait for one item to close.** If #1 deploys a release and #2 publishes it, use a
 `blocks` link. Closing #2 releases #1, without requiring any particular reason or evidence.
@@ -484,8 +488,8 @@ or the ready requirement's IRI. The acknowledgment's maker can withdraw it using
 `withdraw=<acknowledgment IRI>`, which holds the item again if nothing else meets the
 requirement.
 
-**Upgrade every host serving `next` for the ledger before declaring its first ready
-condition.** A host older than 0.27.7 ignores `ledger:readyWhen` and can offer the item.
+**Upgrade every host serving `next` or accepting claims for the ledger before declaring its first ready
+condition.** A host without ready-condition support ignores `ledger:readyWhen` and can offer or claim the item.
 The declaring write repeats that warning. Existing stores need no migration.
 
 ## Ledgers: a name, not a tag and not an argument

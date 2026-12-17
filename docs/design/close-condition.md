@@ -1,6 +1,6 @@
 # Design: a declared condition, for close and for readiness
 
-Status: **approved; steps 1 and 2 built** (ledger #4825 in 0.27.6 and ledger #4826 in 0.27.7).
+Status: **approved; step 1 built, step 2 in review** (ledger #4825 and ledger #4826).
 The spike was ledger #4754. Brian approved the spike on 2026-12-06 as a design note only, asked that it design the condition
 language once, for the readiness condition ("hold until a condition holds") too, and then
 approved the build. Step 1, the close condition in one ledger, is built as the Recommendation
@@ -74,7 +74,7 @@ The same condition answers both questions the ledger has been asked:
 | use | item edge | checked by | when it does not hold |
 | --- | --- | --- | --- |
 | close condition | `ledger:closeWhen` | `close` with `reason=done`, inside the close's update | `Conflict`, naming what is missing; a dispatcher may override with a reason unless the condition forbids it |
-| ready condition | `ledger:readyWhen` | `next`, over every open item, and the inventory's ready count | the item is not offered: `not #12: waiting on its ready condition: …` |
+| ready condition | `ledger:readyWhen` | `next`, the inventory's ready count, and the first `claim` | the item is not offered or claimed: `not #12: waiting on its ready condition: …` |
 
 One language serves both because both ask the same question of the same data: "has every party
 done its part, with this evidence?" They differ only in which verb reads the answer. A ready
@@ -529,7 +529,11 @@ the evaluation on every page:
 
 JSON names it `why: "ready-condition"`, with the first missing row. Only items that carry a
 ready condition are checked, in one query over all of them (the template with `?item` unbound),
-not one query per item.
+not one query per item. A first claim or takeover checks only its own item's ready condition
+inside its update. It refuses an unmet condition with `Conflict` and names what is missing.
+The existing holder can renew even after readiness changes. Any caller with the claim grant may
+send `early=true` to skip this check; the claim event records `ledger:claimedEarly true`. The
+override does not bypass any other claim rule.
 
 - **It composes with `blocks`.** `blocks` stays the edge for "this cannot start until that is
   closed". A ready condition is for what `blocks` cannot say: evidence of a kind, a principal's
@@ -742,8 +746,7 @@ Build it, in three steps, each its own item and pull request:
   register. The default here is offered, as the policies are registered by `space_with_policies`.
 - **The version.** Decided by ledger #4825: a patch, 0.27.6. Reading one had been a minor,
   because the reserved name can make an existing store refuse to start. Reading two: everything else in the note is additive, so a
-  patch would do; but under 0.x a minor moves every consumer's pin, and a patch does not. Not
-  decided here.
+  patch would do without requiring consumers to move their 0.x pins. Ledger #4825 took that path.
 - **Where the declaration's rules live.** They exist twice: as `ledger:ConditionShape` and
   again in Rust, held together by an agreement test. The alternative is one check, through the
   SHACL validator in the process, that refuses the declaration when the shape cannot be loaded.

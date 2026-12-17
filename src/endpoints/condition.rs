@@ -44,38 +44,60 @@ impl std::ops::Deref for Checking {
 /// The release that first checks a close condition: a host older than it closes over one.
 pub(super) const FIRST_CHECKING_RELEASE: &str = "0.27.6";
 
-const FIRST_READY_RELEASE: &str = "0.27.7";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum When {
+/// Which condition of an item: close, ready, or revisit. All use the same condition language;
+/// a revisit condition signals that a deferred item should be looked at again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Use {
     Close,
+    Revisit,
     Ready,
 }
 
-impl When {
-    fn name(self) -> &'static str {
+impl Use {
+    /// The item's predicate to the condition.
+    pub(super) fn predicate(self) -> &'static str {
         match self {
-            Self::Close => "close",
-            Self::Ready => "ready",
+            Use::Close => v::CLOSE_WHEN,
+            Use::Revisit => v::REVISIT_WHEN,
+            Use::Ready => v::READY_WHEN,
         }
     }
 
-    fn edge(self) -> &'static str {
+    /// The word in the condition's IRI and in `when=`.
+    pub(super) fn word(self) -> &'static str {
         match self {
-            Self::Close => v::CLOSE_WHEN,
-            Self::Ready => v::READY_WHEN,
+            Use::Close => "close",
+            Use::Revisit => "revisit",
+            Use::Ready => "ready",
+        }
+    }
+
+    /// A published query, written for the close condition, made about this use: the item's
+    /// `closeWhen` becomes the selected condition predicate, and nothing else changes.
+    pub(super) fn swap(self, text: &str) -> String {
+        match self {
+            Use::Close => text.to_string(),
+            Use::Ready => text
+                .replace("ledger:closeWhen", "ledger:readyWhen")
+                .replace(v::CLOSE_WHEN, v::READY_WHEN),
+            Use::Revisit => text
+                .replace("ledger:closeWhen", "ledger:revisitWhen")
+                .replace(v::CLOSE_WHEN, v::REVISIT_WHEN),
         }
     }
 }
 
-fn parse_when(inv: &Invocation<'_>) -> Result<When> {
+/// `when=`: `close` (the default), `ready`, or `revisit`.
+fn parse_when(inv: &Invocation<'_>) -> Result<Use> {
     match inv.optional_str("when")?.map(str::trim) {
-        None | Some("") | Some("close") => Ok(When::Close),
-        Some("ready") => Ok(When::Ready),
+        None | Some("") | Some("close") => Ok(Use::Close),
+        Some("revisit") => Ok(Use::Revisit),
+        Some("ready") => Ok(Use::Ready),
         Some(other) => Err(Error::InvalidArgument {
             name: "when".to_string(),
             detail: format!(
-                "`{other}` is not a condition's use; send when=close or when=ready. Nothing was written."
+                "`{other}` is not a condition's use; send when=close, when=ready or when=revisit. Nothing \
+                 was written."
             ),
         }),
     }
@@ -83,9 +105,9 @@ fn parse_when(inv: &Invocation<'_>) -> Result<When> {
 
 fn when_arg() -> ArgSpec {
     ArgSpec::new("when")
-        .summary("Which condition: `close` (the default) or `ready`.")
+        .summary("Which condition: `close` (the default), `ready`, or `revisit`.")
         .class(v::ext::XSD_STRING)
-        .one_of(["close", "ready"])
+        .one_of(["close", "revisit", "ready"])
         .default_value("close")
         .optional()
 }
@@ -113,7 +135,12 @@ pub(super) struct StoredRequirement {
     pub(super) min: u64,
 }
 
-async fn load_for(client: &StoreClient<'_, '_>, item: &str, when: When) -> Result<Option<Stored>> {
+/// `item`'s condition of this use, or `None`.
+pub(super) async fn load_use(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    when: Use,
+) -> Result<Option<Stored>> {
     let rows = client
         .select(&format!(
             "SELECT ?c ?over ?r ?label ?link ?plabel ?principal ?kind ?min WHERE {{ {} }}",
@@ -123,7 +150,7 @@ async fn load_for(client: &StoreClient<'_, '_>, item: &str, when: When) -> Resul
                    OPTIONAL {{ ?r <{label}> ?label }} OPTIONAL {{ ?r <{link}> ?link }} \
                    OPTIONAL {{ ?r <{plabel}> ?plabel }} OPTIONAL {{ ?r <{principal}> ?principal }} \
                    OPTIONAL {{ ?r <{kind}> ?kind }} OPTIONAL {{ ?r <{min}> ?min }} }}",
-                close_when = when.edge(),
+                close_when = when.predicate(),
                 over = v::OVERRIDABLE,
                 requires = v::REQUIRES,
                 label = v::ext::LABEL,
@@ -141,7 +168,7 @@ async fn load_for(client: &StoreClient<'_, '_>, item: &str, when: When) -> Resul
     let value = |row: &sparql::Row, name: &str| row.get(name).map(|b| b.value.clone());
     let mut stored = Stored {
         iri: value(first, "c").unwrap_or_default(),
-        overridable: when == When::Close,
+        overridable: when == Use::Close,
         requirements: Vec::new(),
     };
     for row in &rows {
@@ -216,8 +243,17 @@ const LIST_ATTEMPTS: usize = 4;
 
 /// The lists the missing query names for `item`, read through the published `lists.rq`.
 pub(super) async fn lists(client: &StoreClient<'_, '_>, item: &str) -> Result<cond::Lists> {
+    lists_use(client, item, Use::Close).await
+}
+
+/// [`lists`] for the condition of this use.
+pub(super) async fn lists_use(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    when: Use,
+) -> Result<cond::Lists> {
     let rows = client
-        .select(&cond::lists_query(&client.ledger().graph(), item)?)
+        .select(&when.swap(&cond::lists_query(&client.ledger().graph(), item)?))
         .await?;
     let mut lists = cond::Lists::default();
     for row in &rows {
@@ -228,12 +264,12 @@ pub(super) async fn lists(client: &StoreClient<'_, '_>, item: &str) -> Result<co
     Ok(lists)
 }
 
-async fn removal_lists(
-    client: &StoreClient<'_, '_>,
-    item: &str,
-    when: When,
-) -> Result<cond::Lists> {
-    if when == When::Close {
+async fn load_for(client: &StoreClient<'_, '_>, item: &str, when: Use) -> Result<Option<Stored>> {
+    load_use(client, item, when).await
+}
+
+async fn removal_lists(client: &StoreClient<'_, '_>, item: &str, when: Use) -> Result<cond::Lists> {
+    if when == Use::Close {
         return lists(client, item).await;
     }
     let mut lists = cond::Lists::default();
@@ -325,10 +361,25 @@ pub(super) async fn missing(
     item: &str,
     kinds: &Checking,
 ) -> Result<std::result::Result<Vec<Missing>, TooMany>> {
+    missing_use(client, item, kinds, Use::Close).await
+}
+
+/// [`missing`] for the condition of this use.
+pub(super) async fn missing_use(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    kinds: &Checking,
+    when: Use,
+) -> Result<std::result::Result<Vec<Missing>, TooMany>> {
     let mut out = Vec::new();
     for _ in 0..LIST_ATTEMPTS {
-        let lists = lists(client, item).await?;
-        let text = cond::missing_query(&client.ledger().graph(), item, kinds, &lists)?;
+        let lists = lists_use(client, item, when).await?;
+        let text = when.swap(&cond::missing_query(
+            &client.ledger().graph(),
+            item,
+            kinds,
+            &lists,
+        )?);
         if text.len() > kinds.query_bytes {
             return Ok(Err(TooMany {
                 linked: lists.linked(),
@@ -360,9 +411,9 @@ async fn missing_for(
     client: &StoreClient<'_, '_>,
     item: &str,
     kinds: &Checking,
-    when: When,
+    when: Use,
 ) -> Result<std::result::Result<Vec<Missing>, TooMany>> {
-    if when == When::Close {
+    if when == Use::Close {
         return missing(client, item, kinds).await;
     }
     let rows = client
@@ -405,10 +456,10 @@ pub(super) struct Party {
 async fn item_parties(
     client: &StoreClient<'_, '_>,
     item: &str,
-    when: When,
+    when: Use,
 ) -> Result<BTreeMap<String, Vec<Party>>> {
     let rows = client
-        .select(&format!(
+        .select(&when.swap(&format!(
             "PREFIX ledger: <{ns}> SELECT DISTINCT ?req ?party ?number ?title ?reason ?away ?close WHERE {{ {} }}",
             client.in_graph(&format!(
                 "<{item}> <{edge}> ?c . ?c ledger:requires ?req . \
@@ -434,10 +485,10 @@ async fn item_parties(
                         ledger:linkTarget ?party }} \
                    BIND(true AS ?away) }}",
                 title = v::ext::TITLE,
-                edge = when.edge(),
+                edge = when.predicate(),
             )),
             ns = v::LEDGER_NS,
-        ))
+        )))
         .await?;
     let ledger = client.ledger();
     let mut by: BTreeMap<String, Vec<Party>> = BTreeMap::new();
@@ -495,20 +546,20 @@ async fn item_parties(
 async fn acknowledgments(
     client: &StoreClient<'_, '_>,
     item: &str,
-    when: When,
+    when: Use,
 ) -> Result<BTreeMap<(String, String), (Vec<String>, String)>> {
     let rows = client
-        .select(&format!(
+        .select(&when.swap(&format!(
             "PREFIX ledger: <{ns}> SELECT ?req ?who ?ack ?at WHERE {{ {} }} ORDER BY ?at ?ack",
             client.in_graph(&format!(
                 "<{item}> <{edge}> ?c . ?c ledger:requires ?req . \
                  ?ack a ledger:Acknowledgment ; ledger:acknowledges ?req ; ledger:committer ?who . \
                  OPTIONAL {{ ?ack ledger:committedAt ?at }} \
                  FILTER NOT EXISTS {{ ?w ledger:withdraws ?ack ; ledger:committer ?who }}",
-                edge = when.edge(),
+                edge = when.predicate(),
             )),
             ns = v::LEDGER_NS,
-        ))
+        )))
         .await?;
     let mut by: BTreeMap<(String, String), (Vec<String>, String)> = BTreeMap::new();
     for row in &rows {
@@ -595,19 +646,49 @@ pub(super) async fn report(
     item: &str,
     kinds: &Checking,
 ) -> Result<Option<Report>> {
-    report_for(client, item, kinds, When::Close).await
+    report_for(client, item, kinds, Use::Close).await
+}
+
+pub(super) async fn report_use(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    kinds: &Checking,
+    when: Use,
+) -> Result<Option<Report>> {
+    if when != Use::Revisit {
+        return report_for(client, item, kinds, when).await;
+    }
+    let Some(stored) = load_use(client, item, when).await? else {
+        return Ok(None);
+    };
+    build_report(client, item, kinds, when, stored).await
 }
 
 pub(super) async fn report_for(
     client: &StoreClient<'_, '_>,
     item: &str,
     kinds: &Checking,
-    when: When,
+    when: Use,
 ) -> Result<Option<Report>> {
     let Some(stored) = load_for(client, item, when).await? else {
         return Ok(None);
     };
-    let rows = match missing_for(client, item, kinds, when).await? {
+    build_report(client, item, kinds, when, stored).await
+}
+
+async fn build_report(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    kinds: &Checking,
+    when: Use,
+    stored: Stored,
+) -> Result<Option<Report>> {
+    let result = if when == Use::Revisit {
+        missing_use(client, item, kinds, when).await?
+    } else {
+        missing_for(client, item, kinds, when).await?
+    };
+    let rows = match result {
         Ok(rows) => rows,
         Err(too_many) => {
             return Ok(Some(Report {
@@ -853,10 +934,10 @@ fn plain_face(
     let mut text = format!(
         "{short}: {} {}\n",
         close
-            .map(|r| summary(r, When::Close))
+            .map(|r| summary(r, Use::Close))
             .unwrap_or_else(|| "no close condition.".to_string()),
         ready
-            .map(|r| summary(r, When::Ready))
+            .map(|r| summary(r, Use::Ready))
             .unwrap_or_else(|| "No ready condition.".to_string()),
     );
     for (report, heading) in [
@@ -874,7 +955,7 @@ fn plain_face(
     text
 }
 
-fn summary(report: &Report, when: When) -> String {
+fn summary(report: &Report, when: Use) -> String {
     let total = report.stored.requirements.len();
     let met = report
         .stored
@@ -882,11 +963,7 @@ fn summary(report: &Report, when: When) -> String {
         .iter()
         .filter(|req| report.requirement_met(req))
         .count();
-    let use_name = if when == When::Close {
-        "close"
-    } else {
-        "Ready"
-    };
+    let use_name = if when == Use::Close { "close" } else { "Ready" };
     format!(
         "{use_name} condition {}; {met} of {total} {} met.{}",
         if report.met() { "met" } else { "not met" },
@@ -895,7 +972,7 @@ fn summary(report: &Report, when: When) -> String {
         } else {
             "requirements"
         },
-        if when == When::Close && !report.stored.overridable {
+        if when == Use::Close && !report.stored.overridable {
             " It does not allow an override."
         } else {
             ""
@@ -928,7 +1005,7 @@ fn json_face(
     close: Option<&Report>,
     ready: Option<&Report>,
 ) -> serde_json::Value {
-    let component = |report: &Report, when: When| {
+    let component = |report: &Report, when: Use| {
         let mut value = serde_json::json!({
             "iri": report.stored.iri,
             "met": report.met(),
@@ -950,7 +1027,7 @@ fn json_face(
                 })).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         });
-        if when == When::Close {
+        if when == Use::Close {
             value["overridable"] = serde_json::Value::Bool(report.stored.overridable);
         }
         value
@@ -959,24 +1036,24 @@ fn json_face(
         "schema": json::SCHEMA,
         "ledger": ledger.name(),
         "item": json::item_ref(ledger, item.number, &item.iri),
-        "close": close.map(|r| component(r, When::Close)),
-        "ready": ready.map(|r| component(r, When::Ready)),
+        "close": close.map(|r| component(r, Use::Close)),
+        "ready": ready.map(|r| component(r, Use::Ready)),
     })
 }
 
-pub(super) fn condition_triples(graph: &mut Graph, item: &Item, report: &Report, when: When) {
+pub(super) fn condition_triples(graph: &mut Graph, item: &Item, report: &Report, when: Use) {
     let c = named(&report.stored.iri);
     let t =
         |s: &oxrdf::NamedNode, p: &str, o: oxrdf::Term| oxrdf::Triple::new(s.clone(), named(p), o);
     graph.insert(&t(&c, v::ext::TYPE, named(v::CONDITION_CLASS).into()));
-    if when == When::Close {
+    if when == Use::Close {
         graph.insert(&t(
             &c,
             v::OVERRIDABLE,
             oxrdf::Literal::from(report.stored.overridable).into(),
         ));
     } else {
-        graph.insert(&t(&named(&item.iri), when.edge(), c.clone().into()));
+        graph.insert(&t(&named(&item.iri), when.predicate(), c.clone().into()));
     }
     for req in &report.stored.requirements {
         let r = named(&req.iri);
@@ -1036,7 +1113,7 @@ pub(super) fn detail_line(
     ledger: &Ledger,
     item: &Item,
     report: &Report,
-    when: When,
+    when: Use,
     kinds: &[EvidenceKind],
 ) -> String {
     if let Some(too_many) = &report.too_many {
@@ -1049,8 +1126,8 @@ pub(super) fn detail_line(
         .iter()
         .filter(|req| report.requirement_met(req))
         .count();
-    let use_name = when.name();
-    let why = if when == When::Ready && !report.met() {
+    let use_name = when.word();
+    let why = if when == Use::Ready && !report.met() {
         format!(
             "; waiting on {}",
             missing_sentences(report, kinds)
@@ -1074,6 +1151,137 @@ pub(super) fn detail_line(
     )
 }
 
+// ------------------------------------------------------------------- revisit
+
+/// A revisit condition's signal (ledger #4935): met, not met, or cannot be checked, with why.
+/// Failure is never reported as met or not met.
+#[derive(Clone, Debug)]
+pub(crate) enum Signal {
+    Met(usize),
+    NotMet(String),
+    Uncheckable(String),
+}
+
+impl Signal {
+    /// The words of the item's detail and of the revisit resource.
+    pub(crate) fn words(&self) -> String {
+        match self {
+            Signal::Met(_) => "met".to_string(),
+            Signal::NotMet(_) => "not met".to_string(),
+            Signal::Uncheckable(why) => format!("cannot be checked, because {why}"),
+        }
+    }
+
+    /// The JSON faces' object.
+    pub(crate) fn json(&self) -> serde_json::Value {
+        match self {
+            Signal::Met(_) => serde_json::json!({ "signal": "met" }),
+            Signal::NotMet(_) => serde_json::json!({ "signal": "not-met" }),
+            Signal::Uncheckable(why) => {
+                serde_json::json!({ "signal": "cannot-check", "reason": why })
+            }
+        }
+    }
+}
+
+/// The variants a revisit condition takes in this release: the close condition's item-party
+/// requirement. A principal party acknowledges through the acknowledgment resource, which
+/// answers to the close condition only, so a revisit requirement naming principals could never
+/// hold: refused, so it is never stored.
+fn revisit_variants(declaration: &cond::Declaration) -> std::result::Result<(), String> {
+    for (index, req) in declaration.requirements.iter().enumerate() {
+        if matches!(req.parties, Parties::Principals(_)) {
+            return Err(format!(
+                "requirement {} ({}) names principals, and a revisit condition takes only \
+                 linked items as parties in this release. Nothing was written.",
+                index + 1,
+                req.label
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `item`'s revisit condition's signal, or `None` when it has none. Evaluated on read from the
+/// ledger's own graph, never by `next` and never written back.
+pub(crate) async fn revisit_signal(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    kinds: &Checking,
+) -> Result<Option<Signal>> {
+    let rows = client
+        .select(&format!(
+            "SELECT ?c WHERE {{ {} }}",
+            client.in_graph(&format!("<{item}> <{}> ?c", v::REVISIT_WHEN))
+        ))
+        .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if rows.len() > 1 {
+        return Ok(Some(Signal::Uncheckable(format!(
+            "the item holds {} revisit conditions where it may hold one",
+            rows.len()
+        ))));
+    }
+    let Some(report) = report_use(client, item, kinds, Use::Revisit).await? else {
+        return Ok(None);
+    };
+    if let Some(too_many) = &report.too_many {
+        return Ok(Some(Signal::Uncheckable(too_many.because())));
+    }
+    if report.stored.requirements.is_empty() {
+        return Ok(Some(Signal::Uncheckable(
+            "it has no requirements".to_string(),
+        )));
+    }
+    for req in &report.stored.requirements {
+        if req.link.is_none() {
+            return Ok(Some(Signal::Uncheckable(format!(
+                "requirement {} names no linked items, the only parties a revisit condition \
+                 takes",
+                req.number
+            ))));
+        }
+        if let Some(kind) = req
+            .kinds
+            .iter()
+            .find(|k| !kinds.iter().any(|h| h.iri() == **k))
+        {
+            return Ok(Some(Signal::Uncheckable(format!(
+                "requirement {} needs the evidence kind {kind}, which this host does not \
+                 register",
+                req.number
+            ))));
+        }
+    }
+    let total = report.stored.requirements.len();
+    if report.met() {
+        Ok(Some(Signal::Met(total)))
+    } else {
+        Ok(Some(Signal::NotMet(missing_sentences(&report, kinds))))
+    }
+}
+
+/// The revisit condition's plain face.
+fn revisit_plain(item: &Item, signal: Option<&Signal>, _kinds: &[EvidenceKind]) -> String {
+    let short = item.short();
+    match signal {
+        None => format!("{short}: no revisit condition.\n"),
+        Some(Signal::Met(n)) => {
+            format!(
+            "{short}: revisit condition met; {n} of {n} {} met. It stays deferred until someone \
+             resumes it.\n",
+            if *n == 1 { "requirement" } else { "requirements" }
+        )
+        }
+        Some(Signal::NotMet(missing)) => {
+            format!("{short}: revisit condition not met. {missing}\n")
+        }
+        Some(other) => format!("{short}: revisit condition {}.\n", other.words()),
+    }
+}
+
 // ------------------------------------------------------------------- the resource
 
 /// `urn:iki:ledger:{ledger}:item:{id}:condition`.
@@ -1094,6 +1302,25 @@ impl Endpoint for ConditionEndpoint {
         let client = StoreClient::new(inv, ledger_for(inv, need)?);
         let id = flight::part_id(inv)?;
         match inv.request.verb {
+            Verb::Source if parse_when(inv)? == Use::Revisit => {
+                let want = wanted_face(inv, &[PLAIN, JSON])?;
+                let item = require_item(&client, id).await?;
+                let signal = revisit_signal(&client, &item.iri, &self.kinds).await?;
+                let repr = if want == JSON {
+                    json_repr(
+                        serde_json::to_vec_pretty(&serde_json::json!({
+                            "schema": json::SCHEMA,
+                            "ledger": client.ledger().name(),
+                            "item": json::item_ref(client.ledger(), item.number, &item.iri),
+                            "revisit": signal.as_ref().map(Signal::json),
+                        }))
+                        .map_err(|e| Error::Endpoint(format!("the condition's JSON: {e}")))?,
+                    )
+                } else {
+                    plain(revisit_plain(&item, signal.as_ref(), &self.kinds))
+                };
+                Ok(cached_in(repr, &client.ledger().graph()))
+            }
             Verb::Source => {
                 let want = wanted_face(inv, &READ_FACES)?;
                 let item = require_item(&client, id).await?;
@@ -1101,7 +1328,7 @@ impl Endpoint for ConditionEndpoint {
                 if let Some(too_many) = close.as_ref().and_then(|r| r.too_many.as_ref()) {
                     return Err(too_many.read(&item.short()));
                 }
-                let ready = report_for(&client, &item.iri, &self.kinds, When::Ready).await?;
+                let ready = report_for(&client, &item.iri, &self.kinds, Use::Ready).await?;
                 let graph = client.ledger().graph();
                 let repr = if want == JSON {
                     json_repr(
@@ -1116,7 +1343,7 @@ impl Endpoint for ConditionEndpoint {
                 } else if want == TURTLE {
                     let mut triples = Graph::new();
                     for (report, when) in
-                        [(close.as_ref(), When::Close), (ready.as_ref(), When::Ready)]
+                        [(close.as_ref(), Use::Close), (ready.as_ref(), Use::Ready)]
                     {
                         if let Some(report) = report {
                             condition_triples(&mut triples, &item, report, when);
@@ -1161,6 +1388,7 @@ impl Endpoint for ConditionEndpoint {
                     )
                     .input(ledger_arg("item:{id}:condition"))
                     .input(flight::item_id_input())
+                    .input(when_arg())
                     .input(as_arg(&READ_FACES))
                     .output(PLAIN)
                     .output(TURTLE)
@@ -1207,11 +1435,24 @@ impl Endpoint for ConditionEndpoint {
 /// copies those nodes and nothing else, where an unlisted `?r ?p ?o` copied the whole ledger.
 /// The selected condition edge goes whatever it names, anchored on the item, so a declaration
 /// that lands between the read and this write is unlinked too and the item never holds two.
-fn removal(
+pub(super) fn removal(
     client: &StoreClient<'_, '_>,
     item: &str,
     lists: &cond::Lists,
-    when: When,
+    when: Use,
+) -> Result<Vec<String>> {
+    removal_when(client, item, lists, when, "")
+}
+
+/// [`removal`] with `guard`, a graph pattern or `FILTER` read in the same update: nothing is
+/// removed unless it holds (a fresh deferral removes an orphaned revisit condition only when
+/// the item is not deferred, ledger #4935).
+pub(super) fn removal_when(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    lists: &cond::Lists,
+    when: Use,
+    guard: &str,
 ) -> Result<Vec<String>> {
     let listed = |name: &str| -> Result<String> {
         Ok(lists
@@ -1225,12 +1466,12 @@ fn removal(
         format!(
             "DELETE {{ {} }} WHERE {{ {} }}",
             client.in_graph("?node ?p ?o"),
-            client.in_graph(&format!("VALUES ?node {{ {nodes} }} ?node ?p ?o"))
+            client.in_graph(&format!("VALUES ?node {{ {nodes} }} ?node ?p ?o . {guard}"))
         ),
         format!(
             "DELETE {{ {} }} WHERE {{ {} }}",
-            client.in_graph(&format!("<{item}> <{}> ?any", when.edge())),
-            client.in_graph(&format!("<{item}> <{}> ?any", when.edge()))
+            client.in_graph(&format!("<{item}> <{}> ?any", when.predicate())),
+            client.in_graph(&format!("<{item}> <{}> ?any . {guard}", when.predicate()))
         ),
     ])
 }
@@ -1243,19 +1484,34 @@ impl ConditionEndpoint {
         id: &str,
     ) -> Result<Representation> {
         let when = parse_when(inv)?;
-        let use_name = when.name();
+        let use_name = when.word();
         let content = inv.inline_str("content")?;
         let refuse = |detail: String| Error::InvalidArgument {
             name: "content".to_string(),
             detail,
         };
         let declaration = cond::parse_declaration(content).map_err(refuse)?;
-        if when == When::Ready && declaration.overridable.is_some() {
+        if when == Use::Ready && declaration.overridable.is_some() {
             return Err(refuse("ledger:overridable is only for close conditions; remove it from the ready condition. Nothing was written.".to_string()));
         }
         cond::check_for_host(&declaration, &self.kinds).map_err(refuse)?;
+        if when == Use::Revisit {
+            revisit_variants(&declaration).map_err(refuse)?;
+        }
         let now = now_ms(inv)?;
         let item = require_item(client, id).await?;
+        if when == Use::Revisit && !item.deferred {
+            // Resuming removes a revisit condition, so one declared on an item that is not
+            // deferred would only be inherited by a later deferral (ledger #4935).
+            return Err(Error::InvalidArgument {
+                name: "when".to_string(),
+                detail: format!(
+                    "{} is not deferred, and a revisit condition belongs to a deferral: defer it \
+                     first. Nothing was written.",
+                    item.short()
+                ),
+            });
+        }
         let who = attribution::resolve(inv, client, self.participants.as_deref(), Dates::None, now)
             .await?;
         let condition = format!("{}:condition:{use_name}:{}", item.iri, mint_id(now)?);
@@ -1263,12 +1519,12 @@ impl ConditionEndpoint {
             "<{item}> <{close_when}> <{condition}> .\n\
              <{condition}> <{type_}> <{class}> ; <{on}> <{item}> .\n",
             item = item.iri,
-            close_when = when.edge(),
+            close_when = when.predicate(),
             type_ = v::ext::TYPE,
             class = v::CONDITION_CLASS,
             on = v::ON_ITEM,
         );
-        if when == When::Close {
+        if when == Use::Close {
             triples.push_str(&format!(
                 "<{condition}> <{}> {} .\n",
                 v::OVERRIDABLE,
@@ -1345,7 +1601,7 @@ impl ConditionEndpoint {
         ops.extend(removal(
             client,
             &item.iri,
-            &removal_lists(client, &item.iri, when).await?,
+            &lists_use(client, &item.iri, when).await?,
             when,
         )?);
         ops.push(insert_on_live(client, &[&item.iri], &triples));
@@ -1353,10 +1609,20 @@ impl ConditionEndpoint {
         ops.push(touch_dated(client, &item.iri, now, None, ""));
         guarded_update(client, &[&item.iri], &batch(&ops)).await?;
         let n = declaration.requirements.len();
-        let risk = match when {
-            When::Close => format!("a host older than {FIRST_CHECKING_RELEASE} writing this ledger will close it without checking"),
-            When::Ready => format!("next on a host older than {FIRST_READY_RELEASE} can offer this item without checking its ready condition"),
-        };
+        if when == Use::Revisit {
+            return Ok(plain(format!(
+                "declared a revisit condition on {} with {n} {} ({condition}); when it holds, \
+                 the item is listed by deferred=triggered and stays deferred\n",
+                item.short(),
+                if n == 1 {
+                    "requirement"
+                } else {
+                    "requirements"
+                },
+            )));
+        }
+        let use_name = when.word();
+        let risk = match when { Use::Close => format!("a host older than {FIRST_CHECKING_RELEASE} writing this ledger will close it without checking"), Use::Ready => "a host without ready-condition support can offer or claim this item without checking its ready condition".to_string(), Use::Revisit => unreachable!() };
         Ok(plain(format!(
             "declared a {use_name} condition on {} with {n} {} ({condition}); {risk}\n",
             item.short(),
@@ -1375,13 +1641,13 @@ impl ConditionEndpoint {
         id: &str,
     ) -> Result<Representation> {
         let when = parse_when(inv)?;
-        let use_name = when.name();
         let now = now_ms(inv)?;
         let item = require_item(client, id).await?;
-        if load_for(client, &item.iri, when).await?.is_none() {
+        if load_use(client, &item.iri, when).await?.is_none() {
             return Err(Error::NotFound(format!(
-                "{} has no {use_name} condition, so there is nothing to remove; nothing was written.",
-                item.short()
+                "{} has no {} condition, so there is nothing to remove; nothing was written.",
+                item.short(),
+                when.word()
             )));
         }
         let who = attribution::resolve(inv, client, self.participants.as_deref(), Dates::None, now)
@@ -1401,8 +1667,15 @@ impl ConditionEndpoint {
         )?);
         ops.push(touch_dated(client, &item.iri, now, None, ""));
         guarded_update(client, &[&item.iri], &batch(&ops)).await?;
+        if when == Use::Revisit {
+            return Ok(plain(format!(
+                "removed the revisit condition from {}; it stays deferred\n",
+                item.short()
+            )));
+        }
         Ok(plain(format!(
-            "removed the {use_name} condition from {}; its acknowledgments stay as comments\n",
+            "removed the {} condition from {}; its acknowledgments stay as comments\n",
+            when.word(),
             item.short()
         )))
     }
@@ -1423,13 +1696,14 @@ impl Endpoint for MetEndpoint {
         let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
         let id = flight::part_id(inv)?;
         let when = match inv.bindings.get("use").unwrap_or_default() {
-            "close" => When::Close,
-            "ready" => When::Ready,
+            "close" => Use::Close,
+            "revisit" => Use::Revisit,
+            "ready" => Use::Ready,
             other => {
                 return Err(Error::InvalidArgument {
                     name: "use".to_string(),
                     detail: format!(
-                        "`{other}` is not a condition's use; ask about close or ready."
+                        "`{other}` is not a condition's use; ask about close, ready or revisit."
                     ),
                 })
             }
@@ -1441,7 +1715,26 @@ impl Endpoint for MetEndpoint {
             }
             Err(other) => return Err(other),
         };
-        let holds = load_for(&client, &item.iri, when).await?.is_some()
+        if when == Use::Revisit {
+            // ★ A revisit condition that cannot be checked is refused, never `false`: failure
+            // is not "not met" (ledger #4935).
+            let holds = match revisit_signal(&client, &item.iri, &self.kinds).await? {
+                None | Some(Signal::NotMet(_)) => false,
+                Some(Signal::Met(_)) => true,
+                Some(Signal::Uncheckable(why)) => {
+                    return Err(Error::Conflict(format!(
+                        "{}'s revisit condition cannot be checked, because {why}. Remove it, or \
+                         declare it again, under the write grant.",
+                        item.short()
+                    )))
+                }
+            };
+            return Ok(cached_in(
+                plain(if holds { "true\n" } else { "false\n" }),
+                &client.ledger().graph(),
+            ));
+        }
+        let holds = load_use(&client, &item.iri, when).await?.is_some()
             && missing_for(&client, &item.iri, &self.kinds, when)
                 .await?
                 .map_err(|too_many| too_many.read(&item.short()))?
@@ -1472,9 +1765,13 @@ impl Endpoint for MetEndpoint {
                     .input(flight::item_id_input())
                     .input(
                         ArgSpec::new("use")
-                            .summary("`close` or `ready`.")
+                            .summary(
+                                "`close`, `ready`, or `revisit` (ledger #4935: refused with Conflict when \
+                                 it cannot be checked, never false). \
+                                 ",
+                            )
                             .class(v::ext::XSD_STRING)
-                            .one_of(["close", "ready"])
+                            .one_of(["close", "revisit", "ready"])
                             .binding(),
                     )
                     .output(PLAIN),
@@ -1744,13 +2041,13 @@ impl AcknowledgmentEndpoint {
                 .as_ref()
                 .is_some_and(|r| r.starts_with(&format!("{}:condition:ready:", item.iri)));
             if stored.is_none() || names_other {
-                if let Some(ready) = load_for(client, &item.iri, When::Ready).await? {
-                    when = When::Ready;
+                if let Some(ready) = load_for(client, &item.iri, Use::Ready).await? {
+                    when = Use::Ready;
                     stored = Some(ready);
                 }
             }
         }
-        let use_name = when.name();
+        let use_name = when.word();
         let Some(stored) = stored else {
             return Err(Error::InvalidArgument {
                 name: "item".to_string(),
@@ -1881,11 +2178,11 @@ impl AcknowledgmentEndpoint {
             v::REQUIRES,
             req.iri
         );
-        let guard = if when == When::Ready {
+        let guard = if when == Use::Ready {
             format!(
                 "{guard} <{}> <{}> <{}> .",
                 item.iri,
-                when.edge(),
+                when.predicate(),
                 stored.iri
             )
         } else {
@@ -2718,4 +3015,19 @@ mod enforced_past_the_kernel {
             "urn:cap:ledger:write:default",
         );
     }
+}
+
+/// A first claim refused by its ready condition.
+pub(super) fn ready_claim_refusal(
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    report: &Report,
+    kinds: &[EvidenceKind],
+) -> Error {
+    let missing = if let Some(too_many) = &report.too_many {
+        too_many.words()
+    } else {
+        missing_sentences(report, kinds)
+    };
+    Error::Conflict(format!("{} was not claimed: its ready condition is not met. {missing} Nothing was written. Read {} for what is missing, wait for the condition, or claim with early=true.", item.short(), resource_iri(client.ledger(), item)))
 }

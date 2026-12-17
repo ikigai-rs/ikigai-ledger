@@ -1190,7 +1190,8 @@ impl Endpoint for BeforeUpdate {
             && inv
                 .inline_str("content")
                 .map(|u| {
-                    (u.contains("ledger:closeWhen") && u.contains("ledger:status"))
+                    ((u.contains("ledger:closeWhen") || u.contains("ledger:readyWhen"))
+                        && u.contains("ledger:status"))
                         || u.contains(&format!("<{NS}acknowledges>"))
                 })
                 .unwrap_or(false);
@@ -1463,7 +1464,7 @@ fn each_condition_refusal_is_pinned_exactly() {
             assert_eq!(name, "when");
             assert_eq!(
                 detail,
-                "`soon` is not a condition's use; send when=close or when=ready. Nothing was written."
+                "`soon` is not a condition's use; send when=close, when=ready or when=revisit. Nothing was written."
             );
         }
         other => panic!("{other:?}"),
@@ -1478,7 +1479,7 @@ fn each_condition_refusal_is_pinned_exactly() {
             assert_eq!(name, "use");
             assert_eq!(
                 detail,
-                "`soon` is not a condition's use; ask about close or ready."
+                "`soon` is not a condition's use; ask about close, ready or revisit."
             );
         }
         other => panic!("{other:?}"),
@@ -2569,5 +2570,56 @@ fn each_new_action_declares_exactly_what_it_enforces() {
             ("Source".to_string(), scopes(&["urn:cap:ledger:read:*"])),
             ("Exists".to_string(), scopes(&["urn:cap:ledger:read:*"])),
         ]
+    );
+}
+
+/// A withdrawal after the read must stop the claim in its own update.
+#[test]
+fn a_ready_acknowledgment_withdrawn_during_a_claim_prevents_the_claim() {
+    let (cell, armed, fired) = racing();
+    let kernel = cell.get().unwrap();
+    append(kernel, "Contract", &[]);
+    let condition = format!("@prefix ledger: <{NS}> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . [] a ledger:Condition ; ledger:requires [ rdfs:label \"the owner signs off\" ; ledger:partyPrincipal <{OWNER}> ] .");
+    sink(
+        kernel,
+        "urn:iki:ledger:item:1:condition",
+        &[("when", "ready"), ("content", &condition)],
+    );
+    let owner = worker(OWNER);
+    try_as(
+        kernel,
+        &owner,
+        Verb::Sink,
+        "urn:iki:ledger:acknowledgment",
+        &[("item", "1"), ("when", "ready"), ("requirement", "1")],
+    )
+    .unwrap();
+    let made: serde_json::Value = serde_json::from_str(&select(
+        kernel,
+        &format!("SELECT ?a WHERE {{ GRAPH ?g {{ ?a a <{NS}Acknowledgment> }} }}"),
+    ))
+    .unwrap();
+    let made = made["results"]["bindings"][0]["a"]["value"]
+        .as_str()
+        .unwrap();
+    *armed.lock().unwrap() = Some(Request::new(Verb::Sink, Iri::parse("urn:iki:store:update").unwrap()).with_arg("content", ArgRef::Inline(format!("INSERT DATA {{ GRAPH <urn:iki:ledger:graph:default> {{ <urn:iki:ledger:default:comment:withdrawn-in-flight> a <{NS}Comment> ; <{NS}withdraws> <{made}> ; <{NS}committer> <{OWNER}> }} }}").into_bytes())));
+    match try_verb(
+        kernel,
+        Verb::Sink,
+        "urn:iki:ledger:claim",
+        &[("item", "1"), ("content", "worker")],
+    ) {
+        Err(Error::Conflict(why)) => assert!(why.contains("owner signs off"), "{why}"),
+        other => panic!("expected refusal: {other:?}"),
+    }
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    let rows: serde_json::Value = serde_json::from_str(&select(
+        kernel,
+        &format!("SELECT ?e WHERE {{ GRAPH ?g {{ ?e a <{NS}ClaimEvent> }} }}"),
+    ))
+    .unwrap();
+    assert!(
+        rows["results"]["bindings"].as_array().unwrap().is_empty(),
+        "{rows}"
     );
 }

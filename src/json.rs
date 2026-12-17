@@ -593,6 +593,12 @@ pub struct ItemDocument {
     /// is byte for byte what it was.
     #[serde(default, skip_serializing_if = "Conditions::is_none")]
     pub conditions: Conditions,
+    /// A deferred item's revisit date and condition (ledger #4935): `revisit_by` (the one
+    /// valid date, or `null`), `dates` (every stored value) and `condition` (`null`, or its
+    /// `signal`: `met`, `not-met` or `cannot-check` with a `reason`). Added in 0.27.7, and
+    /// present only on a deferred item, so every other item's document is what it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revisit: Option<serde_json::Value>,
 }
 
 /// An item's conditions, on its JSON detail (ledger #4825).
@@ -986,6 +992,9 @@ pub struct HistoryEvent {
     /// The holder a `claim` took it as, or whose claim a `release` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// This claim explicitly bypassed the ready-condition check; absent on older claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_early: Option<bool>,
     /// Why a `release` happened: `released`, `closed` or `takeover`; or the verdict of a
     /// `closed`: `done`, `duplicate` …, missing on a close written before 0.18.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]

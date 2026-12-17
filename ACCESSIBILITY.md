@@ -55,6 +55,14 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
 - **`urn:iki:ledger:next`** (`Selection::plain` in `src/select.rs`): ranked item lines, each
   with its score and its reasons in words, then the policy and what was excluded and why
   (`not #1: blocked by #2`), or `nothing is ready (…)` with the reasons.
+- **Revisit dates and conditions** (`src/endpoints.rs`, `src/endpoints/condition.rs`, ledger
+  #4935): a deferred item's detail has one labeled line, `revisit: revisit by 2026-12-20;
+  condition met` (or `no date`, `condition none`, `condition not met`, `condition cannot be
+  checked, because …`). The `item:{id}:revisit` resource answers in one sentence (`#1 is
+  deferred, revisit by 2026-12-20; revisit condition: none`, `#1 is not deferred, so it has no
+  revisit date or condition`), and its writes say what holds now (`#1 stays deferred, to revisit
+  by 2027-01-05`). A condition that cannot be checked says why in words and is never reported
+  as met or not met. Refusals name the item and say that nothing was written.
 - **An item's history** (`src/endpoints/history.rs`): a first line with the item and a count
   (`#1: 3 event(s)`), or the sentence `#1 has no recorded events`, then one line per event,
   in commit order (ledger #4199): its time, what happened in words (`state filed to queued`, `edit title, body`)
@@ -198,7 +206,9 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   break it. The inventory labels each count as open, ready, or total. Declaring a ready
   condition warns in words that an older `next` can still offer the item. A disallowed
   override term is named with what to remove and that nothing was written. The doctor
-  names an unregistered kind and the action that remedies it.
+  names an unregistered kind and the action that remedies it. A first claim refused by its
+  ready condition names the item, missing requirement and remedy, including `early=true`. An early
+  claim is named in the item's history as a start that bypassed the ready condition.
 
 Not this repository's: the titles, bodies and comments people write, which are shown as
 written; and how a host or a terminal presents any of this.
@@ -235,6 +245,7 @@ source review or run assistive technology. The result format follows the
 
 | Check | Result | Evidence |
 |---|---|---|
+| Ready claim refusal and early start | Pass | `cargo test --test ready_condition`: `a_blocks_edge_and_ready_condition_are_independent_and_claim_is_guarded` and `ready_claims_use_the_published_grants_and_record_early_starts`; the refusal names the missing requirement and remedy. No assistive technology was run. |
 | Plain item detail, listing, write answers, next, count and keyed detail | Pass | `cargo test`: `tests/faces.rs` pins the plain faces byte for byte, including `the_plain_item_detail_uses_readable_priority_and_comment_groups`, `the_plain_listing_uses_readable_priority`, `the_plain_write_answers_are_unchanged`, `the_plain_next_uses_real_plurals`, `the_plain_count_is_the_bare_number` and `a_keyed_items_plain_detail_gains_one_line`. Does not test how a terminal or assistive technology presents them. |
 | Epoch check and fenced refusals | Pass | `cargo test`: `tests/claim_epoch.rs`, including `the_check_answers_each_state`, `each_write_with_a_stale_epoch_is_refused_and_writes_nothing` and `each_write_with_the_epoch_of_a_released_claim_is_refused`. Checks wording and write safety; no usability evaluation. |
 | Empty selection, cycle and policy refusals | Pass | `cargo test`: `tests/selection.rs`, including `an_empty_ledger_says_nothing_is_ready_rather_than_failing`, `a_block_cycle_is_refused_with_the_cycle_named` and `an_unknown_policy_is_refused_and_the_known_ones_are_named`. Checks explanations for these cases, not all possible refusals. |
