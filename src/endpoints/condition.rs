@@ -2905,6 +2905,21 @@ pub(super) async fn problems(
 /// directly, as the kernel would after its pre-check, under the grant one step short of the
 /// one each enforces: a weaker check inside lets the call reach the store (which a detached
 /// invocation cannot issue to) and fails with another error, not this denial.
+/// A first claim refused by its ready condition.
+pub(super) fn ready_claim_refusal(
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    report: &Report,
+    kinds: &[EvidenceKind],
+) -> Error {
+    let missing = if let Some(too_many) = &report.too_many {
+        too_many.words()
+    } else {
+        missing_sentences(report, kinds)
+    };
+    Error::Conflict(format!("{} was not claimed: its ready condition is not met. {missing} Nothing was written. Read {} for what is missing, wait for the condition, or claim with early=true.", item.short(), resource_iri(client.ledger(), item)))
+}
+
 #[cfg(test)]
 mod enforced_past_the_kernel {
     use super::*;
@@ -3015,19 +3030,4 @@ mod enforced_past_the_kernel {
             "urn:cap:ledger:write:default",
         );
     }
-}
-
-/// A first claim refused by its ready condition.
-pub(super) fn ready_claim_refusal(
-    client: &StoreClient<'_, '_>,
-    item: &Item,
-    report: &Report,
-    kinds: &[EvidenceKind],
-) -> Error {
-    let missing = if let Some(too_many) = &report.too_many {
-        too_many.words()
-    } else {
-        missing_sentences(report, kinds)
-    };
-    Error::Conflict(format!("{} was not claimed: its ready condition is not met. {missing} Nothing was written. Read {} for what is missing, wait for the condition, or claim with early=true.", item.short(), resource_iri(client.ledger(), item)))
 }
