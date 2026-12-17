@@ -9167,6 +9167,13 @@ impl Endpoint for NextEndpoint {
         let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
         let want = wanted_face(inv, &READ_FACES)?;
         let shape = listing_shape(inv, want)?;
+        let excluded = inv.optional_str("excluded")?.unwrap_or("all");
+        if !["all", "count", "none"].contains(&excluded) {
+            return Err(Error::InvalidArgument {
+                name: "excluded".to_string(),
+                detail: format!("`{excluded}` is not one of all, count, none"),
+            });
+        }
         let clock = ReadClock::read(inv)?;
         let now = clock.now;
         let name = inv
@@ -9206,7 +9213,7 @@ impl Endpoint for NextEndpoint {
             .map(str::trim)
             .filter(|w| !w.is_empty());
         // ★ Slim records unless the face shows every excluded item whole (ledger #3257).
-        let mut set = if want == JSON {
+        let mut set = if want == JSON && excluded == "all" {
             select::ready_full_at(&client, &filter, now).await?
         } else {
             select::ready_at(&client, &filter, now).await?
@@ -9238,24 +9245,50 @@ impl Endpoint for NextEndpoint {
         .flatten()
         .min();
         let mut selection = select::rank(client.ledger(), set, policy.as_ref(), now, limit);
-        if want != JSON {
+        if want != JSON || excluded != "all" {
             select::complete(&client, &mut selection).await?;
+        }
+        let counts = (excluded == "count").then(|| selection.exclusion_counts());
+        if excluded != "all" {
+            selection.excluded.clear();
         }
         let repr = match want {
             TURTLE => Representation::new(
                 ReprType::new(TURTLE).with_param("charset", "utf-8"),
-                selection.turtle()?,
+                if excluded == "all" {
+                    selection.turtle()?
+                } else {
+                    selection.turtle_compact(counts.as_ref())?
+                },
             ),
             JSON => {
                 // ★ A row is the item object `item:{id}` and `items` show (ledger #2931): its
                 // links into other ledgers and the mirrors of theirs, for the whole selection in
                 // two queries. Until 0.18.0 `next` rendered its items without them.
                 across::decorate_selection(inv, &client, &mut selection).await?;
-                json_repr(json::render(
-                    &json::next(&client, &selection, shape, &filter).await?,
-                )?)
+                let document = json::next(&client, &selection, shape, &filter).await?;
+                if excluded == "all" {
+                    json_repr(json::render(&document)?)
+                } else {
+                    let mut value = serde_json::to_value(&document)
+                        .map_err(|e| Error::Endpoint(e.to_string()))?;
+                    let object = value.as_object_mut().expect("next document is an object");
+                    object.remove("excluded");
+                    if let Some(counts) = &counts {
+                        object.insert(
+                            "excluded_counts".into(),
+                            serde_json::to_value(counts)
+                                .map_err(|e| Error::Endpoint(e.to_string()))?,
+                        );
+                    }
+                    json_repr(json::render(&value)?)
+                }
             }
-            _ => plain(selection.plain()),
+            _ => plain(if excluded == "all" {
+                selection.plain()
+            } else {
+                selection.plain_compact(counts.as_ref())
+            }),
         };
         // ★ Cached under the store's write threads AND until the policy's own horizon — the
         // half a thread cannot carry. `now` is operational time (or a pinned corridor's
@@ -9382,6 +9415,16 @@ impl Endpoint for NextEndpoint {
                     )
                     .class(v::ext::XSD_INTEGER)
                     .default_value("3")
+                    .optional(),
+            )
+            .input(
+                ArgSpec::new("excluded")
+                    .summary(
+                        "Exclusions: all items and reasons (default), count per reason, or none.",
+                    )
+                    .class(v::ext::XSD_STRING)
+                    .one_of(["all", "count", "none"])
+                    .default_value("all")
                     .optional(),
             )
             .input(as_arg(&READ_FACES));

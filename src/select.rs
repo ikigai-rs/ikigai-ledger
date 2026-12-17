@@ -100,6 +100,18 @@ pub enum Excluded {
 }
 
 impl Excluded {
+    /// Stable category used for exclusion counts across all faces.
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::Claimed(_) => "claimed",
+            Self::LeaseExpired { .. } => "lease-expired",
+            Self::AwaitingDispatcher => "awaiting-dispatcher",
+            Self::Deferred => "deferred",
+            Self::Blocked(_) | Self::BlockedAcross { .. } => "blocked",
+            Self::Offered { .. } => "offered",
+        }
+    }
+
     /// The sentence a human reads and the `ledger:reason` a graph carries, with blockers
     /// spelled as the DEFAULT ledger's numbers (`#12`).
     ///
@@ -528,6 +540,37 @@ pub fn valid_until(set: &ReadySet, policy: &dyn OrderingPolicy, now: u64) -> Opt
 }
 
 impl Selection {
+    /// Counts by stable reason category.
+    pub fn exclusion_counts(&self) -> BTreeMap<&'static str, usize> {
+        let mut counts = BTreeMap::new();
+        for (_, why) in &self.excluded {
+            *counts.entry(why.category()).or_insert(0) += 1;
+        }
+        counts
+    }
+
+    /// The compact human face, with optional reason counts.
+    pub fn plain_compact(&self, counts: Option<&BTreeMap<&str, usize>>) -> String {
+        let mut copy = self.clone();
+        copy.excluded.clear();
+        let mut out = if copy.ranked.is_empty() {
+            format!("nothing is ready\npolicy: {}\n", copy.policy)
+        } else {
+            let mut out = copy.plain();
+            if let Some(pos) = out.rfind("   excluded: 0") {
+                out.replace_range(pos..pos + "   excluded: 0".len(), "");
+            }
+            out
+        };
+        if let Some(counts) = counts {
+            out.push_str("excluded by reason:\n");
+            for (reason, count) in counts {
+                out.push_str(&format!("  {reason}: {count}\n"));
+            }
+        }
+        out
+    }
+
     /// The human face: the answer first, then what it beat, then what was not offered.
     pub fn plain(&self) -> String {
         if self.ranked.is_empty() {
@@ -591,7 +634,7 @@ impl Selection {
     /// which also keeps the face deterministic for the cache.
     pub fn turtle(&self) -> Result<Vec<u8>> {
         let placeholder = format!("{}_", self.ledger.selection(self.generated_at));
-        let digest = Sha256::digest(model::turtle(&self.graph(&placeholder)?)?);
+        let digest = Sha256::digest(model::turtle(&self.graph(&placeholder, None)?)?);
         let selection = format!(
             "{}-{}",
             self.ledger.selection(self.generated_at),
@@ -600,11 +643,30 @@ impl Selection {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         );
-        model::turtle(&self.graph(&selection)?)
+        model::turtle(&self.graph(&selection, None)?)
+    }
+
+    /// A compact, skolemized graph, with optional reason counts.
+    pub fn turtle_compact(&self, counts: Option<&BTreeMap<&str, usize>>) -> Result<Vec<u8>> {
+        let placeholder = format!("{}_", self.ledger.selection(self.generated_at));
+        let digest = Sha256::digest(model::turtle(&self.graph(&placeholder, Some(counts))?)?);
+        let selection = format!(
+            "{}-{}",
+            self.ledger.selection(self.generated_at),
+            digest[..8]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        model::turtle(&self.graph(&selection, Some(counts))?)
     }
 
     /// The selection as a graph under one subject IRI.
-    fn graph(&self, selection: &str) -> Result<Graph> {
+    fn graph(
+        &self,
+        selection: &str,
+        compact: Option<Option<&BTreeMap<&str, usize>>>,
+    ) -> Result<Graph> {
         let subject = NamedNode::new(selection)
             .map_err(|e| Error::Endpoint(format!("selection IRI: {e}")))?;
         let mut graph = Graph::new();
@@ -637,12 +699,14 @@ impl Selection {
             v::READY_COUNT,
             model::typed(&self.ready_count.to_string(), v::ext::XSD_INTEGER),
         );
-        push(
-            &mut graph,
-            &subject,
-            v::EXCLUDED_COUNT,
-            model::typed(&self.excluded.len().to_string(), v::ext::XSD_INTEGER),
-        );
+        if compact.is_none() {
+            push(
+                &mut graph,
+                &subject,
+                v::EXCLUDED_COUNT,
+                model::typed(&self.excluded.len().to_string(), v::ext::XSD_INTEGER),
+            );
+        }
 
         for (position, (ranked, item)) in self.ranked.iter().enumerate() {
             let node = NamedNode::new(format!("{selection}:rank:{}", position + 1))
@@ -669,7 +733,31 @@ impl Selection {
             item.triples(&mut graph);
         }
 
-        for (position, (item, why)) in self.excluded.iter().enumerate() {
+        if let Some(Some(counts)) = compact {
+            for (reason, count) in counts {
+                let node = NamedNode::new(format!("{selection}:excluded-count:{reason}"))
+                    .map_err(|e| Error::Endpoint(format!("exclusion count IRI: {e}")))?;
+                push(
+                    &mut graph,
+                    &subject,
+                    v::EXCLUSION_COUNT,
+                    node.clone().into(),
+                );
+                push(&mut graph, &node, v::REASON, model::plain(reason));
+                push(
+                    &mut graph,
+                    &node,
+                    v::EXCLUSION_SIZE,
+                    model::typed(&count.to_string(), v::ext::XSD_INTEGER),
+                );
+            }
+        }
+        for (position, (item, why)) in self
+            .excluded
+            .iter()
+            .enumerate()
+            .filter(|_| compact.is_none())
+        {
             let node = NamedNode::new(format!("{selection}:excluded:{}", position + 1))
                 .map_err(|e| Error::Endpoint(format!("exclusion IRI: {e}")))?;
             push(&mut graph, &subject, v::EXCLUDED, node.clone().into());

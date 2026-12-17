@@ -419,3 +419,29 @@ fn measure_query_joins() {
     drop(kernel);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+#[ignore]
+fn measure_exclusion_faces_50000_open() {
+    let kernel = kernel();
+    bulk(&kernel, 66_666);
+    for face in ["text/plain", "application/json", "text/turtle"] {
+        for excluded in ["all", "count", "none"] {
+            let start = Instant::now();
+            let result = try_verb(
+                &kernel,
+                ikigai_core::Verb::Source,
+                "urn:iki:ledger:next",
+                &[("as", face), ("excluded", excluded)],
+            );
+            println!(
+                "face={face} excluded={excluded} elapsed={:?} result={}",
+                start.elapsed(),
+                result
+                    .as_ref()
+                    .map(|s| format!("{} bytes", s.len()))
+                    .unwrap_or_else(|e| e.to_string())
+            );
+        }
+    }
+}

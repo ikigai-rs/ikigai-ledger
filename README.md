@@ -1544,6 +1544,15 @@ Two things that were designed in rather than discovered later:
   reasons, and every *exclusion* with its reason. "Do this next" that cannot be interrogated
   gets overridden and then ignored.
 
+The optional `excluded=all|count|none` controls exclusions on both `next` resources.
+`all` is the default and retains the existing answer. `count` groups exclusions by
+`claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, or `offered`;
+only reasons with a nonzero count appear. Plain text gives a labeled count per reason;
+JSON replaces `excluded` with an `excluded_counts` object; Turtle links skolemized
+`ledger:exclusionCount` nodes to `ledger:reason` and `ledger:exclusionSize`. `none`
+omits exclusions and their counts entirely. Ranking and readiness are unchanged. Compact
+modes load only the fields needed to determine readiness for excluded items.
+
 ⚠ **Selection OFFERS; it never authorizes.** `next` naming an item is an affordance. Acting
 on it still requires the actor's own capability, checked by the kernel at that action.
 

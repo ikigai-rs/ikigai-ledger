@@ -314,6 +314,10 @@ term! {
     READY_COUNT => "readyCount";
     /// `ledger:excludedCount`
     EXCLUDED_COUNT => "excludedCount";
+    /// `ledger:exclusionCount`
+    EXCLUSION_COUNT => "exclusionCount";
+    /// `ledger:exclusionSize`
+    EXCLUSION_SIZE => "exclusionSize";
     /// `ledger:ranking`
     RANKING => "ranking";
     /// `ledger:excluded`
