@@ -1,0 +1,8 @@
+ 1.    #1  open    no priority set  Blocker
+    unprioritized — no priority set, so it ranks below every item that has one; last updated 2026-09-15T00:00:00.000Z
+
+policy: priority-recency (weighs priority, recency, number)
+ready: 1   excluded: 3
+  not #4: deferred
+  not #3: claimed by worker
+  not #2: blocked by #1

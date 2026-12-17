@@ -1,0 +1,32 @@
+@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix sig: <https://ikigai-rs.dev/ns/sign#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+<urn:iki:ledger:default:item:fixed1> dcterms:created "2026-09-15T00:00:00.000Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> ;
+	dcterms:modified "2026-09-15T00:00:00.000Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> ;
+	dcterms:title "Blocker" ;
+	a ledger:Item ;
+	ledger:blocks <urn:iki:ledger:default:item:fixed2> ;
+	ledger:number 1 ;
+	ledger:status ledger:open .
+<urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2:excluded:1> a ledger:Exclusion ;
+	ledger:item <urn:iki:ledger:default:item:fixed4> ;
+	ledger:reason "deferred" .
+<urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2:excluded:2> a ledger:Exclusion ;
+	ledger:item <urn:iki:ledger:default:item:fixed3> ;
+	ledger:reason "claimed by worker" .
+<urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2:excluded:3> a ledger:Exclusion ;
+	ledger:item <urn:iki:ledger:default:item:fixed2> ;
+	ledger:reason "blocked by #1" .
+<urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2:rank:1> a ledger:Ranking ;
+	ledger:because "last updated 2026-09-15T00:00:00.000Z" , "no priority set, so it ranks below every item that has one" ;
+	ledger:item <urn:iki:ledger:default:item:fixed1> ;
+	ledger:rank 1 ;
+	ledger:score "unprioritized" .
+<urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2> a ledger:Selection ;
+	prov:generatedAtTime "2026-09-15T00:00:00.000Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> ;
+	ledger:excluded <urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2:excluded:1> , <urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2:excluded:2> , <urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2:excluded:3> ;
+	ledger:excludedCount 3 ;
+	ledger:policy <urn:iki:ledger:policy:priority-recency> ;
+	ledger:ranking <urn:iki:ledger:default:selection:1789430400000-476a14c4be8477f2:rank:1> ;
+	ledger:readyCount 1 .
