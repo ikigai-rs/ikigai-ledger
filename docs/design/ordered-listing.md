@@ -1,23 +1,51 @@
 # Ordered listing: keyset pages over a ledger-maintained projection
 
-Ledger #4995. Status: **measured prototype; not served.** This note records the projection's
-design, its measurements at 5,000 to 50,000 items and the verdict on decision 2 (no Oxigraph
-fork and no new storage format first). It builds on `docs/design/ordered-read.md` in
-ikigai-store (sections "Resource map and equivalence boundary", "Alternatives and upstream" and
+Ledger #4995. Status: **served behind a switch that is off; maintenance by writers not built.**
+This note records the projection's design, its measurements at 5,000 and 10,000 items (and
+50,000 where the table below has them) and the verdict on decision 2 (no Oxigraph fork and no
+new storage format first). It builds on `docs/design/ordered-read.md` in ikigai-store
+(sections "Resource map and equivalence boundary", "Alternatives and upstream" and
 "Measurement and acceptance plan").
 
 ## What this change ships, and what it does not
 
-Shipped: the projection's layout and read, as a prototype inside the pinned harness
-`tests/listing_profile.rs` (`projection_selection_by_store_size`, ignored), with a full-walk
-equality check against today's SPARQL order on every fixture, and the measurements below.
+Shipped (`src/order.rs`, `src/endpoints.rs`, `src/sparql.rs`, tests `tests/ordered_listing.rs`
+and `tests/ordered_listing_off.rs`, neither ignored):
 
-Not shipped in this change (each is a row marked Partial or Skipped in the pull request): the
-projection's maintenance in the crate's writers, the `cursor=` argument and JSON `cursor` field,
-the switch, the fallback routing and its tests. No served resource, argument, face, refusal or
-stored quad changes, so a host behaves exactly as before and no store needs anything on upgrade.
-The verdict below says the layout holds the bound, so those pieces are the next step; they were
-not finished inside one worker's time box and are not claimed here.
+- The key, the trie, the cursor and the page walk, as library code (`ikigai_ledger::order`).
+- `SpaceConfig::ordered_listing(bool)`, **off by default** and process-wide (the last
+  `space_with` decides). Named in the README.
+- `cursor=` on `urn:iki:ledger:items` and its named-ledger form, and a JSON `cursor` on a page
+  with more rows. Plain face: a footer `N of TOTAL item(s) — pass cursor=… for the next page`, and
+  `N item(s), the last page`. Turtle: accepts `cursor=`, carries none. A cursor names the set and
+  the ledger, so another membership, sort, filter or ledger is `InvalidArgument`; so are
+  `cursor=` with `offset=` other than 0 (`offset=0` is the default, so it cannot be told from
+  none), and a cursor on a request the projection does not answer. With the switch off or no
+  valid marker, `cursor=` is `InvalidArgument` too (nothing issued one).
+- The validity marker and the fallback: the fast path serves only with the switch on, a request
+  that is the default listing (`sort` `-modified` or `created`, `status` open or all, no other
+  filter, search, `ledgers=`, `offset`), and the marker present. Everything else runs today's query.
+- **Every write through this crate clears the marker in its own update** (`sparql::update_in`, the one
+  door all ledger writes use, including the resend path), so the fast path is off after any
+  write until a backfill writes the marker again. This is correct by construction and means that,
+  today, no writer *maintains* the sets.
+
+Not shipped (Partial or Skipped rows in the pull request): per-writer maintenance of the sets;
+the backfill (ledger #4996: the tests write the sets and marker through the store door as it
+would); `cursor=` on `next` (`next` ranks by policy, not by the declared orders, and the sets
+cannot answer it); fixtures from the last three releases (the repository holds one, 0.26.3); the
+edit-cost and burst-fixture measurements.
+
+**Deviation from the item: the projection lives in the ledger's own graph, not a graph of its
+own.** The store's narrow write door confines one update to one graph (`ikigai-store`
+`confine.rs` refuses `GRAPH <other>`), so a writer's change and a separate projection graph
+cannot share a transaction. In the ledger's graph the same update can carry both, under the
+grants the ledger's own reads and writes already take. Subjects are
+`urn:iki:ledger:{ledger}:order:…`, so no item query sees them; the doctor, `count` and listing
+answers are unchanged with them present (`doctor_and_counts_ignore_the_projection`).
+
+`total` on a fast page is still a COUNT over the ledger (`count_items`), so the full composed
+response equals today's; page selection is bounded, the count is not.
 
 ## The projection
 
@@ -97,17 +125,17 @@ path cannot trust the projection by construction; it needs a validity marker (wr
 backfill, cleared by any writer that cannot maintain it) and the doctor's check. This is why
 the fast path stays off until the backfill item lands.
 
-## Writers that would maintain it
+## Writers
 
-From the endpoints in `src/`, every writer that can change membership, status or the
-timestamps: append (and keyed append, the receipt form), import (dated replay), item edits
-(title, body, priority and other fields), label add and remove, comment (if it stamps
-modified), close, reopen, defer and resume (and the revisit Sinks), claim, release and lapse
-(they stamp `claimedModified`/`modified`), lifecycle transitions and moves, condition declare
-and remove, acknowledgment, note, delete and purge, the revisit migration and the session
-migration. ⚠ This list was read off the endpoint names, not proven writer by writer, and no
-writer maintains the projection in this change. **A writer that is not covered means the fast
-path must stay off**, and raw store updates are never covered: hence the validity marker.
+Every ledger write goes through `sparql::update_in` (the `StoreClient::update` family and the
+resend path); with the switch on it appends `DELETE WHERE { <marker> orderValid ?o }` to the
+update, so the marker goes in the same transaction. `every_writer_clears_the_marker` runs, from a
+valid projection, append, comment, close, claim, release, label add and remove and delete, and asserts
+the marker is gone and the listing falls back. Not exercised one by one here: import (dated replay),
+item edit, defer and resume, the revisit and session migrations, purge, lapse. They share the door,
+which the code (not a test per endpoint) establishes; none maintains the sets. Not covered, and not
+coverable here: a raw `urn:iki:store:update`, which any root holder can write, and a host that
+writes the store with an older release. The backfill item owns the doctor check for those.
 
 ## Measurements
 
@@ -183,14 +211,16 @@ unchanged too.
 
 ### 50,000 items
 
-**Not measured in this change.** The first 50,000-item run filled the ledger (about 6 minutes)
-and then failed in the fixture: its status-closing update, 4,000 items per update, passed the
-store's 1 MiB update limit (fixed: 1,500 per update); it has not been rerun. The command is the
-one above with `PROFILE_ITEMS=50000` and a fresh `PROFILE_DIR`.
+**Still not measured.** The run (`PROFILE_ITEMS=50000 PROFILE_OTHER=0,3000000`, a fresh
+`PROFILE_DIR`, `--release`) was started in this rework with the fixture's update limit fixed,
+but the fill had not finished inside the worker's 45-minute limit, so no row is quoted. The
+5,000 and 10,000-item rows above stand; the 5,000-item `PROFILE_OTHER=3000000` run, the 10,000-item
+deep limit-1 row, the burst fixture (many items in one minute) and the edit cost as one DELETE plus
+INSERT are also not run. The raw cold samples for the rows above are in this note only where quoted.
 
 ## Verdict
 
-**Holds from 5,000 to 10,000 items; 50,000 not yet measured.** Doubling the ledger doubles
+**Holds from 5,000 to 10,000 items (measured); 50,000 not measured, so the bound over 5,000 to 50,000 is not yet shown.** Doubling the ledger doubles
 today's selection and PR 167's keyed SPARQL (88 to 182 ms, 86 to 186 ms cold), while the
 projection's first and deep-cursor pages stay at 0.4 ms (limit 1) and 1.3 to 2.0 ms (limit 50),
 with the same lookups and quads visited, and 3,000,000 unrelated quads do not change them. By
