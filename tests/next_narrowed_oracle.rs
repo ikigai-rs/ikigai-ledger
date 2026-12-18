@@ -16,24 +16,45 @@ mod common;
 use common::*;
 use ikigai_core::{Capability, Clock, Fallback, Kernel, Space, Time};
 use ikigai_store::DurableStore;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-/// A clock that never moves: a ledger that reads more to answer must not answer differently.
-struct Frozen;
-impl Clock for Frozen {
+const T0: u64 = 1_789_430_400_000;
+
+/// A clock that stands still until the test moves it: a ledger that reads more to answer must
+/// not answer differently. The corpus is built at `T0`; the questions are asked an hour later,
+/// when the short leases have run out and the long ones have not.
+struct Hand(Arc<AtomicU64>);
+impl Clock for Hand {
     fn now(&self) -> Time {
-        Time::from_millis(1_789_430_400_000)
+        Time::from_millis(self.0.load(Ordering::SeqCst))
     }
 }
 
-fn frozen_kernel() -> Kernel {
+fn frozen_kernel() -> (Kernel, Arc<AtomicU64>) {
+    let now = Arc::new(AtomicU64::new(T0));
+    let ledger = ikigai_ledger::space_with(
+        ikigai_ledger::SpaceConfig::default()
+            .evidence_kinds(ikigai_ledger::condition::shipped_evidence_kinds()),
+    );
     let space = Fallback::new(vec![
         Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>,
-        Arc::new(ikigai_ledger::space()) as Arc<dyn Space>,
+        Arc::new(ledger) as Arc<dyn Space>,
     ]);
-    Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
-        .with_clock(Arc::new(Frozen))
+    let kernel = Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+        .with_clock(Arc::new(Hand(Arc::clone(&now))));
+    (kernel, now)
 }
+
+const READY_ON_CHILDREN: &str = r#"@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+[] a ledger:Condition ; ledger:requires [
+    rdfs:label "each child has a CI run" ;
+    ledger:partyLink ledger:parent ;
+    ledger:evidenceKind kind:github-actions-run
+] ."#;
+const ABOUTS: [&str; 2] = ["urn:example:target:alpha", "urn:example:target:beta"];
 
 const KINDS: [&str; 3] = [
     "urn:example:ledger:Job",
@@ -60,24 +81,30 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
-/// Item IRIs end in a random suffix, new in each run: name them by their kind alone.
+/// Item and condition IRIs end in a random suffix, new in each run: name them by their kind
+/// alone.
 fn steady(text: &str) -> String {
-    let mut out = String::new();
-    let mut rest = text;
-    while let Some(at) = rest.find(":item:") {
-        let (head, tail) = rest.split_at(at + ":item:".len());
-        out.push_str(head);
-        out.push('~');
-        rest = tail.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    let mut text = text.to_string();
+    for marker in [":item:", ":condition:ready:"] {
+        let mut out = String::new();
+        let mut rest = text.as_str();
+        while let Some(at) = rest.find(marker) {
+            let (head, tail) = rest.split_at(at + marker.len());
+            out.push_str(head);
+            out.push('~');
+            rest = tail.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+        }
+        out.push_str(rest);
+        text = out;
     }
-    out.push_str(rest);
-    out
+    text
 }
 
 fn corpus(cycle: bool) -> Kernel {
-    let kernel = frozen_kernel();
+    let (kernel, now) = frozen_kernel();
     let mut rng = Lcg(5111);
     let total = 70usize;
+    let mut iris: Vec<String> = Vec::new();
     for i in 0..total {
         let kind = KINDS[rng.next(3) as usize];
         let mut labels: Vec<&str> = LABELS
@@ -93,18 +120,85 @@ fn corpus(cycle: bool) -> Kernel {
         if !labels.is_empty() {
             args.push(("labels", labels.as_str()));
         }
-        append(&kernel, &title, &args);
+        iris.push(append_iri(&kernel, &title, &args));
     }
     let n = |i: usize| format!("#{}", i + 1);
     // blocks run from a lower number to a higher one, so the graph is a DAG
+    let mut edges: Vec<(usize, usize)> = Vec::new();
     for _ in 0..60 {
         let a = rng.next(total as u64 - 1) as usize;
         let b = a + 1 + rng.next((total - a - 1) as u64) as usize;
+        edges.push((a, b));
         sink(
             &kernel,
             "urn:iki:ledger:link",
             &[("item", &n(a)), ("content", &n(b)), ("type", "blocks")],
         );
+    }
+    // what an item is about, and umbrella items with children
+    for i in 0..total {
+        if rng.next(5) == 0 {
+            sink(
+                &kernel,
+                &format!("urn:iki:ledger:item:{}", i + 1),
+                &[("about", ABOUTS[rng.next(2) as usize])],
+            );
+        }
+    }
+    let path = |from: usize, to: usize| {
+        let mut seen = vec![from];
+        let mut at = 0;
+        while at < seen.len() {
+            for (a, b) in &edges {
+                if *a == seen[at] && !seen.contains(b) {
+                    seen.push(*b);
+                }
+            }
+            at += 1;
+        }
+        seen.contains(&to)
+    };
+    let mut parents: Vec<usize> = Vec::new();
+    for _ in 0..14 {
+        let parent = rng.next(total as u64) as usize;
+        let child = rng.next(total as u64) as usize;
+        // a parent that waits on its child must not also be blocked through it
+        if parent != child && !path(parent, child) && !path(child, parent) {
+            sink(
+                &kernel,
+                "urn:iki:ledger:link",
+                &[("item", &n(child)), ("content", &n(parent)), ("type", "parent")],
+            );
+            parents.push(parent);
+        }
+    }
+    parents.sort_unstable();
+    parents.dedup();
+    // a ready condition on some parents: each waits for its open children
+    for parent in parents.iter().step_by(2) {
+        sink(
+            &kernel,
+            &format!("urn:iki:ledger:item:{}:condition", parent + 1),
+            &[("when", "ready"), ("content", READY_ON_CHILDREN)],
+        );
+    }
+    // blockers in another ledger, some of them closed again
+    for k in 0..8usize {
+        sink(
+            &kernel,
+            "urn:iki:ledger:other:append",
+            &[("content", &format!("Elsewhere {k}"))],
+        );
+        let number = (k + 1).to_string();
+        let target = rng.next(total as u64) as usize;
+        sink(
+            &kernel,
+            "urn:iki:ledger:other:link",
+            &[("item", &number), ("content", &iris[target]), ("type", "blocks")],
+        );
+        if k % 3 == 0 {
+            sink(&kernel, "urn:iki:ledger:other:close", &[("item", &number)]);
+        }
     }
     for i in 0..total {
         match rng.next(9) {
@@ -112,10 +206,12 @@ fn corpus(cycle: bool) -> Kernel {
                 sink(&kernel, "urn:iki:ledger:defer", &[("item", &n(i))]);
             }
             1 => {
+                // some leases run out before the questions are asked, some do not
+                let lease = if rng.next(2) == 0 { "1m" } else { "2d" };
                 sink(
                     &kernel,
                     "urn:iki:ledger:claim",
-                    &[("item", &n(i)), ("content", "worker-a")],
+                    &[("item", &n(i)), ("content", "worker-a"), ("lease", lease), ("early", "true")],
                 );
             }
             2 => {
@@ -124,6 +220,7 @@ fn corpus(cycle: bool) -> Kernel {
             _ => {}
         }
     }
+    now.store(T0 + 3_600_000, Ordering::SeqCst);
     if cycle {
         // two Task-kind-free items nobody asks about, in a cycle
         let x = append(&kernel, "Cycle x", &[("kind", "urn:example:ledger:Cyclic")]);
@@ -166,6 +263,13 @@ fn filters() -> Vec<Vec<(&'static str, &'static str)>> {
     all.push(vec![("kind", KINDS[0]), ("labels", "ops")]);
     all.push(vec![("kind", KINDS[1]), ("without", "ui")]);
     all.push(vec![("text", "Item 1")]);
+    for about in ABOUTS {
+        all.push(vec![("about", about)]);
+        all.push(vec![("about", about), ("kind", KINDS[2])]);
+    }
+    for parent in ["#3", "#12", "#30", "#41", "#55", "#62"] {
+        all.push(vec![("parent", parent)]);
+    }
     all.push(vec![("kind", "urn:example:ledger:Nothing")]);
     all
 }

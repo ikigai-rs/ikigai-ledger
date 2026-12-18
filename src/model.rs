@@ -2730,6 +2730,24 @@ async fn fill_by_scan(
 /// #1423). A quarter of the bound leaves the rest of any query here ample room.
 const VALUES_BUDGET: usize = 256 * 1024;
 
+/// A smaller budget, for a test that must cross a list boundary without filing thousands of
+/// items; 0 is "the budget above".
+static VALUES_BUDGET_FOR_TESTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Cut `VALUES` lists at `bytes` instead of [`VALUES_BUDGET`] (0 restores it). Tests only.
+#[doc(hidden)]
+pub fn set_values_budget_for_tests(bytes: usize) {
+    VALUES_BUDGET_FOR_TESTS.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn values_budget() -> usize {
+    match VALUES_BUDGET_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => VALUES_BUDGET,
+        bytes => bytes,
+    }
+}
+
 /// `iris` as the bodies of `VALUES` lists (`<a> <b> …`), in order, each under
 /// [`VALUES_BUDGET`] bytes: one query per list, and the caller joins the answers.
 pub(crate) fn values_lists<S: AsRef<str>>(
@@ -2739,7 +2757,7 @@ pub(crate) fn values_lists<S: AsRef<str>>(
     let mut list = String::new();
     for iri in iris {
         let term = sparql::iri(iri.as_ref(), "item")?;
-        if !list.is_empty() && list.len() + 1 + term.len() > VALUES_BUDGET {
+        if !list.is_empty() && list.len() + 1 + term.len() > values_budget() {
             lists.push(std::mem::take(&mut list));
         }
         if !list.is_empty() {
@@ -3679,13 +3697,20 @@ fn items_from_rows(rows: &[Row]) -> Vec<Item> {
         .filter_map(|iri| item_from_rows(&groups[iri]))
         .collect();
     // Match the page query, including an IRI tie-break for duplicate numbers.
+    sort_items_newest_first(&mut items);
+    items
+}
+
+/// The order of an item query: most recently modified first, then the higher number, then the
+/// IRI. Reads made in parts (one per `VALUES` list, or admitted items and blockers apart) are
+/// merged with it, so the order does not depend on how they were cut.
+pub(crate) fn sort_items_newest_first(items: &mut [Item]) {
     items.sort_by(|a, b| {
         b.modified
             .cmp(&a.modified)
             .then(b.number.cmp(&a.number))
             .then(a.iri.cmp(&b.iri))
     });
-    items
 }
 
 /// One subject's rows → an [`Item`], or `None` when the reader cannot list it: no readable

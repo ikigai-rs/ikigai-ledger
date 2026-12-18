@@ -259,7 +259,20 @@ impl ikigai_core::Endpoint for ReferenceEndpoint {
             if let Ok(query) = inv.inline_str("query") {
                 if query.contains("SELECT ?item ?number ?title ?status WHERE") {
                     self.hits.fetch_add(1, Ordering::Relaxed);
+                    // A read of named items (a narrowed `next`) runs the original query over
+                    // the same names: the old answer, once per read.
                     let original = original_query();
+                    let original = match query.find("VALUES ?item {") {
+                        Some(at) => {
+                            let end = query[at..].find('}').map_or(query.len(), |e| at + e + 1);
+                            original.replacen(
+                                &format!("GRAPH <{G}> {{ "),
+                                &format!("GRAPH <{G}> {{ {} ", &query[at..end]),
+                                1,
+                            )
+                        }
+                        None => original,
+                    };
                     let request = ikigai_core::Request::new(
                         ikigai_core::Verb::Source,
                         ikigai_core::Iri::parse("urn:iki:store:graph-select").unwrap(),
@@ -354,9 +367,10 @@ fn differential(n: usize) {
         let new = source(&kernel, "urn:iki:ledger:next", args);
         assert_eq!(old, new, "{n} items, {args:?}");
     }
-    assert_eq!(
-        hits.load(Ordering::Relaxed),
-        2,
+    // One whole-ledger read for the unnarrowed comparison; the narrowed one reads the admitted
+    // items and their blockers, each through the original query.
+    assert!(
+        hits.load(Ordering::Relaxed) >= 2,
         "the original query ran for each comparison"
     );
 }

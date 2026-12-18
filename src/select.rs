@@ -404,11 +404,8 @@ async fn ready_inner(
     // ★ Only what readiness and the policies read unless `full` (ledger #3257); [`complete`]
     // reloads the items an answer shows. A narrowed `next` reads only the admitted items and
     // what deciding them needs (ledger #5111): [`narrowed_pool`].
-    // ★ A ready condition that waits on an open item keeps the whole-ledger read: a cycle
-    // through a condition is refused wherever it is, and finding one needs every open item.
-    let whole = admitted.is_none() || holds.values().any(|hold| !hold.open_parties.is_empty());
     let pool = match &admitted {
-        _ if whole => {
+        None => {
             let open = if full {
                 model::load_open_items(client).await?
             } else {
@@ -438,7 +435,6 @@ async fn ready_inner(
             }
         }
         Some(admitted) => narrowed_pool(client, admitted, full, &holds).await?,
-        None => unreachable!("whole covers an unnarrowed call"),
     };
     let Pool {
         open,
@@ -663,22 +659,24 @@ async fn narrowed_pool(
         }
     }
     let waiting = holds.values().any(|hold| !hold.open_parties.is_empty());
-    // A superset, through closed items too: whether each is open is asked once, below.
-    let reach = |waits: bool, both: bool, open: Option<&BTreeSet<String>>| -> BTreeSet<String> {
+    // A superset, through closed items too: whether each is open is asked once, below. `up`
+    // walks to blockers, `down` to what an item blocks, `parties` to the open parties of a
+    // ready condition.
+    let reach = |up: bool, down: bool, parties: bool, open: Option<&BTreeSet<String>>| {
         let live = |iri: &str| open.is_none_or(|open| open.contains(iri));
         let mut seen: BTreeSet<String> = admitted.iter().cloned().collect();
         let mut stack: Vec<&str> = admitted.iter().map(String::as_str).collect();
         while let Some(node) = stack.pop() {
             let mut next: Vec<&str> = Vec::new();
-            if waits || both {
+            if up {
                 next.extend(reverse.get(node).into_iter().flatten().copied());
             }
-            if waits {
+            if parties {
                 if let Some(hold) = holds.get(node) {
                     next.extend(hold.open_parties.iter().map(String::as_str));
                 }
             }
-            if both || !waits {
+            if down {
                 next.extend(all.get(node).into_iter().flatten().map(String::as_str));
             }
             for to in next {
@@ -690,11 +688,18 @@ async fn narrowed_pool(
         }
         seen
     };
-    // What a cycle could reach an admitted item through, or be reached from: every
-    // ancestor and every descendant over `blocks`.
-    let mut wanted = reach(false, true, None);
+    // What a cycle can change an answer through: the ancestors and descendants of the
+    // admitted items over `blocks` (a cycle node that reaches one, or is reached from one, is
+    // itself one of them), and, when a ready condition waits on an open item, whatever an
+    // admitted item waits for.
+    let blocks_reach = |open: Option<&BTreeSet<String>>| {
+        let mut scope = reach(true, false, false, open);
+        scope.extend(reach(false, true, false, open));
+        scope
+    };
+    let mut wanted = blocks_reach(None);
     if waiting {
-        wanted.extend(reach(true, false, None));
+        wanted.extend(reach(true, false, true, None));
     }
     let open_set = model::open_among(client, &wanted).await?;
     let universe: BTreeSet<String> = open_set;
@@ -732,8 +737,10 @@ async fn narrowed_pool(
         model::load_open_for_readiness_of(client, &admitted_open).await?
     };
     open.extend(model::load_open_for_readiness_of(client, &blockers).await?);
-    let blocks_scope = reach(false, true, Some(&universe));
-    let waits_scope = waiting.then(|| reach(true, false, Some(&universe)));
+    // One order over both reads, as the whole-ledger read gives it.
+    model::sort_items_newest_first(&mut open);
+    let blocks_scope = blocks_reach(Some(&universe));
+    let waits_scope = waiting.then(|| reach(true, false, true, Some(&universe)));
     Ok(Pool {
         open,
         universe,
