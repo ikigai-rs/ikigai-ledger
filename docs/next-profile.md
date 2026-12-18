@@ -391,3 +391,67 @@ Two more changes were measured and dropped:
   starts from the open items and probes each predicate once per item, so a sparse
   predicate got slower: `about` went from 0.3 ms to 298 ms, and `blocks` from 16 ms to
   316 ms. Whether it pays depends on how dense a predicate is, so it is not a narrow fix.
+
+## Narrowed `next` (ledger #5111)
+
+A narrowed `next` (`kind=`, `labels=`, …) reads the admitted items, their open blockers, and
+whether each item upstream or downstream of an admitted one is open, rather than every open
+item.
+
+### In plain words
+
+- **A filter that admits few items is much faster.** On the operator's queue shape, `kind=`
+  the rare kind goes from 109 ms to 3 ms on the plain face and from 529 ms to 3 ms on the
+  JSON face.
+- ⚠ **A filter that admits many items is much SLOWER. This is a regression.** `labels=gpu`
+  admits a third of the open items. With it, a cold `next` takes 1.8 to 4.3 times as long on
+  the plain face and 2.9 to 6.6 times as long on the JSON face. At 50,000 open items with four
+  closed per open, the JSON face goes from 22.7 s to 123.4 s. Before, two of the four cases
+  at 50,000 open items finished inside the operator's 15 s budget; after, none does.
+- **Warm calls and answers are unchanged.** Warm calls are the same within 0.1 ms. Every
+  answer has the same byte count before and after.
+- The slow part has not been broken down by step. The likely cause is that the narrowed reads
+  name every admitted item in `VALUES` lists (up to 256 KiB, about 4,000 IRIs a list): the
+  readiness read, the label/`about`/`blocks` fill, and the open-status check of the graph
+  around them. For thousands of items, that costs more than one scan of the open items.
+
+### Before and after
+
+Cold is the median of 3 calls, each after a write; warm is one call repeated with no write
+between. All times are in milliseconds. "After ÷ before" above 1 is slower.
+
+| Shape | Filter | Face | Cold, before | Cold, after | After ÷ before | Warm, before | Warm, after | Answer bytes |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 537 open, 24 closed per open (~12,900) | `kind=` rare | plain | 109.2 | 3.1 | 0.03 (35× faster) | 0.0 | 0.0 | 116 |
+| 537 open, 24 closed per open (~12,900) | `kind=` rare | JSON | 528.9 | 3.0 | 0.01 (176× faster) | 0.0 | 0.0 | 180 |
+| 20,000 open, 1 closed per open | `labels=gpu` | plain | 3,322.4 | 8,943.4 | **2.69** | 0.3 | 0.2 | 651,961 |
+| 20,000 open, 1 closed per open | `labels=gpu` | JSON | 2,845.9 | 10,324.1 | **3.63** | 1.5 | 1.5 | 5,473,732 |
+| 20,000 open, 4 closed per open | `labels=gpu` | plain | 7,607.7 | 13,860.3 | **1.82** | 0.2 | 0.2 | 651,960 |
+| 20,000 open, 4 closed per open | `labels=gpu` | JSON | 6,930.7 | 20,282.6 | **2.93** | 1.5 | 1.5 | 5,473,729 |
+| 50,000 open, 1 closed per open | `labels=gpu` | plain | 11,165.1 | 47,900.4 | **4.29** | 0.5 | 0.5 | 1,633,143 |
+| 50,000 open, 1 closed per open | `labels=gpu` | JSON | 9,411.6 | 61,752.5 | **6.56** | 3.4 | 3.4 | 13,686,442 |
+| 50,000 open, 4 closed per open | `labels=gpu` | plain | 25,894.6 | 65,474.8 | **2.53** | 0.6 | 0.5 | 1,661,496 |
+| 50,000 open, 4 closed per open | `labels=gpu` | JSON | 22,660.4 | 123,355.1 | **5.44** | 3.6 | 3.6 | 13,754,840 |
+
+Every call uses `limit=0`. The harness does not count the items each call evaluates, so this
+table has no such column. `labels=gpu` admits about a third of the open items, and the rare
+`kind=` admits one.
+
+### How it was measured
+
+- **Machine:** Apple M5 Max, 18 cores, 128 GiB of memory, macOS (Darwin 27.2). Rust 1.100.1,
+  release profile (`cargo test --release`), ikigai-core 0.5.18, ikigai-store 0.7.3,
+  oxigraph 0.5.14 and spareval 0.2.10 on both sides (a fresh resolve; this crate commits no
+  lock).
+- **Before:** the merge base `7fa1c5d` (0.27.8), with only `tests/next_profile.rs` copied in
+  from this branch. It compiled there unchanged. **After:** this branch at `c3a5d78`.
+- **Run count:** one full run each (before, then after), one after the other on an otherwise
+  idle machine, never at the same time. Then the 20,000 size and the operator shape again
+  (`NEXT_PROFILE_SIZES=20000`) in the other order (after, then before), to rule out order and
+  heat effects. The second pass agreed within 13% (most cases within 2%): before 106.6, 509.6,
+  3,285.7, 2,822.8, 7,549.5, 6,865.4 ms; after 3.1, 3.0, 8,989.7, 11,641.1, 13,623.7,
+  20,191.2 ms. The table shows the first pass.
+
+```sh
+cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+```

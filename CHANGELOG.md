@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (0.27.9)
+
+- A `next` that narrows (`kind`, `labels`, `without`, `about`, `parent` or a search) no longer reads every open item (ledger #5111). The filter runs in the store first; `next` then reads the admitted items, the open items that block them, and only whether each item upstream (blocking, directly or not) or downstream (blocked, directly or not) of an admitted one is open, plus, for a ready condition that waits on an open item, what the admitted items wait for. Its answers are unchanged, byte for byte (`tests/next_narrowed_oracle.rs`). **One intended behavior change:** a `blocks` cycle, or a cycle through a ready condition, that no admitted item is upstream or downstream of (or waits for) no longer makes a narrowed `next` refuse; a cycle elsewhere in the same connected graph does not count either. An unnarrowed `next` still refuses for any cycle. Nothing persisted changes.
+
 ## Unreleased (0.27.8)
 
 - **Upgrade every host serving `next` or accepting claims for a ledger before declaring a ready condition.** Older releases ignore `ledger:readyWhen` and can offer or claim a held item. The declaring write names this risk. A 0.27.6 store needs no migration and items without a ready condition keep their existing readiness rules.

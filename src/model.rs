@@ -2186,6 +2186,14 @@ pub async fn load_open_items(client: &StoreClient<'_, '_>) -> Result<Vec<Item>> 
     load(client, &Filter::default(), None).await
 }
 
+/// [`load_open_items`] of only the open items among `iris`.
+pub async fn load_open_items_of(
+    client: &StoreClient<'_, '_>,
+    iris: &[String],
+) -> Result<Vec<Item>> {
+    load(client, &Filter::default(), Some(iris)).await
+}
+
 /// The IRIs a filter admits, unbounded — so a caller can compute over the whole ledger
 /// and narrow afterwards, rather than computing over the narrowed set.
 ///
@@ -2415,6 +2423,141 @@ async fn load_counted(
 /// open item's whole record through [`load_open_items`], and at 113,200 open items that
 /// load took 48 s and its fill 86 s.
 pub async fn load_open_for_readiness(client: &StoreClient<'_, '_>) -> Result<Vec<Item>> {
+    load_open_readiness(client, None).await
+}
+
+/// [`load_open_for_readiness`] of only the open items among `iris` (ledger #5111): a narrowed
+/// `next` reads what it admitted and the blockers that decide it, not the whole queue.
+pub async fn load_open_for_readiness_of(
+    client: &StoreClient<'_, '_>,
+    iris: &[String],
+) -> Result<Vec<Item>> {
+    load_open_readiness(client, Some(iris)).await
+}
+
+/// The `blocks` triples of the ledger, blocker to blocked, whatever either end's status: one
+/// scan of one sparse predicate, from which a narrowed `next` finds what it must look at.
+pub(crate) async fn blocks_edges(
+    client: &StoreClient<'_, '_>,
+) -> Result<BTreeMap<String, Vec<String>>> {
+    let query = format!(
+        "SELECT ?item ?o WHERE {{ {} }}",
+        client.in_graph(&format!("?item <{}> ?o .", v::BLOCKS))
+    );
+    let mut edges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in client.select(&query).await? {
+        if let (Some(from), Some(to)) = (row.get("item"), row.get("o")) {
+            edges
+                .entry(from.value.clone())
+                .or_default()
+                .push(to.value.clone());
+        }
+    }
+    for targets in edges.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    Ok(edges)
+}
+
+/// Which of `iris` are open items: only their status is read.
+pub(crate) async fn open_among<S: AsRef<str>>(
+    client: &StoreClient<'_, '_>,
+    iris: impl IntoIterator<Item = S>,
+) -> Result<BTreeSet<String>> {
+    let mut open = BTreeSet::new();
+    for list in values_lists(iris)? {
+        let query = format!(
+            "SELECT DISTINCT ?item WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "VALUES ?item {{ {list} }}\n{} FILTER EXISTS {{ ?item <{}> <{}> }}",
+                listed_pattern(),
+                v::STATUS,
+                v::OPEN
+            ))
+        );
+        for row in client.select(&query).await? {
+            if let Some(item) = row.get("item") {
+                open.insert(item.value.clone());
+            }
+        }
+    }
+    Ok(open)
+}
+
+async fn load_open_readiness(
+    client: &StoreClient<'_, '_>,
+    only: Option<&[String]>,
+) -> Result<Vec<Item>> {
+    let leads: Vec<String> = match only {
+        None => vec![String::new()],
+        Some(iris) => values_lists(iris)?
+            .into_iter()
+            .map(|list| format!("VALUES ?item {{ {list} }}\n"))
+            .collect(),
+    };
+    let mut rows = Vec::new();
+    for lead in &leads {
+        rows.extend(load_open_readiness_rows(client, lead).await?);
+    }
+    let mut items = items_from_rows(&rows);
+    if only.is_some() {
+        fill_readiness_by_values(client, &mut items).await?;
+    } else {
+        fill_by_scan(client, &mut items, &[v::LABEL, v::ABOUT, v::BLOCKS]).await?;
+    }
+    Ok(items)
+}
+
+/// Labels, `about` and `blocks` of `items`, named in `VALUES` lists: cost follows the items,
+/// not the graph.
+async fn fill_readiness_by_values(client: &StoreClient<'_, '_>, items: &mut [Item]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let at: HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.iri.clone(), i))
+        .collect();
+    for values in values_lists(items.iter().map(|item| item.iri.as_str()))? {
+        let query = format!(
+            "SELECT ?item ?p ?o WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "VALUES ?item {{ {values} }}\n?item ?p ?o .\n\
+                 FILTER(?p IN (<{}>, <{}>, <{}>))",
+                v::LABEL,
+                v::ABOUT,
+                v::BLOCKS,
+            ))
+        );
+        for row in client.select(&query).await? {
+            let (Some(subject), Some(p), Some(o)) = (row.get("item"), row.get("p"), row.get("o"))
+            else {
+                continue;
+            };
+            let Some(&i) = at.get(&subject.value) else {
+                continue;
+            };
+            let item = &mut items[i];
+            let list = match p.value.as_str() {
+                p if p == v::LABEL => &mut item.labels,
+                p if p == v::ABOUT => &mut item.about,
+                p if p == v::BLOCKS => &mut item.blocks,
+                _ => continue,
+            };
+            list.push(o.value.clone());
+        }
+    }
+    for item in items.iter_mut() {
+        item.labels.sort();
+        item.about.sort();
+        item.blocks.sort();
+    }
+    Ok(())
+}
+
+async fn load_open_readiness_rows(client: &StoreClient<'_, '_>, lead: &str) -> Result<Vec<Row>> {
     // Bind open subjects before the optional joins. EXISTS preserves every stored status
     // value on a subject that also has open, including hand-edited multiple statuses.
     // Keep the store's ordering: it decides which row supplies single-valued fields when
@@ -2430,7 +2573,7 @@ pub async fn load_open_for_readiness(client: &StoreClient<'_, '_>) -> Result<Vec
          ?modified ?state ?expires ?awaiting WHERE {{ {} }} \
          ORDER BY DESC({RECENCY}) DESC(?number)",
         client.in_graph(&format!(
-            "{{ SELECT ?item ?number ?title ?status WHERE {{ {listed} {filters} }} }}\n\
+            "{{ SELECT ?item ?number ?title ?status WHERE {{ {lead}{listed} {filters} }} }}\n\
              OPTIONAL {{ ?item <{created}> ?created }}\n\
              OPTIONAL {{ ?item <{modified}> ?modified }}\n\
              OPTIONAL {{ ?item <{type_}> ?kind . FILTER(?kind != <{item_class}>) }}\n\
@@ -2454,10 +2597,7 @@ pub async fn load_open_for_readiness(client: &StoreClient<'_, '_>) -> Result<Vec
             filters = format_args!("FILTER EXISTS {{ ?item <{}> <{}> }}", v::STATUS, v::OPEN),
         ))
     );
-    let rows = client.select(&query).await?;
-    let mut items = items_from_rows(&rows);
-    fill_by_scan(client, &mut items, &[v::LABEL, v::ABOUT, v::BLOCKS]).await?;
-    Ok(items)
+    client.select(&query).await
 }
 
 /// `items` replaced by their full records, in the same order — for the few items an answer
@@ -2590,6 +2730,24 @@ async fn fill_by_scan(
 /// #1423). A quarter of the bound leaves the rest of any query here ample room.
 const VALUES_BUDGET: usize = 256 * 1024;
 
+/// A smaller budget, for a test that must cross a list boundary without filing thousands of
+/// items; 0 is "the budget above".
+static VALUES_BUDGET_FOR_TESTS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Cut `VALUES` lists at `bytes` instead of [`VALUES_BUDGET`] (0 restores it). Tests only.
+#[doc(hidden)]
+pub fn set_values_budget_for_tests(bytes: usize) {
+    VALUES_BUDGET_FOR_TESTS.store(bytes, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn values_budget() -> usize {
+    match VALUES_BUDGET_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => VALUES_BUDGET,
+        bytes => bytes,
+    }
+}
+
 /// `iris` as the bodies of `VALUES` lists (`<a> <b> …`), in order, each under
 /// [`VALUES_BUDGET`] bytes: one query per list, and the caller joins the answers.
 pub(crate) fn values_lists<S: AsRef<str>>(
@@ -2599,7 +2757,7 @@ pub(crate) fn values_lists<S: AsRef<str>>(
     let mut list = String::new();
     for iri in iris {
         let term = sparql::iri(iri.as_ref(), "item")?;
-        if !list.is_empty() && list.len() + 1 + term.len() > VALUES_BUDGET {
+        if !list.is_empty() && list.len() + 1 + term.len() > values_budget() {
             lists.push(std::mem::take(&mut list));
         }
         if !list.is_empty() {
@@ -3539,13 +3697,20 @@ fn items_from_rows(rows: &[Row]) -> Vec<Item> {
         .filter_map(|iri| item_from_rows(&groups[iri]))
         .collect();
     // Match the page query, including an IRI tie-break for duplicate numbers.
+    sort_items_newest_first(&mut items);
+    items
+}
+
+/// The order of an item query: most recently modified first, then the higher number, then the
+/// IRI. Reads made in parts (one per `VALUES` list, or admitted items and blockers apart) are
+/// merged with it, so the order does not depend on how they were cut.
+pub(crate) fn sort_items_newest_first(items: &mut [Item]) {
     items.sort_by(|a, b| {
         b.modified
             .cmp(&a.modified)
             .then(b.number.cmp(&a.number))
             .then(a.iri.cmp(&b.iri))
     });
-    items
 }
 
 /// One subject's rows → an [`Item`], or `None` when the reader cannot list it: no readable

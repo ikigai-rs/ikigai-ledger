@@ -221,12 +221,33 @@ fn measure(conditions: bool) {
 struct ReferenceStore {
     inner: std::sync::Arc<dyn ikigai_core::Space>,
     reference: std::sync::Arc<AtomicBool>,
-    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    hits: std::sync::Arc<Hits>,
 }
 struct ReferenceEndpoint {
     inner: std::sync::Arc<dyn ikigai_core::Endpoint>,
     reference: std::sync::Arc<AtomicBool>,
-    hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    hits: std::sync::Arc<Hits>,
+}
+/// The readiness reads one `next` issued, by how they were answered.
+#[derive(Default)]
+struct Hits {
+    /// Answered by the original query over the whole ledger (the reference, unnarrowed).
+    whole: std::sync::atomic::AtomicUsize,
+    /// Answered by the original query over the read's own `VALUES` list (the reference,
+    /// narrowed).
+    listed: std::sync::atomic::AtomicUsize,
+    /// Passed through to the store as the new code wrote them (the reference off).
+    passed: std::sync::atomic::AtomicUsize,
+}
+impl Hits {
+    /// `(whole, listed, passed)` since the last call, and zero again.
+    fn take(&self) -> (usize, usize, usize) {
+        (
+            self.whole.swap(0, Ordering::Relaxed),
+            self.listed.swap(0, Ordering::Relaxed),
+            self.passed.swap(0, Ordering::Relaxed),
+        )
+    }
 }
 impl ikigai_core::Space for ReferenceStore {
     fn resolve(
@@ -253,22 +274,41 @@ impl ikigai_core::Endpoint for ReferenceEndpoint {
         &self,
         inv: &ikigai_core::Invocation<'_>,
     ) -> ikigai_core::Result<ikigai_core::Representation> {
-        if self.reference.load(Ordering::Relaxed)
-            && inv.request.target.as_str() == "urn:iki:store:graph-select"
-        {
-            if let Ok(query) = inv.inline_str("query") {
-                if query.contains("SELECT ?item ?number ?title ?status WHERE") {
-                    self.hits.fetch_add(1, Ordering::Relaxed);
-                    let original = original_query();
-                    let request = ikigai_core::Request::new(
-                        ikigai_core::Verb::Source,
-                        ikigai_core::Iri::parse("urn:iki:store:graph-select").unwrap(),
-                    )
-                    .with_arg("graph", ikigai_core::ArgRef::Inline(G.as_bytes().to_vec()))
-                    .with_arg("query", ikigai_core::ArgRef::Inline(original.into_bytes()));
-                    return inv.issue(request).await;
-                }
+        let readiness = (inv.request.target.as_str() == "urn:iki:store:graph-select")
+            .then(|| inv.inline_str("query").ok())
+            .flatten()
+            .filter(|query| query.contains("SELECT ?item ?number ?title ?status WHERE"));
+        if let Some(query) = readiness {
+            if !self.reference.load(Ordering::Relaxed) {
+                self.hits.passed.fetch_add(1, Ordering::Relaxed);
+                return self.inner.invoke(inv).await;
             }
+            // A read of named items (a narrowed `next`) runs the original query over the same
+            // names: the old answer, once per read. A read with no names runs it over the
+            // whole ledger.
+            let original = original_query();
+            let original = match query.find("VALUES ?item {") {
+                Some(at) => {
+                    self.hits.listed.fetch_add(1, Ordering::Relaxed);
+                    let end = query[at..].find('}').map_or(query.len(), |e| at + e + 1);
+                    original.replacen(
+                        &format!("GRAPH <{G}> {{ "),
+                        &format!("GRAPH <{G}> {{ {} ", &query[at..end]),
+                        1,
+                    )
+                }
+                None => {
+                    self.hits.whole.fetch_add(1, Ordering::Relaxed);
+                    original
+                }
+            };
+            let request = ikigai_core::Request::new(
+                ikigai_core::Verb::Source,
+                ikigai_core::Iri::parse("urn:iki:store:graph-select").unwrap(),
+            )
+            .with_arg("graph", ikigai_core::ArgRef::Inline(G.as_bytes().to_vec()))
+            .with_arg("query", ikigai_core::ArgRef::Inline(original.into_bytes()));
+            return inv.issue(request).await;
         }
         self.inner.invoke(inv).await
     }
@@ -319,7 +359,7 @@ impl ikigai_core::CachePolicy for NoCache {
 fn differential(n: usize) {
     use ikigai_core::{Fallback, Space};
     let reference = Arc::new(AtomicBool::new(false));
-    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = Arc::new(Hits::default());
     let store = Arc::new(ikigai_store::space(
         ikigai_store::DurableStore::in_memory().unwrap(),
     )) as Arc<dyn Space>;
@@ -344,21 +384,42 @@ fn differential(n: usize) {
         "urn:iki:store:graph-update",
         &[("graph", G), ("content", &odd)],
     );
-    for args in [
-        &[("limit", "0")][..],
-        &[("limit", "0"), ("labels", "rust")][..],
+    hits.take();
+    for (args, narrowed) in [
+        (&[("limit", "0")][..], false),
+        (&[("limit", "0"), ("labels", "rust")][..], true),
     ] {
         reference.store(true, Ordering::Relaxed);
         let old = source(&kernel, "urn:iki:ledger:next", args);
+        let (whole, listed, passed) = hits.take();
+        assert_eq!(
+            passed, 0,
+            "{args:?}: a readiness read bypassed the reference"
+        );
         reference.store(false, Ordering::Relaxed);
         let new = source(&kernel, "urn:iki:ledger:next", args);
+        let (_, _, reads) = hits.take();
         assert_eq!(old, new, "{n} items, {args:?}");
+        if narrowed {
+            // The narrowed `next` reads the admitted items and their blockers by name: each of
+            // those reads, and no other, went through the original query, and none read the
+            // whole ledger.
+            assert!(reads >= 1, "{args:?}: no readiness read");
+            assert_eq!(
+                (whole, listed),
+                (0, reads),
+                "{args:?}: the original query ran once per narrowed read"
+            );
+        } else {
+            // The unnarrowed `next` reads the whole ledger once, through the original query.
+            assert_eq!(reads, 1, "{args:?}: one readiness read");
+            assert_eq!(
+                (whole, listed),
+                (1, 0),
+                "{args:?}: the original query ran once over the whole ledger"
+            );
+        }
     }
-    assert_eq!(
-        hits.load(Ordering::Relaxed),
-        2,
-        "the original query ran for each comparison"
-    );
 }
 #[test]
 fn ranked_answer_matches_original_query() {
