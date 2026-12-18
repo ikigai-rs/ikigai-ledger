@@ -1,8 +1,9 @@
 # The missing query (docs/design/close-condition.md, "The check: one SPARQL template").
 #
 # One row per thing still missing from an item's close condition: a requirement with too few
-# parties, a party item that is open or not closed done, a party in another ledger (whose close
-# this ledger cannot read), or a party and an evidence kind it has not shown. The empty answer
+# parties, a party item that is open or not closed done (here, or in another ledger as its mirror
+# here shows it), a party whose mirror an older release wrote, a `related` party in another
+# ledger (whose close this ledger cannot read), or a party and an evidence kind it has not shown. The empty answer
 # means the condition holds.
 #
 # The ledger fills these placeholders, never from a caller:
@@ -124,16 +125,46 @@ SELECT ?req ?party ?why ?kind ?principal ?withdrawn WHERE {
               }))
         # BULK_PARTY_NUMBER
       } UNION {
-        # Item parties in another ledger: this ledger holds only a mirror of them, with no
-        # close reason and no evidence, so each counts as missing (step 1 of the design).
-        { VALUES ?req { $REQUIREMENTS } VALUES ?m { $AWAY }
-          ?m a ledger:Mirror ; ledger:onItem $ITEM ; ledger:linkType ?link ;
-             ledger:mirrorOf ?party ; ledger:linkPresent true .
-          ?req ledger:partyLink ?link }
-        UNION { VALUES ?req { $REQUIREMENTS } VALUES ?k { $AWAY }
-                ?req ledger:partyLink ledger:related .
-                ?k a ledger:Link ; ledger:onItem $ITEM ; ledger:linkType ledger:related ;
-                   ledger:linkTarget ?party }
+        # Item parties in another ledger, read through their mirror (ledger #5136, step 3). A
+        # mirror of format 2 carries the subject's open bit, its standing close reason and its
+        # evidence IRIs, and the party falls short as a party here does. A mirror written by an
+        # older release carries neither, so its party is missing until a refresh rewrites it.
+        VALUES ?req { $REQUIREMENTS } VALUES ?m { $AWAY }
+        ?m a ledger:Mirror ; ledger:onItem $ITEM ; ledger:linkType ?link ;
+           ledger:mirrorOf ?party ; ledger:linkPresent true .
+        ?req ledger:partyLink ?link .
+        { BIND("mirror from an older release" AS ?why) }
+        UNION { BIND("open" AS ?why) } UNION { BIND("closed, not done" AS ?why) }
+        UNION { VALUES ?req { $REQUIREMENTS }
+                ?req ledger:evidenceKind ?kind .
+                OPTIONAL { VALUES (?kind ?pattern) { $KINDS } }
+                BIND("evidence missing" AS ?why) }
+        FILTER(
+          (?why = "mirror from an older release"
+           && NOT EXISTS { VALUES ?m { $AWAY } ?m ledger:mirrorFormat ?format .
+                           FILTER(?format >= 2) })
+          || (EXISTS { VALUES ?m { $AWAY } ?m ledger:mirrorFormat ?format2 .
+                       FILTER(?format2 >= 2) }
+              && ((?why = "open"
+                   && NOT EXISTS { VALUES ?m { $AWAY } ?m ledger:subjectOpen false })
+                  || (?why = "closed, not done"
+                      && EXISTS { VALUES ?m { $AWAY } ?m ledger:subjectOpen false }
+                      && NOT EXISTS { VALUES ?m { $AWAY }
+                                      ?m ledger:subjectClosedReason ledger:done })
+                  # Closed done, and the mirrored standing close shows no evidence of this kind.
+                  || (?why = "evidence missing"
+                      && EXISTS { VALUES ?m { $AWAY }
+                                  ?m ledger:subjectOpen false ;
+                                     ledger:subjectClosedReason ledger:done }
+                      && NOT EXISTS { VALUES ?m { $AWAY } ?m ledger:subjectEvidence ?e .
+                                      FILTER(REGEX(STR(?e), ?pattern)) }))))
+      } UNION {
+        # A `related` edge into another ledger has no mirror, so this ledger cannot read its
+        # party's close at all: it counts as missing.
+        VALUES ?req { $REQUIREMENTS } VALUES ?k { $AWAY }
+        ?req ledger:partyLink ledger:related .
+        ?k a ledger:Link ; ledger:onItem $ITEM ; ledger:linkType ledger:related ;
+           ledger:linkTarget ?party
         BIND("in another ledger" AS ?why)
       } UNION {
         # Principal parties: no acknowledgment standing, or a kind none of them shows. Only the
