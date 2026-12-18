@@ -311,7 +311,9 @@ fn current_state<'l>(lifecycle: &'l Lifecycle, item: &Item) -> Option<&'l Lifecy
 }
 
 /// Compute the ready set among the open items a filter admits. Blocks, condition holds, cycle
-/// detection and leverage are computed over **every** open item, never only the admitted ones.
+/// detection and leverage are computed over everything an admitted item depends on or unblocks,
+/// never only the admitted ones; with no narrowing filter that is every open item. A `blocks`
+/// cycle connected to no admitted item does not refuse a narrowed call (ledger #5111).
 /// This entry point checks ready conditions with no registered evidence kinds.
 ///
 /// # Errors
@@ -658,18 +660,21 @@ async fn narrowed_pool(
     }
     let waiting = holds.values().any(|hold| !hold.open_parties.is_empty());
     // A superset, through closed items too: whether each is open is asked once, below.
-    let reach = |waits: bool, open: Option<&BTreeSet<String>>| -> BTreeSet<String> {
+    let reach = |waits: bool, both: bool, open: Option<&BTreeSet<String>>| -> BTreeSet<String> {
         let live = |iri: &str| open.is_none_or(|open| open.contains(iri));
         let mut seen: BTreeSet<String> = admitted.iter().cloned().collect();
         let mut stack: Vec<&str> = admitted.iter().map(String::as_str).collect();
         while let Some(node) = stack.pop() {
             let mut next: Vec<&str> = Vec::new();
-            if waits {
+            if waits || both {
                 next.extend(reverse.get(node).into_iter().flatten().copied());
+            }
+            if waits {
                 if let Some(hold) = holds.get(node) {
                     next.extend(hold.open_parties.iter().map(String::as_str));
                 }
-            } else {
+            }
+            if both || !waits {
                 next.extend(all.get(node).into_iter().flatten().map(String::as_str));
             }
             for to in next {
@@ -681,12 +686,11 @@ async fn narrowed_pool(
         }
         seen
     };
-    let mut wanted = reach(false, None);
-    for item in admitted {
-        wanted.extend(reverse.get(item.as_str()).into_iter().flatten().map(|s| s.to_string()));
-    }
+    // What a cycle could reach an admitted item through, or be reached from: every
+    // ancestor and every descendant over `blocks`.
+    let mut wanted = reach(false, true, None);
     if waiting {
-        wanted.extend(reach(true, None));
+        wanted.extend(reach(true, false, None));
     }
     let open_set = model::open_among(client, &wanted).await?;
     let universe: BTreeSet<String> = open_set;
@@ -724,19 +728,8 @@ async fn narrowed_pool(
         model::load_open_for_readiness_of(client, &admitted_open).await?
     };
     open.extend(model::load_open_for_readiness_of(client, &blockers).await?);
-    let blocks_scope = {
-        let mut seen: BTreeSet<String> = admitted_open.iter().cloned().collect();
-        let mut stack: Vec<&String> = admitted_open.iter().collect();
-        while let Some(node) = stack.pop() {
-            for to in edges.get(node).into_iter().flatten() {
-                if seen.insert(to.clone()) {
-                    stack.push(to);
-                }
-            }
-        }
-        seen
-    };
-    let waits_scope = waiting.then(|| reach(true, Some(&universe)));
+    let blocks_scope = reach(false, true, Some(&universe));
+    let waits_scope = waiting.then(|| reach(true, false, Some(&universe)));
     Ok(Pool {
         open,
         universe,

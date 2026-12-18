@@ -391,3 +391,10 @@ Two more changes were measured and dropped:
   starts from the open items and probes each predicate once per item, so a sparse
   predicate got slower: `about` went from 0.3 ms to 298 ms, and `blocks` from 16 ms to
   316 ms. Whether it pays depends on how dense a predicate is, so it is not a narrow fix.
+
+## Narrowed `next` (ledger #5111)
+
+A narrowed `next` (`kind=`, `labels=`, …) now reads the admitted items and what decides them
+rather than every open item. **Measurements: Blocked.** The worker's time box ended before
+the release-mode runs of `next_profile` at 20,000 and 50,000 open items and the 537-open /
+12,700-closed operator shape could be made, so no before/after medians are claimed here.

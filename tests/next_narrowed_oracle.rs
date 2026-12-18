@@ -14,7 +14,26 @@
 mod common;
 
 use common::*;
-use ikigai_core::{Capability, Kernel};
+use ikigai_core::{Capability, Clock, Fallback, Kernel, Space, Time};
+use ikigai_store::DurableStore;
+use std::sync::Arc;
+
+/// A clock that never moves: a ledger that reads more to answer must not answer differently.
+struct Frozen;
+impl Clock for Frozen {
+    fn now(&self) -> Time {
+        Time::from_millis(1_789_430_400_000)
+    }
+}
+
+fn frozen_kernel() -> Kernel {
+    let space = Fallback::new(vec![
+        Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space()) as Arc<dyn Space>,
+    ]);
+    Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+        .with_clock(Arc::new(Frozen))
+}
 
 const KINDS: [&str; 3] = [
     "urn:example:ledger:Job",
@@ -41,8 +60,22 @@ fn fnv(text: &str) -> u64 {
     })
 }
 
+/// Item IRIs end in a random suffix, new in each run: name them by their kind alone.
+fn steady(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find(":item:") {
+        let (head, tail) = rest.split_at(at + ":item:".len());
+        out.push_str(head);
+        out.push('~');
+        rest = tail.trim_start_matches(|c: char| c.is_ascii_alphanumeric());
+    }
+    out.push_str(rest);
+    out
+}
+
 fn corpus(cycle: bool) -> Kernel {
-    let kernel = kernel();
+    let kernel = frozen_kernel();
     let mut rng = Lcg(5111);
     let total = 70usize;
     for i in 0..total {
@@ -159,6 +192,10 @@ fn answers(kernel: &Kernel) -> Vec<(String, String)> {
                         Ok(text) => text,
                         Err(e) => format!("ERROR {e}"),
                     };
+                    let got = steady(&got);
+                    if let Ok(dir) = std::env::var("ORACLE_DUMP") {
+                        std::fs::write(format!("{dir}/{}", out.len()), &got).unwrap();
+                    }
                     out.push((key, format!("{} {:016x}", got.len(), fnv(&got))));
                 }
             }
@@ -174,14 +211,21 @@ fn every_face_answers_as_it_did_before_the_filter_was_pushed_down() {
     if std::env::var("ORACLE_WRITE").is_ok() {
         let text: String = got.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
         std::fs::write(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/next_narrowed_oracle.txt"),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/next_narrowed_oracle.txt"
+            ),
             text,
         )
         .unwrap();
         return;
     }
     let want: Vec<&str> = FIXTURE.lines().collect();
-    assert_eq!(want.len(), got.len(), "the fixture and the questions differ");
+    assert_eq!(
+        want.len(),
+        got.len(),
+        "the fixture and the questions differ"
+    );
     for ((key, value), line) in got.iter().zip(want) {
         assert_eq!(&format!("{key}\t{value}"), line);
     }

@@ -110,6 +110,9 @@ fn leverage_counts_what_a_candidate_unblocks_outside_the_filter() {
     );
 }
 
+/// (A cycle connected to no admitted item no longer refuses a narrowed call, ledger #5111:
+/// `tests/next_narrowed_oracle.rs`.)
+///
 /// A cycle upstream of an item the filter admits makes that item's readiness unknowable,
 /// so `next` refuses and names the cycle, filtered or not — rather than offering
 /// nothing and looking finished, or offering the item as if its blockers were not there.

@@ -2187,7 +2187,10 @@ pub async fn load_open_items(client: &StoreClient<'_, '_>) -> Result<Vec<Item>> 
 }
 
 /// [`load_open_items`] of only the open items among `iris`.
-pub async fn load_open_items_of(client: &StoreClient<'_, '_>, iris: &[String]) -> Result<Vec<Item>> {
+pub async fn load_open_items_of(
+    client: &StoreClient<'_, '_>,
+    iris: &[String],
+) -> Result<Vec<Item>> {
     load(client, &Filter::default(), Some(iris)).await
 }
 
