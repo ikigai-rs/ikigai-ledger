@@ -139,19 +139,104 @@ fn held(rows: &[(String, String)], predicate: &str) -> Vec<String> {
         .collect()
 }
 
-/// Rewrite the mirror as every release before 0.27.9 wrote it: the same facts, without
-/// `mirrorFormat`, `subjectClosedReason` and `subjectEvidence`.
+/// What the mirror in `default` names: its IRI, the item it is on, the link type and the
+/// subject, and the version and openness it holds.
+struct Held {
+    mirror: String,
+    target: String,
+    link: String,
+    subject: String,
+    version: i64,
+    open: bool,
+}
+
+fn held_mirror(kernel: &Kernel) -> Held {
+    let rows = mirror(kernel);
+    let one = |predicate: &str| held(&rows, predicate).remove(0);
+    let answer: Value = serde_json::from_str(&select(
+        kernel,
+        &format!(
+            "SELECT ?m WHERE {{ GRAPH <urn:iki:ledger:graph:default> {{ ?m a <{NS}Mirror> }} }}"
+        ),
+    ))
+    .unwrap();
+    Held {
+        mirror: answer["results"]["bindings"][0]["m"]["value"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        target: one("onItem"),
+        link: one("linkType"),
+        subject: one("mirrorOf"),
+        version: one("mirrorVersion").parse().unwrap(),
+        open: one("subjectOpen") == "true",
+    }
+}
+
+/// The triples every release from 0.17.0 to 0.27.8 wrote for a mirror (`write_mirror`'s
+/// template, unchanged in those releases): nine predicates, with their literal datatypes.
+fn older_template(m: &Held, open: bool, version: i64) -> String {
+    format!(
+        "<{mirror}> a <{NS}Mirror> ; <{NS}onItem> <{target}> ; <{NS}linkType> <{link}> ; \
+         <{NS}mirrorOf> <{subject}> ; <{NS}subjectOpen> \"{open}\"^^xsd:boolean ; \
+         <{NS}linkPresent> \"true\"^^xsd:boolean ; \
+         <{NS}mirrorVersion> \"{version}\"^^xsd:integer ; \
+         <{NS}committedAt> \"2026-01-01T00:00:00.000Z\"^^xsd:dateTime .",
+        mirror = m.mirror,
+        target = m.target,
+        link = m.link,
+        subject = m.subject,
+    )
+}
+
+const XSD: &str = "PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+
+/// Replace the mirror with one exactly as the 0.17.0 to 0.27.8 template writes it, by
+/// `INSERT DATA`, keeping the version and openness it held.
 fn as_an_older_release_wrote_it(kernel: &Kernel) {
+    let m = held_mirror(kernel);
     sink(
         kernel,
         "urn:iki:store:update",
         &[(
             "content",
             &format!(
-                "PREFIX ledger: <{NS}> WITH <urn:iki:ledger:graph:default> \
-                 DELETE {{ ?m ?p ?o }} WHERE {{ ?m a ledger:Mirror ; ?p ?o . \
-                 FILTER(?p IN (ledger:mirrorFormat, ledger:subjectClosedReason, \
-                               ledger:subjectEvidence)) }}"
+                "DELETE WHERE {{ GRAPH <urn:iki:ledger:graph:default> {{ <{}> ?p ?o }} }}",
+                m.mirror
+            ),
+        )],
+    );
+    sink(
+        kernel,
+        "urn:iki:store:update",
+        &[(
+            "content",
+            &format!(
+                "{XSD}INSERT DATA {{ GRAPH <urn:iki:ledger:graph:default> {{ {} }} }}",
+                older_template(&m, m.open, m.version)
+            ),
+        )],
+    );
+}
+
+/// The update an older host runs for the subject's change: 0.27.8's `write_mirror`, verbatim
+/// in its shape (replace everything, only while the held version is at most `version`).
+fn older_write(kernel: &Kernel, m: &Held, open: bool, version: i64) {
+    sink(
+        kernel,
+        "urn:iki:store:update",
+        &[(
+            "content",
+            &format!(
+                "{XSD}WITH <urn:iki:ledger:graph:default> \
+                 DELETE {{ <{mirror}> ?p ?o }} INSERT {{ {template} }} \
+                 WHERE {{ <{target}> a <{NS}Item> . \
+                   OPTIONAL {{ <{mirror}> <{NS}mirrorVersion> ?held }} \
+                   FILTER(!BOUND(?held) || ?held <= {version}) \
+                   OPTIONAL {{ <{mirror}> ?p ?o }} }}",
+                mirror = m.mirror,
+                target = m.target,
+                template = older_template(m, open, version),
             ),
         )],
     );
@@ -313,8 +398,8 @@ fn the_mirror_carries_the_standing_close_only_while_closed() {
     assert_eq!(held(&closed, "subjectEvidence"), [RUN, PULL]);
     assert_eq!(
         held(&closed, "mirrorVersion"),
-        [(version + 1).to_string()],
-        "a close adds one status event, and joining evidence adds none"
+        [(version + 2).to_string()],
+        "a close adds one status event, and joining evidence adds an edit event"
     );
 
     reopen_other(&kernel);
@@ -346,7 +431,7 @@ fn an_older_mirror_reads_as_missing_until_a_refresh_after_the_close() {
             "onItem",
             "subjectOpen",
         ],
-        "the 0.27.8 shape"
+        "the shape 0.17.0 to 0.27.8 wrote (its template is unchanged since 0.17.0)"
     );
     assert_eq!(whys(&kernel, "close"), ["mirror from an older release"]);
     let close = &document(&kernel, None)["close"];
@@ -380,9 +465,10 @@ fn an_older_mirror_reads_as_missing_until_a_refresh_after_the_close() {
     let refreshed = mirror(&kernel);
     assert_eq!(held(&refreshed, "mirrorFormat"), ["2"]);
     assert_eq!(held(&refreshed, "subjectEvidence"), [RUN]);
+    // Joining the close that stands is an edit, which adds an event: the version moves by one.
     assert_eq!(
-        held(&refreshed, "mirrorVersion"),
-        held(&fixture, "mirrorVersion")
+        held(&refreshed, "mirrorVersion")[0].parse::<i64>().unwrap(),
+        held(&fixture, "mirrorVersion")[0].parse::<i64>().unwrap() + 1
     );
     assert!(whys(&kernel, "close").is_empty());
 
@@ -465,4 +551,126 @@ fn an_older_release_reads_a_new_mirror_as_it_read_its_own() {
         new[0]
     );
     assert!(new[1].contains("in another ledger"), "{}", new[1]);
+}
+
+/// ★ Downgrade, then upgrade again: an older host that writes the mirror (its `write_mirror`
+/// replaces every triple, here for a reopen and then a re-close as `wontfix`) can never leave a
+/// stale `done` behind. The new facts are gone with the replaced mirror, so the party reads as
+/// an older mirror, never as a `done` the subject no longer has; the next 0.27.9 write restores
+/// format 2.
+#[test]
+fn an_older_hosts_write_never_leaves_a_stale_done_behind() {
+    for reclose in [None, Some("wontfix")] {
+        let kernel = host();
+        governed(&kernel, "close");
+        close_other(&kernel, &[("evidence", RUN)]);
+        assert!(whys(&kernel, "close").is_empty());
+        let before = held_mirror(&kernel);
+        assert!(!before.open);
+        assert_eq!(held(&mirror(&kernel), "mirrorFormat"), ["2"]);
+
+        // The reopen an older host runs: one more status event, so one more version.
+        reopen_other(&kernel);
+        let reopened = held_mirror(&kernel);
+        older_write(&kernel, &reopened, true, reopened.version);
+        let rows = mirror(&kernel);
+        for gone in ["mirrorFormat", "subjectClosedReason", "subjectEvidence"] {
+            assert!(held(&rows, gone).is_empty(), "{gone} survived: {rows:?}");
+        }
+        assert_eq!(held(&rows, "subjectOpen"), ["true"]);
+        assert_eq!(whys(&kernel, "close"), ["mirror from an older release"]);
+
+        if let Some(reason) = reclose {
+            // And its re-close as `wontfix`, written the same way at the next version.
+            close_other(&kernel, &[("reason", reason)]);
+            let closed = held_mirror(&kernel);
+            older_write(&kernel, &closed, false, closed.version + 1);
+            let rows = mirror(&kernel);
+            for gone in ["mirrorFormat", "subjectClosedReason", "subjectEvidence"] {
+                assert!(held(&rows, gone).is_empty(), "{gone} survived: {rows:?}");
+            }
+            assert_eq!(held(&rows, "subjectOpen"), ["false"]);
+            assert_eq!(whys(&kernel, "close"), ["mirror from an older release"]);
+            assert_eq!(met(&kernel, "close").trim(), "false");
+        }
+
+        // Upgraded again: the next write of this release restores format 2, and the party
+        // reads from it.
+        close_other(&kernel, &[("reason", "wontfix")]);
+        let again = mirror(&kernel);
+        assert_eq!(held(&again, "mirrorFormat"), ["2"]);
+        assert!(!whys(&kernel, "close").contains(&"mirror from an older release".to_string()));
+    }
+}
+
+/// The compare-and-set a mirror write is, run as this release runs it, from a snapshot
+/// (`rows`, a mirror read earlier): it lands only while the mirror holds no greater version.
+fn replay(kernel: &Kernel, m: &Held, rows: &[(String, String)]) {
+    let version = held(rows, "mirrorVersion")[0].clone();
+    let mut template = format!(
+        "{XSD}<{mirror}> a <{NS}Mirror> ; <{NS}onItem> <{target}> ; <{NS}linkType> <{link}> ; \
+         <{NS}mirrorOf> <{subject}> ; <{NS}subjectOpen> {open} ; \
+         <{NS}linkPresent> true ; <{NS}mirrorVersion> {version} ; \
+         <{NS}mirrorFormat> 2 ; <{NS}committedAt> \"2026-01-01T00:00:00.000Z\"^^xsd:dateTime",
+        mirror = m.mirror,
+        target = m.target,
+        link = m.link,
+        subject = m.subject,
+        open = held(rows, "subjectOpen")[0],
+    );
+    for predicate in ["subjectClosedReason", "subjectEvidence"] {
+        for object in held(rows, predicate) {
+            template.push_str(&format!(" ; <{NS}{predicate}> <{object}>"));
+        }
+    }
+    let update = format!(
+        "{} WITH <urn:iki:ledger:graph:default> DELETE {{ <{mirror}> ?p ?o }} \
+         INSERT {{ {template} . }} \
+         WHERE {{ <{target}> a <{NS}Item> . \
+           OPTIONAL {{ <{mirror}> <{NS}mirrorVersion> ?held }} \
+           FILTER(!BOUND(?held) || ?held <= {version}) OPTIONAL {{ <{mirror}> ?p ?o }} }}",
+        // the PREFIX line goes first
+        XSD,
+        mirror = m.mirror,
+        target = m.target,
+    )
+    .replacen(&format!("{XSD}<"), "<", 1);
+    sink(kernel, "urn:iki:store:update", &[("content", &update)]);
+}
+
+/// ★ Two re-closes of an already closed subject, one `wontfix` and one `done`, whose mirror
+/// writes land in the opposite order: the verdict edit adds an event, so the version moves with
+/// each, the later write is the greater version, and the earlier one's late write is refused.
+/// The mirror always matches the subject's final verdict, and the parent never counts a
+/// `wontfix` as met.
+#[test]
+fn two_recloses_whose_mirror_writes_cross_leave_the_mirror_with_the_final_verdict() {
+    for (first, second) in [("wontfix", "done"), ("done", "wontfix")] {
+        let kernel = host();
+        governed(&kernel, "close");
+        close_other(&kernel, &[("reason", "done"), ("evidence", RUN)]);
+        let m = held_mirror(&kernel);
+
+        close_other(&kernel, &[("reason", first)]);
+        let earlier = mirror(&kernel);
+        close_other(&kernel, &[("reason", second)]);
+        let later = mirror(&kernel);
+        let (v1, v2) = (
+            held(&earlier, "mirrorVersion")[0].parse::<i64>().unwrap(),
+            held(&later, "mirrorVersion")[0].parse::<i64>().unwrap(),
+        );
+        assert!(m.version < v1 && v1 < v2, "{} {v1} {v2}", m.version);
+
+        // The earlier re-close's mirror write lands last, from its older snapshot.
+        replay(&kernel, &m, &earlier);
+        let after = mirror(&kernel);
+        assert_eq!(
+            held(&after, "subjectClosedReason"),
+            [format!("{NS}{second}")],
+            "the mirror must say the final verdict"
+        );
+        assert_eq!(held(&after, "mirrorVersion"), [v2.to_string()]);
+        let counted = whys(&kernel, "close").is_empty();
+        assert_eq!(counted, second == "done", "{after:?}");
+    }
 }

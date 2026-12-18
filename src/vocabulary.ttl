@@ -1172,7 +1172,7 @@ ledger:requires a rdf:Property ;
 ledger:partyLink a rdf:Property ;
     rdfs:domain ledger:Requirement ;
     rdfs:label "party link" ;
-    rdfs:comment "The requirement's parties are the items linked to the condition's item by this link: ledger:parent (its children), ledger:related (either direction) or ledger:blocks (the items that block it). Read when the condition is checked, so an item linked later joins. A party in another ledger counts as missing in this release, since this ledger holds only a mirror of it. An item party's part is its standing close: closed done, with evidence of every kind." .
+    rdfs:comment "The requirement's parties are the items linked to the condition's item by this link: ledger:parent (its children), ledger:related (either direction) or ledger:blocks (the items that block it). Read when the condition is checked, so an item linked later joins. A party in another ledger is read through its ledger:Mirror here (from 0.27.9): done when the mirrored close is done with evidence of every kind; a mirror an older release wrote carries neither, so its party is missing until the mirror is refreshed. A `related` edge into another ledger has no mirror and still counts as missing. An item party's part is its standing close: closed done, with evidence of every kind." .
 
 ledger:partyLabel a rdf:Property ;
     rdfs:domain ledger:Requirement ;
@@ -1278,7 +1278,7 @@ ledger:why a rdf:Property ;
     rdfs:domain ledger:Missing ;
     rdfs:range xsd:string ;
     rdfs:label "why" ;
-    rdfs:comment "What is missing, in words: too few parties, open, closed, not done, evidence missing, in another ledger, or not acknowledged." .
+    rdfs:comment "What is missing, in words: too few parties, open, closed, not done, evidence missing, in another ledger (no mirror), mirror from an older release (written before 0.27.9, with no close reason or evidence; refresh it), or not acknowledged." .
 
 ledger:conditionHeld a rdf:Property ;
     rdfs:label "condition held" ;

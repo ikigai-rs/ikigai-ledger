@@ -376,7 +376,7 @@ fn a_party_in_another_ledger_counts_once_it_closes_done_with_its_evidence() {
         &[("item", "1"), ("evidence", RUN)],
     );
     declare(&kernel, &CHILDREN.replace("ledger:minParties 2 ;", ""));
-    // Until 0.27.9 this party counted as missing; its mirror now carries the close (#5136).
+    // Until 0.27.9 this party counted as missing; its mirror now carries the close (ledger #5136).
     ready(&kernel, 1);
     assert!(json(&kernel, NEXT)["excluded"]
         .as_array()

@@ -489,7 +489,7 @@ requirement 2, the library's owner signs off: met.
 The first line is the answer a dashboard needs. The JSON face carries the same as
 `{"close": {"met": false, "overridable": true, "requirements": [{"label": …, "met": …,
 "parties": [{"party": …, "status": "open" | "not-done" | "evidence-missing" | "not-acknowledged"
-| "done", "missing_kinds": […], "by": […]}]}]}, "ready": null}`. The Turtle face is the
+| "in-another-ledger" | "older-mirror" | "done", "missing_kinds": […], "by": […]}]}]}, "ready": null}`. The Turtle face is the
 condition's triples and, for each missing row, a `ledger:Missing` node with `ledger:requirement`,
 `ledger:party`, `ledger:why` and `ledger:evidenceKind`, so a dashboard can join it with a SPARQL
 of its own.

@@ -408,7 +408,10 @@ written by these reads, and a stuck condition does not change how a close is ref
   written by an older release, with no close reason or evidence; link it again from cli to
   refresh the mirror`); the subject's next close, reopen or link rewrites it in one update. A
   `related` edge into another ledger has no mirror, so its party still counts as missing (`…
-  is in the ledger cli; its close evidence is not mirrored here`).
+  is in the ledger cli; its close evidence is not mirrored here`). A close that finds the item
+  already closed (a verdict edit or an evidence join) records an edit event, so the item's
+  event count, and with it `mirrorVersion`, moves and the later of two such closes always
+  wins the mirror.
 - **The check** is one published SPARQL template, `src/condition/missing.rq`: run
   `src/condition/lists.rq` for the item first, fill `$GRAPH`, `$ITEM`, `$KINDS` and each list,
   and run it through `urn:iki:store:graph-select` to audit the ledger's answer. The lists keep a
