@@ -394,7 +394,16 @@ Two more changes were measured and dropped:
 
 ## Narrowed `next` (ledger #5111)
 
-A narrowed `next` (`kind=`, `labels=`, …) now reads the admitted items and what decides them
-rather than every open item. **Measurements: Blocked.** The worker's time box ended before
-the release-mode runs of `next_profile` at 20,000 and 50,000 open items and the 537-open /
-12,700-closed operator shape could be made, so no before/after medians are claimed here.
+A narrowed `next` (`kind=`, `labels=`, …) reads the admitted items, their open blockers, and
+whether each item upstream or downstream of an admitted one is open, rather than every open
+item. **Measurements: not yet taken.** The worker's time box ended first. The ignored test
+`next_narrowed` in `tests/next_profile.rs` produces the table for 20,000 and 50,000 open items
+(one and four closed per open, `labels=gpu`) and the operator's queue (537 open, one of the
+rare kind, 24 closed per open, `kind=` the rare one), plain and JSON, cold (median of 3) and
+warm:
+
+```sh
+cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+```
+
+Run it on the merge base and on this change on the same machine and fill in the medians here.
