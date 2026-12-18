@@ -76,6 +76,7 @@ SELECT ?req ?party ?why ?kind ?principal ?withdrawn WHERE {
         }
         FILTER(?n < COALESCE(?declared, 1))
         BIND("too few parties" AS ?why)
+        # BULK_MINIMUM
       } UNION {
         # Item parties in this ledger: each one, and what it lacks. The link is named inside
         # each branch, since a FILTER there would run before the outer ?link is bound.

@@ -607,7 +607,7 @@ pub struct ItemDocument {
 pub struct Conditions {
     /// The close condition, or `null`.
     pub close: Option<ConditionState>,
-    /// The ready condition: always `null` in this release.
+    /// The ready condition, or `null`.
     pub ready: Option<ConditionState>,
 }
 
@@ -628,6 +628,9 @@ pub struct ConditionState {
     /// query (`met` is then `false`); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unchecked: Option<String>,
+    /// What is still missing from the ready condition, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_on: Option<String>,
 }
 
 /// An item in the graph that nothing here can read, and what is wrong with it.
@@ -693,6 +696,9 @@ pub struct LedgerSummary {
     pub graph: String,
     /// How many items are open.
     pub open: i64,
+    /// How many items an unfiltered `next` can offer.
+    #[serde(default)]
+    pub ready: usize,
     /// How many live items it holds, open and closed.
     pub total: i64,
     /// Open items whose close condition cannot be met as things stand.
@@ -739,7 +745,7 @@ pub struct Ranking {
 #[non_exhaustive]
 pub struct Exclusion {
     /// `claimed`, `lease-expired`, `awaiting-dispatcher` (since 0.8.0), `deferred`,
-    /// `blocked`, or `offered` (since 0.26.4: released to a waiter in its claim queue).
+    /// `blocked`, `ready-condition`, or `offered` (since 0.26.4: released to a waiter in its claim queue).
     pub why: String,
     /// The plain face's sentence (`blocked by #3`).
     pub reason: String,
@@ -757,6 +763,9 @@ pub struct Exclusion {
     /// empty, so every earlier document reads and renders as before.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked_elsewhere: Vec<String>,
+    /// The first missing row, when `why` is `ready-condition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing: Option<crate::select::ReadyMissing>,
     /// The item.
     pub item: Item,
 }
@@ -986,6 +995,9 @@ pub struct HistoryEvent {
     /// The holder a `claim` took it as, or whose claim a `release` ended.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// This claim explicitly bypassed the ready-condition check; absent on older claims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_early: Option<bool>,
     /// Why a `release` happened: `released`, `closed` or `takeover`; or the verdict of a
     /// `closed`: `done`, `duplicate` …, missing on a close written before 0.18.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1598,6 +1610,7 @@ pub(crate) async fn next(
                 ),
                 Excluded::AwaitingDispatcher => ("awaiting-dispatcher", None, Vec::new(), None),
                 Excluded::Deferred => ("deferred", None, Vec::new(), None),
+                Excluded::ReadyCondition { .. } => ("ready-condition", None, Vec::new(), None),
                 Excluded::Blocked(numbers) => ("blocked", None, numbers.clone(), None),
                 Excluded::BlockedAcross { here, .. } => ("blocked", None, here.clone(), None),
                 Excluded::Offered { waiter, ends } => (
@@ -1618,6 +1631,10 @@ pub(crate) async fn next(
                 expires,
                 blocked_by,
                 blocked_elsewhere,
+                missing: match why {
+                    Excluded::ReadyCondition { missing, .. } => Some(missing.clone()),
+                    _ => None,
+                },
                 item: rendered
                     .next()
                     .expect("one rendered item per excluded item"),

@@ -135,6 +135,8 @@ term! {
     EVIDENCE => "evidence";
     /// `ledger:ClaimEvent` — a first claim or a takeover, as it was taken (ledger #2819).
     CLAIM_EVENT_CLASS => "ClaimEvent";
+    /// `ledger:claimedEarly` — the claimant chose to bypass the ready condition.
+    CLAIMED_EARLY => "claimedEarly";
     /// `ledger:ReleaseEvent` — a claim released, by whom and why (ledger #2819).
     RELEASE_EVENT_CLASS => "ReleaseEvent";
     /// `ledger:EditEvent` — an edit that creates no node, and who made it (ledger #2819).
@@ -482,6 +484,8 @@ term! {
     CONDITION_CLASS => "Condition";
     /// `ledger:closeWhen` — an item's close condition, at most one.
     CLOSE_WHEN => "closeWhen";
+    /// `ledger:readyWhen` — an item's ready condition, at most one.
+    READY_WHEN => "readyWhen";
     /// `ledger:revisitWhen` — a deferred item's revisit condition, at most one (ledger #4935).
     REVISIT_WHEN => "revisitWhen";
     /// `ledger:Requirement` — one part of a condition.

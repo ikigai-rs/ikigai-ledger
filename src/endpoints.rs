@@ -649,7 +649,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
         .bind(
             Exact::new("urn:iki:ledger:ledgers"),
             LedgersEndpoint {
-                kinds: kinds.clone(),
+                kinds: Arc::clone(&kinds),
             },
         )
         .bind(
@@ -835,6 +835,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             LedgerGrammar::action("claim"),
             ClaimEndpoint {
                 stamper: config.claim_kind,
+                kinds: Arc::clone(&kinds),
                 tokens: tokens.clone(),
             },
         )
@@ -894,6 +895,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             NextEndpoint {
                 policies,
                 lifecycles,
+                kinds,
             },
         )
 }
@@ -978,9 +980,12 @@ fn cached_in(repr: Representation, graph: &str) -> Representation {
 /// one, and the store hangs a graph-confined read on that graph's thread.
 /// `tests/listing_cache.rs` keeps both halves.
 fn cached_in_ledgers(repr: Representation, ledgers: &[Ledger]) -> Representation {
+    with_ledger_threads(repr.cacheable(), ledgers)
+}
+
+fn with_ledger_threads(repr: Representation, ledgers: &[Ledger]) -> Representation {
     ledgers.iter().fold(
-        repr.cacheable()
-            .depends_on(ikigai_store::UPDATE_THREAD)
+        repr.depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD),
         |repr, ledger| repr.depends_on(ikigai_store::graph_thread(&ledger.graph())),
     )
@@ -3097,18 +3102,27 @@ impl Endpoint for ItemEndpoint {
                 let want = wanted_face(inv, &READ_FACES)?;
                 let mut item = require_item(&client, id).await?;
                 across::decorate(inv, &client, &mut item).await?;
+                let ready =
+                    condition::report_for(&client, &item.iri, &self.kinds, condition::Use::Ready)
+                        .await?;
                 if want == JSON {
                     let state = condition::report(&client, &item.iri, &self.kinds)
                         .await?
                         .map(|report| json::ConditionState {
                             met: report.met(),
                             unchecked: report.too_many.as_ref().map(|t| t.words()),
+                            waiting_on: None,
                         });
                     let doc = json::ItemDocument {
                         schema: json::SCHEMA,
                         conditions: json::Conditions {
                             close: state,
-                            ready: None,
+                            ready: ready.as_ref().map(|report| json::ConditionState {
+                                met: report.met(),
+                                unchecked: None,
+                                waiting_on: (!report.met())
+                                    .then(|| condition::missing_sentences(report, &self.kinds)),
+                            }),
                         },
                         revisit: revisit_json(&client, &item, &self.kinds).await?,
                         ledger: client.ledger().name().to_string(),
@@ -3128,6 +3142,14 @@ impl Endpoint for ItemEndpoint {
                 if want == TURTLE {
                     let mut graph = Graph::new();
                     item.triples(&mut graph);
+                    if let Some(report) = &ready {
+                        condition::condition_triples(
+                            &mut graph,
+                            &item,
+                            report,
+                            condition::Use::Ready,
+                        );
+                    }
                     for comment in &comments {
                         comment.triples(&mut graph);
                     }
@@ -3137,7 +3159,22 @@ impl Endpoint for ItemEndpoint {
                 // One labeled line, only for an item that carries a close condition (ledger
                 // #4825): every other item's detail is byte for byte what it was.
                 if let Some(report) = condition::report(&client, &item.iri, &self.kinds).await? {
-                    text.push_str(&condition::detail_line(client.ledger(), &item, &report));
+                    text.push_str(&condition::detail_line(
+                        client.ledger(),
+                        &item,
+                        &report,
+                        condition::Use::Close,
+                        &self.kinds,
+                    ));
+                }
+                if let Some(report) = &ready {
+                    text.push_str(&condition::detail_line(
+                        client.ledger(),
+                        &item,
+                        report,
+                        condition::Use::Ready,
+                        &self.kinds,
+                    ));
                 }
                 // One labeled line, only for a deferred item (ledger #4935): its date and its
                 // revisit condition in words. Every other item's detail is what it was.
@@ -6312,6 +6349,7 @@ impl ReopenEndpoint {
 #[derive(Clone)]
 struct ClaimEndpoint {
     stamper: crate::claim::ClaimKindStamper,
+    kinds: condition::Kinds,
     tokens: replay::Tokens,
 }
 
@@ -6834,6 +6872,7 @@ fn claim_update(
     lease: Option<&crate::claim::Lease>,
     who: &Attribution,
     now: u64,
+    early: bool,
 ) -> Result<String> {
     let takeover = matches!(guard, Guard::ExpiredFrom(..));
     let taken_from = match guard {
@@ -6967,6 +7006,9 @@ fn claim_update(
             v::CLAIM_KIND,
             kind.iri()
         ));
+        if early {
+            triples.push_str(&format!("\n<{event}> <{}> true .", v::CLAIMED_EARLY));
+        }
         if let Some(principal) = principal {
             triples.push_str(&format!(
                 "\n<{event}> <{}> {principal} .",
@@ -7064,6 +7106,7 @@ impl Endpoint for ClaimEndpoint {
                     .optional_str("lease")?
                     .map(crate::claim::parse_lease)
                     .transpose()?;
+                let early = parse_flag(inv, "early")?;
                 let takeover = parse_flag(inv, "takeover")?;
                 let renew = parse_flag(inv, "renew")?;
                 if renew && takeover {
@@ -7233,6 +7276,29 @@ impl Endpoint for ClaimEndpoint {
                         _ => Guard::FreeOrMine(&holder),
                     }
                 };
+                // An existing holder may always renew. A first claim and a takeover check
+                // readiness, including in the update so a concurrent withdrawal cannot race it.
+                let existing_holder = !takeover
+                    && item.claimed_by.as_deref() == Some(holder.as_str())
+                    && same_claimant(recorded, caller);
+                let check_ready = !existing_holder && !early;
+                let ready_report = if existing_holder {
+                    None
+                } else {
+                    condition::report_for(&client, &item.iri, &self.kinds, condition::Use::Ready)
+                        .await?
+                };
+                let unmet = ready_report.as_ref().filter(|report| !report.met());
+                if let Some(report) = unmet {
+                    if !early {
+                        return Err(condition::ready_claim_refusal(
+                            &client,
+                            &item,
+                            report,
+                            &self.kinds,
+                        ));
+                    }
+                }
                 // ★ The claim queue (ledger #4455): a free item may stand offered to a waiter.
                 // This claim settles an offer that ended first (the next waiter's claim is what
                 // passes it on), and is refused while one stands to another waiter. The cheap
@@ -7259,6 +7325,35 @@ impl Endpoint for ClaimEndpoint {
                     }
                 }
                 let previous = item.claimed_by.clone();
+                let marker = format!("{}:claim-ready:{}", item.iri, mint_id(now)?);
+                let gate = condition::Gate::Checked;
+                let (ready_open, ready_guard, ready_close) = if check_ready {
+                    let check = if ready_report.is_some() {
+                        let lists =
+                            condition::lists_use(&client, &item.iri, condition::Use::Ready).await?;
+                        let pattern = condition::Use::Ready.swap(
+                            &crate::condition::missing_pattern(&item.iri, &self.kinds, &lists)?,
+                        );
+                        let check = format!("FILTER NOT EXISTS {{ {pattern} }}");
+                        if check.len() > self.kinds.query_bytes {
+                            return Err(Error::Conflict(format!("{} was not claimed: its ready condition needs a check larger than this host's bound of {} bytes. Nothing was written. Remove the condition or ask the host to raise the bound, or claim with early=true.", item.short(), self.kinds.query_bytes)));
+                        }
+                        check
+                    } else {
+                        format!(
+                            "FILTER NOT EXISTS {{ <{}> <{}> ?newReadyCondition }}",
+                            item.iri,
+                            v::READY_WHEN
+                        )
+                    };
+                    (
+                        gate.open_op(&client, &item.iri, &marker, &check),
+                        gate.guard(&item.iri, &marker),
+                        gate.close_op(&client, &item.iri, &marker),
+                    )
+                } else {
+                    (String::new(), String::new(), String::new())
+                };
                 let guarded = if overrides {
                     fence_clause(&item.iri, epoch)
                 } else {
@@ -7268,19 +7363,24 @@ impl Endpoint for ClaimEndpoint {
                         wait::claim_clause(&item.iri, &holder, caller_term.as_deref(), now)
                     )
                 };
-                let mut ops = vec![claim_update(
-                    &client,
-                    &item.iri,
-                    guard,
-                    &guarded,
-                    &holder,
-                    caller_term.as_deref(),
-                    purpose,
-                    kind,
-                    lease.as_ref(),
-                    &Attribution::committer(inv)?,
-                    now,
-                )?];
+                let guarded = format!("{guarded} {ready_guard}");
+                let mut ops = vec![
+                    ready_open,
+                    claim_update(
+                        &client,
+                        &item.iri,
+                        guard,
+                        &guarded,
+                        &holder,
+                        caller_term.as_deref(),
+                        purpose,
+                        kind,
+                        lease.as_ref(),
+                        &Attribution::committer(inv)?,
+                        now,
+                        unmet.is_some(),
+                    )?,
+                ];
                 // The override is recorded while the offer it passed is still there to name.
                 if let Some(place) = &overridden {
                     ops.push(wait::override_record(
@@ -7295,7 +7395,13 @@ impl Endpoint for ClaimEndpoint {
                     caller_term.as_deref(),
                     now,
                 ));
-                client.update(&batch(&ops)).await?;
+                ops.push(ready_close);
+                let update = if check_ready {
+                    format!("{}{}", crate::condition::PREFIXES, batch(&ops))
+                } else {
+                    batch(&ops)
+                };
+                client.update(&update).await?;
                 let after = model::load_item(&client, &item.iri)
                     .await?
                     .ok_or_else(|| Error::NotFound(format!("no ledger item at `{}`", item.iri)))?;
@@ -7332,6 +7438,29 @@ impl Endpoint for ClaimEndpoint {
                     if let Some(offer) = queue.offered_to_another(&after, now, &holder, caller) {
                         return Err(wait::offered_refusal(&after, client.ledger(), &offer));
                     }
+                }
+                if check_ready
+                    && after.claimed_by.as_deref() != Some(holder.as_str())
+                    && after.claimed_by.is_none()
+                {
+                    if let Some(report) = condition::report_for(
+                        &client,
+                        &after.iri,
+                        &self.kinds,
+                        condition::Use::Ready,
+                    )
+                    .await?
+                    {
+                        if !report.met() {
+                            return Err(condition::ready_claim_refusal(
+                                &client,
+                                &after,
+                                &report,
+                                &self.kinds,
+                            ));
+                        }
+                    }
+                    return Err(Error::Conflict(format!("{}'s ready condition changed while it was being claimed. Nothing was written. Read the condition and try again.", item.short())));
                 }
                 if after.claimed_by.as_deref() != Some(holder.as_str()) {
                     if renew {
@@ -7626,6 +7755,14 @@ impl ClaimEndpoint {
                                  clock. Omit it for a claim held until released.",
                             )
                             .class(v::ext::XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("early")
+                            .summary("`true` to claim before the ready condition holds. The claim records an early start only if the condition is unmet.")
+                            .class(v::ext::XSD_BOOLEAN)
+                            .one_of(["true", "false"])
+                            .default_value("false")
                             .optional(),
                     )
                     .input(
@@ -9143,6 +9280,7 @@ impl Endpoint for PurgeEndpoint {
 struct NextEndpoint {
     policies: Arc<Policies>,
     lifecycles: Arc<Lifecycles>,
+    kinds: condition::Kinds,
 }
 
 /// An inline argument, or `None` when it is absent.
@@ -9169,6 +9307,28 @@ fn named_drain<'a>(lifecycle: &crate::lifecycle::Lifecycle, name: &'a str) -> Re
             lifecycle.iri()
         ),
     })
+}
+
+/// The same eligible items for next and the inventory. The inventory asks with no filter
+/// or waiter and does not rank. An offer is visible only to the waiter and principal it names.
+async fn dispatch_ready(
+    client: &StoreClient<'_, '_>,
+    filter: &Filter,
+    now: u64,
+    full: bool,
+    waiter: Option<&str>,
+    kinds: &[crate::condition::EvidenceKind],
+) -> Result<(select::ReadySet, Option<u64>)> {
+    let mut set = select::ready_for_host(client, filter, now, full, kinds).await?;
+    let offers = wait::standing_offers(client, now).await?;
+    let offer_ends = wait::exclude_offered(
+        &mut set,
+        &offers,
+        waiter,
+        client.invocation().capability.principal(),
+        now,
+    );
+    Ok((set, offer_ends))
 }
 
 #[async_trait]
@@ -9219,16 +9379,8 @@ impl Endpoint for NextEndpoint {
             .map(str::trim)
             .filter(|w| !w.is_empty());
         // ★ Slim records unless the face shows every excluded item whole (ledger #3257).
-        let mut set = if want == JSON {
-            select::ready_full_at(&client, &filter, now).await?
-        } else {
-            select::ready_at(&client, &filter, now).await?
-        };
-        // ★ An item offered to a waiter (ledger #4455) is left out for everyone else, and
-        // ranked as usual for that waiter: `waiter=` names it, with this capability's principal.
-        let offers = wait::standing_offers(&client, now).await?;
-        let offer_ends =
-            wait::exclude_offered(&mut set, &offers, waiter, inv.capability.principal(), now);
+        let (mut set, offer_ends) =
+            dispatch_ready(&client, &filter, now, want == JSON, waiter, &self.kinds).await?;
         // ★ After the ready set, like `labels=`: blocked, the cycle check and leverage have been
         // computed over the whole ledger, so these only choose which items are being asked about.
         // Before the horizons below, because an item this leaves out cannot change this answer.
@@ -9285,7 +9437,7 @@ impl Endpoint for NextEndpoint {
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)
-            .depends_on(ikigai_store::GRAPH_UPDATE_THREAD))
+            .depends_on(ikigai_store::graph_thread(&client.ledger().graph())))
     }
 
     fn name(&self) -> &str {
@@ -9564,7 +9716,7 @@ impl Endpoint for LedgersEndpoint {
         // survives closing and deleting everything, so it, and not the item count, is
         // what says a ledger is there at all.
         //
-        // ★ ONE query, one door, for every caller. Through the narrow door the dataset is
+        // ★ One totals query per graph, followed by the same readiness reads as next. Through the narrow door the dataset is
         // exactly `FROM <G> FROM NAMED <G>`, so `GRAPH ?g` can only bind G and the grouping
         // yields the one row for that ledger. The branch below is about where the candidate
         // ledgers come from, never about what is asked of them.
@@ -9631,6 +9783,8 @@ impl Endpoint for LedgersEndpoint {
             granted
         };
 
+        let clock = ReadClock::read(inv)?;
+        let mut deadline = None;
         let mut found = Vec::new();
         for ledger in &candidates {
             let client = StoreClient::new(inv, ledger.clone());
@@ -9652,38 +9806,48 @@ impl Endpoint for LedgersEndpoint {
             );
             let rows = client.select(&query).await?;
             if let Some(row) = rows.iter().find(|row| row.contains_key("g")) {
+                let (set, offer_ends) = dispatch_ready(
+                    &client,
+                    &Filter::default(),
+                    clock.now,
+                    false,
+                    None,
+                    &self.kinds,
+                )
+                .await?;
+                deadline = deadline.into_iter().chain(offer_ends).min();
                 found.push((
                     ledger,
                     count(row, "items"),
                     count(row, "open"),
+                    set.ready.len(),
                     condition::stuck_open(&rows, &self.kinds).len(),
                 ));
             }
         }
         found.sort_by(|a, b| a.0.name().cmp(b.0.name()));
 
+        let cached = |repr| with_ledger_threads(clock.until(repr, deadline), &candidates);
         if want == JSON {
-            return Ok(cached_in_ledgers(
-                json_repr(json::render(&json::LedgersDocument {
-                    schema: json::SCHEMA,
-                    ledgers: found
-                        .iter()
-                        .map(|(ledger, total, open, stuck)| json::LedgerSummary {
-                            name: ledger.name().to_string(),
-                            graph: ledger.graph(),
-                            open: *open,
-                            total: *total,
-                            condition_stuck: *stuck,
-                        })
-                        .collect(),
-                })?),
-                &candidates,
-            ));
+            return Ok(cached(json_repr(json::render(&json::LedgersDocument {
+                schema: json::SCHEMA,
+                ledgers: found
+                    .iter()
+                    .map(|(ledger, total, open, ready, stuck)| json::LedgerSummary {
+                        name: ledger.name().to_string(),
+                        graph: ledger.graph(),
+                        open: *open,
+                        total: *total,
+                        ready: *ready,
+                        condition_stuck: *stuck,
+                    })
+                    .collect(),
+            })?)));
         }
 
         if want == TURTLE {
             let mut graph = Graph::new();
-            for (ledger, items, open, stuck) in &found {
+            for (ledger, items, open, ready, stuck) in &found {
                 let Ok(subject) = oxrdf::NamedNode::new(ledger.prefix().trim_end_matches(':'))
                 else {
                     continue;
@@ -9704,15 +9868,13 @@ impl Endpoint for LedgersEndpoint {
                     v::OPEN_COUNT,
                     model::typed(&open.to_string(), v::ext::XSD_INTEGER),
                 );
+                push(v::READY_COUNT, oxrdf::Literal::from(*ready as u64).into());
                 push(
                     v::CONDITION_STUCK_COUNT,
                     oxrdf::Literal::from(*stuck as u64).into(),
                 );
             }
-            return Ok(cached_in_ledgers(
-                uncached_face(String::new(), Some(graph), want)?,
-                &candidates,
-            ));
+            return Ok(cached(uncached_face(String::new(), Some(graph), want)?));
         }
 
         let mut text = if found.is_empty() {
@@ -9720,14 +9882,14 @@ impl Endpoint for LedgersEndpoint {
         } else {
             found
                 .iter()
-                .map(|(ledger, items, open, stuck)| {
+                .map(|(ledger, items, open, ready, stuck)| {
                     let extra = match stuck {
                         0 => String::new(),
                         1 => " (1 open item with a stuck close condition)".into(),
                         n => format!(" ({n} open items with a stuck close condition)"),
                     };
                     format!(
-                        "{:<24}  {open:>5} open  {items:>5} total  {}{extra}\n",
+                        "{:<24}  {open:>5} open  {items:>5} total  {ready:>5} ready  {}{extra}\n",
                         ledger.name(),
                         ledger.graph()
                     )
@@ -9735,7 +9897,7 @@ impl Endpoint for LedgersEndpoint {
                 .collect()
         };
         text.push_str(&format!("\n{} ledger(s)\n", found.len()));
-        Ok(cached_in_ledgers(plain(text), &candidates))
+        Ok(cached(plain(text)))
     }
 
     fn name(&self) -> &str {
@@ -9747,11 +9909,11 @@ impl Endpoint for LedgersEndpoint {
             Description::new("ledger-ledgers")
                 .title("Which ledgers exist")
                 .summary(
-                    "Every ledger this capability may read, with how many items each holds \
-                     and the named graph it lives in, plus how many open items have a stuck \
-                     close condition. A ledger exists once something has \
-                     been filed in it; there is no create and no destroy, because the \
-                     capability is what makes one real. The listing is FILTERED by the \
+                    "Every ledger this capability may read, with how many items each holds, \
+                     how many are ready for an unfiltered next, the named graph it lives in, \
+                     and how many open items have a stuck close condition. A ledger exists \
+                     once something has been filed in it; there is no create and no destroy, \
+                     because the capability is what makes one real. The listing is filtered by the \
                      caller's own read grants, so it answers what you may read rather than \
                      what the store holds.",
                 )

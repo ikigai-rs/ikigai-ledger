@@ -159,6 +159,7 @@ fn event(iri: String, node: &Node, at: Option<u64>, revision: Option<u64>) -> js
         targets: node.all(v::EDIT_TARGET),
         fields,
         holder: node.one(v::CLAIMED_BY),
+        claimed_early: (node.one(v::CLAIMED_EARLY).as_deref() == Some("true")).then_some(true),
         reason: node.one(v::RELEASE_REASON).or_else(|| {
             let reason = node.one(v::CLOSED_REASON)?;
             v::close_reason_name(&reason).map(str::to_string)
@@ -235,7 +236,13 @@ fn line(event: &json::HistoryEvent) -> String {
             .map(|link_type| format!("{link_type} {targets}")),
         "about" | "unabout" => (!targets.is_empty()).then_some(targets),
         "edit" => (!event.fields.is_empty()).then(|| event.fields.join(", ")),
-        "claim" => event.holder.clone(),
+        "claim" => event.holder.as_ref().map(|holder| {
+            if event.claimed_early == Some(true) {
+                format!("{holder} (started early, bypassing the ready condition)")
+            } else {
+                holder.clone()
+            }
+        }),
         "release" => event.holder.as_ref().map(|holder| match &event.reason {
             Some(reason) => format!("{holder} ({reason})"),
             None => holder.clone(),

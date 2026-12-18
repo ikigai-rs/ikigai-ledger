@@ -549,26 +549,6 @@ fn a_declaration_is_refused_in_words_with_nothing_written() {
         ),
         other => panic!("{other:?}"),
     }
-    // The ready condition is not in this release.
-    match try_verb(
-        &kernel,
-        Verb::Sink,
-        &condition_iri("1"),
-        &[("content", ONE_CHILD), ("when", "ready")],
-    ) {
-        Err(Error::InvalidArgument { name, detail }) => {
-            assert_eq!(name, "when");
-            assert_eq!(
-                detail,
-                format!(
-                    "the ready condition is not available in this release ({}); only \
-                     when=close can be used, and nothing was written.",
-                    env!("CARGO_PKG_VERSION")
-                )
-            );
-        }
-        other => panic!("{other:?}"),
-    }
     assert_eq!(
         graph(&kernel),
         before,
@@ -1232,7 +1212,8 @@ impl Endpoint for BeforeUpdate {
             && inv
                 .inline_str("content")
                 .map(|u| {
-                    (u.contains("ledger:closeWhen") && u.contains("ledger:status"))
+                    ((u.contains("ledger:closeWhen") || u.contains("ledger:readyWhen"))
+                        && u.contains("ledger:status"))
                         || u.contains(&format!("<{NS}acknowledges>"))
                 })
                 .unwrap_or(false);
@@ -1505,7 +1486,7 @@ fn each_condition_refusal_is_pinned_exactly() {
             assert_eq!(name, "when");
             assert_eq!(
                 detail,
-                "`soon` is not a condition's use; send when=close or when=revisit. Nothing was written."
+                "`soon` is not a condition's use; send when=close, when=ready or when=revisit. Nothing was written."
             );
         }
         other => panic!("{other:?}"),
@@ -1520,30 +1501,20 @@ fn each_condition_refusal_is_pinned_exactly() {
             assert_eq!(name, "use");
             assert_eq!(
                 detail,
-                "`soon` is not a condition's use; ask about close or revisit."
+                "`soon` is not a condition's use; ask about close, ready or revisit."
             );
         }
         other => panic!("{other:?}"),
     }
-    match try_verb(
-        &kernel,
-        Verb::Exists,
-        "urn:iki:ledger:item:1:condition:use:ready:met",
-        &[],
-    ) {
-        Err(Error::InvalidArgument { name, detail }) => {
-            assert_eq!(name, "use");
-            assert_eq!(
-                detail,
-                format!(
-                    "the ready condition is not available in this release ({}); ask about the \
-                     close condition, use close, instead.",
-                    env!("CARGO_PKG_VERSION")
-                )
-            );
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        ok(
+            &kernel,
+            Verb::Exists,
+            "urn:iki:ledger:item:1:condition:use:ready:met",
+            &[]
+        ),
+        "false\n"
+    );
     // A party that is no principal's IRI: a wildcard.
     match try_declare(
         &kernel,
@@ -1880,25 +1851,15 @@ fn the_resource_faces_byte_for_byte() {
     assert_eq!(stuck(&kernel, "99"), "false\n");
     assert_eq!(met(&kernel, "2"), "false\n");
     assert_eq!(met(&kernel, "99"), "false\n");
-    match try_verb(
-        &kernel,
-        Verb::Exists,
-        "urn:iki:ledger:item:1:condition:use:ready:met",
-        &[],
-    ) {
-        Err(Error::InvalidArgument { name, detail }) => {
-            assert_eq!(name, "use");
-            assert_eq!(
-                detail,
-                format!(
-                    "the ready condition is not available in this release ({}); ask about the \
-                     close condition, use close, instead.",
-                    env!("CARGO_PKG_VERSION")
-                )
-            );
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        ok(
+            &kernel,
+            Verb::Exists,
+            "urn:iki:ledger:item:1:condition:use:ready:met",
+            &[]
+        ),
+        "false\n"
+    );
 }
 
 #[test]
@@ -2667,6 +2628,57 @@ fn each_new_action_declares_exactly_what_it_enforces() {
     );
 }
 
+/// A withdrawal after the read must stop the claim in its own update.
+#[test]
+fn a_ready_acknowledgment_withdrawn_during_a_claim_prevents_the_claim() {
+    let (cell, armed, fired) = racing();
+    let kernel = cell.get().unwrap();
+    append(kernel, "Contract", &[]);
+    let condition = format!("@prefix ledger: <{NS}> . @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . [] a ledger:Condition ; ledger:requires [ rdfs:label \"the owner signs off\" ; ledger:partyPrincipal <{OWNER}> ] .");
+    sink(
+        kernel,
+        "urn:iki:ledger:item:1:condition",
+        &[("when", "ready"), ("content", &condition)],
+    );
+    let owner = worker(OWNER);
+    try_as(
+        kernel,
+        &owner,
+        Verb::Sink,
+        "urn:iki:ledger:acknowledgment",
+        &[("item", "1"), ("when", "ready"), ("requirement", "1")],
+    )
+    .unwrap();
+    let made: serde_json::Value = serde_json::from_str(&select(
+        kernel,
+        &format!("SELECT ?a WHERE {{ GRAPH ?g {{ ?a a <{NS}Acknowledgment> }} }}"),
+    ))
+    .unwrap();
+    let made = made["results"]["bindings"][0]["a"]["value"]
+        .as_str()
+        .unwrap();
+    *armed.lock().unwrap() = Some(Request::new(Verb::Sink, Iri::parse("urn:iki:store:update").unwrap()).with_arg("content", ArgRef::Inline(format!("INSERT DATA {{ GRAPH <urn:iki:ledger:graph:default> {{ <urn:iki:ledger:default:comment:withdrawn-in-flight> a <{NS}Comment> ; <{NS}withdraws> <{made}> ; <{NS}committer> <{OWNER}> }} }}").into_bytes())));
+    match try_verb(
+        kernel,
+        Verb::Sink,
+        "urn:iki:ledger:claim",
+        &[("item", "1"), ("content", "worker")],
+    ) {
+        Err(Error::Conflict(why)) => assert!(why.contains("owner signs off"), "{why}"),
+        other => panic!("expected refusal: {other:?}"),
+    }
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    let rows: serde_json::Value = serde_json::from_str(&select(
+        kernel,
+        &format!("SELECT ?e WHERE {{ GRAPH ?g {{ ?e a <{NS}ClaimEvent> }} }}"),
+    ))
+    .unwrap();
+    assert!(
+        rows["results"]["bindings"].as_array().unwrap().is_empty(),
+        "{rows}"
+    );
+}
+
 #[test]
 fn a_closed_party_without_its_evidence_is_stuck_as_things_stand() {
     let kernel = host();
@@ -2761,7 +2773,7 @@ fn a_party_closed_without_done_needs_a_person() {
         "Remove the condition or declare it again, or, if it allows an override, close with an override and give its reason.\n"
     )), "{doctor}");
     assert_eq!(source(&kernel, "urn:iki:ledger:ledgers", &[]), concat!(
-        "default                       1 open      2 total  urn:iki:ledger:graph:default (1 open item with a stuck close condition)\n",
+        "default                       1 open      2 total      1 ready  urn:iki:ledger:graph:default (1 open item with a stuck close condition)\n",
         "\n1 ledger(s)\n",
     ));
     assert!(
@@ -2918,7 +2930,7 @@ fn a_party_in_another_ledger_needs_a_person() {
 }
 
 #[test]
-fn the_inventory_counts_the_same_open_stuck_items_as_the_doctor_in_one_store_query() {
+fn the_inventory_counts_the_same_open_stuck_items_as_the_doctor_in_constant_queries() {
     let kernel = host();
     let mut rng = Lcg(4830);
     let mut expected = Vec::new();
@@ -3028,8 +3040,8 @@ fn the_inventory_counts_the_same_open_stuck_items_as_the_doctor_in_one_store_que
     let events = trace.0.lock().unwrap();
     assert_eq!(
         events.len(),
-        2,
-        "inventory and one scoped store query: {events:?}"
+        9,
+        "inventory, one totals and stuck query, and seven readiness reads: {events:?}"
     );
     assert!(events
         .iter()
