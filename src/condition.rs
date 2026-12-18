@@ -331,6 +331,38 @@ pub(crate) fn open_missing_pattern(
     kinds: &[EvidenceKind],
     diagnostics: bool,
 ) -> Result<String> {
+    bulk_missing_pattern(
+        graph,
+        kinds,
+        diagnostics,
+        "ledger:closeWhen",
+        "?item a ledger:Item ; ledger:status ledger:open ; ledger:number ?number .",
+    )
+}
+
+/// Use the same read snapshot and minimum-count subquery for ready and close conditions.
+/// A claim scopes both to its one item, while next checks all open items together.
+pub fn ready_missing_query(
+    graph: &str,
+    item: Option<&str>,
+    kinds: &[EvidenceKind],
+) -> Result<String> {
+    let scope = match item {
+        Some(item) => format!("VALUES ?item {{ {} }}", crate::sparql::iri(item, "item")?),
+        None => "?item ledger:status ledger:open .".to_string(),
+    };
+    let pattern = bulk_missing_pattern(graph, kinds, true, "ledger:readyWhen", &scope)?;
+    Ok(format!("{PREFIXES}SELECT DISTINCT ?item ?req ?party ?why ?kind ?principal ?withdrawn \
+        ?requirementLabel ?partyNumber ?minimum WHERE {{ {pattern} }} ORDER BY ?item ?req ?party ?kind ?why"))
+}
+
+fn bulk_missing_pattern(
+    graph: &str,
+    kinds: &[EvidenceKind],
+    diagnostics: bool,
+    edge: &str,
+    scope: &str,
+) -> Result<String> {
     static LIST_VALUES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let lists = LIST_VALUES.get_or_init(|| {
         regex::Regex::new(r"VALUES \?\w+ \{ \$[A-Z]+ \}").expect("constant pattern")
@@ -350,14 +382,14 @@ pub(crate) fn open_missing_pattern(
                 ""
             },
         )
-        .replace(
-            "# BULK_OPEN",
-            "?item a ledger:Item ; ledger:status ledger:open ; ledger:number ?number .",
-        )
+        .replace("ledger:closeWhen", edge)
+        .replace("# BULK_OPEN", scope)
+        .replace("# BULK_MINIMUM", "BIND(COALESCE(?declared, 1) AS ?minimum)")
         .replace(
             "# BULK_ITEMS",
-            "?item ledger:closeWhen ?countCondition ; ledger:status ledger:open . \
-             ?countCondition ledger:requires ?req .",
+            &format!(
+                "{scope} ?item {edge} ?countCondition . ?countCondition ledger:requires ?req ."
+            ),
         )
         .replace("$ITEM", "?item")
         .replace("$KINDS", &kind_rows(kinds));

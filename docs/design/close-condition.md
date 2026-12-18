@@ -1,7 +1,8 @@
 # Design: a declared condition, for close and for readiness
 
-Status: **approved; step 1 built** (ledger #4825, in 0.27.6), with computed waiting and stuck states (ledger #4830, in 0.27.8). The spike was ledger #4754. Brian
-approved the spike on 2026-12-06 as a design note only, asked that it design the condition
+Status: **approved; step 1 built, step 2 in review** (ledger #4825 and ledger #4826).
+Step 1 includes computed waiting and stuck states (ledger #4830, in 0.27.8).
+The spike was ledger #4754. Brian approved the spike on 2026-12-06 as a design note only, asked that it design the condition
 language once, for the readiness condition ("hold until a condition holds") too, and then
 approved the build. Step 1, the close condition in one ledger, is built as the Recommendation
 lists it, with the decisions ledger #4825 settled: the Sink is `acknowledgment`, the release is a
@@ -17,8 +18,10 @@ the IRIs it may match (the condition, its requirements, the parties, their statu
 item's mirror and link nodes, the acknowledgments and their withdrawals), which the ledger reads
 first through the published `src/condition/lists.rq`; a last branch answers a row for anything
 written since that read the lists would miss, so a stale list fails closed. That keeps a close's
-check in proportion to its item and its parties, never the ledger (see "Cost" below). Steps 2
-and 3 are not built.
+check in proportion to its item and its parties, never the ledger (see "Cost" below).
+Step 2 evaluates the same missing rules in a single graph-scoped SELECT over open items with
+`readyWhen`, without the transactional copy lists or stale-list guard. `next` and the
+inventory use the same eligibility rules. Step 3 (mirroring close evidence) is not built.
 
 ## The claim, reproduced
 
@@ -72,7 +75,7 @@ The same condition answers both questions the ledger has been asked:
 | use | item edge | checked by | when it does not hold |
 | --- | --- | --- | --- |
 | close condition | `ledger:closeWhen` | `close` with `reason=done`, inside the close's update | `Conflict`, naming what is missing; a dispatcher may override with a reason unless the condition forbids it |
-| ready condition | `ledger:readyWhen` | `next`, over every open item, and the inventory's ready count | the item is not offered: `not #12: waiting on its ready condition: …` |
+| ready condition | `ledger:readyWhen` | `next`, the inventory's ready count, and the first `claim` | the item is not offered or claimed: `not #12: waiting on its ready condition: …` |
 
 One language serves both because both ask the same question of the same data: "has every party
 done its part, with this evidence?" They differ only in which verb reads the answer. A ready
@@ -431,7 +434,7 @@ nothing, the close proceeds exactly as today. When it answers rows, the close is
   its evidence to the close that stands, and checks no condition, since it changes no status.
 - **A reopen keeps the condition.** Acknowledgments stay valid, because the requirement IRIs do
   not change. To ask every party again after a reopen, declare the condition again.
-- **The ready condition is not checked at close.** It governs `next`, not the verdict.
+- **The ready condition is not checked at close.** It governs `next` and first claims, not the verdict.
 
 ### Override
 
@@ -545,7 +548,11 @@ the evaluation on every page:
 
 JSON names it `why: "ready-condition"`, with the first missing row. Only items that carry a
 ready condition are checked, in one query over all of them (the template with `?item` unbound),
-not one query per item.
+not one query per item. A first claim or takeover checks only its own item's ready condition
+inside its update. It refuses an unmet condition with `Conflict` and names what is missing.
+The existing holder can renew even after readiness changes. Any caller with the claim grant may
+send `early=true`. The claim event records `ledger:claimedEarly true` only when the claim bypasses
+an unmet ready condition. The override does not bypass any other claim rule.
 
 - **It composes with `blocks`.** `blocks` stays the edge for "this cannot start until that is
   closed". A ready condition is for what `blocks` cannot say: evidence of a kind, a principal's
@@ -567,6 +574,9 @@ acknowledgments. Every write to that graph cuts its golden thread, which is what
 `next`, `stalled`, `counts`, the doctor and `wait` cacheable (ledger #4762). A condition adds no
 dependency on the clock and none on another graph, so `next` stays cacheable as it is now.
 
+The ready-condition read adds no thread to a `next` read. Broad store update and load
+threads still invalidate graph-confined reads, since either can change any ledger graph.
+
 Which thread that is, so the claim can be checked: it is a golden thread (a name someone
 declares), not a dependency (what the kernel records). `ikigai-store` declares it:
 `graph_thread(graph)` in `src/endpoints.rs` (0.7.2) builds one name per graph from
@@ -587,7 +597,7 @@ An item party in another ledger, such as a child linked by a cross-ledger `paren
 reflected in this ledger only by a `ledger:Mirror` that carries `ledger:subjectOpen` and no
 close reason or evidence. The first build counts such a party as missing, with the reason in
 words (`in the ledger cli; its close evidence is not mirrored here`), and so fails closed. A
-dispatcher can override, with that reason recorded. The second step extends the mirror with the
+dispatcher can override, with that reason recorded. The third step extends the mirror with the
 subject's standing close reason and its evidence IRIs (written by the same versioned mirror
 write, `ledger:mirrorVersion`), and the missing query then reads the mirror. A principal party
 acknowledges in the condition's ledger, so it needs that ledger's comment grant and no other.

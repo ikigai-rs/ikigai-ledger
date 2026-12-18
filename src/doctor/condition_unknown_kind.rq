@@ -1,12 +1,13 @@
-# condition-unknown-kind: a close condition naming an evidence kind this host does not register
-# ($KINDS lists the ones it does). Such a condition can never hold.
+# condition-unknown-kind: a condition naming an evidence kind this host does not register
+# ($UNKNOWN is true when the kind is not registered). Such a condition can never hold.
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
-SELECT DISTINCT ?item ?number ?kind WHERE {
+SELECT DISTINCT ?item ?number ?kind ?use WHERE {
   GRAPH $GRAPH {
-    ?item ledger:closeWhen ?condition ; ledger:number ?number .
+    VALUES (?edge ?use) { (ledger:closeWhen "close") (ledger:readyWhen "ready") }
+    ?item ?edge ?condition ; ledger:number ?number .
     ?condition ledger:requires ?req .
     ?req ledger:evidenceKind ?kind .
-    FILTER(?kind NOT IN ($KINDS))
+    FILTER($UNKNOWN)
   }
 }
-ORDER BY ?number ?kind
+ORDER BY ?number ?kind ?use

@@ -613,7 +613,18 @@ fn the_inventory_lists_only_what_this_capability_may_read() {
     }
     assert!(all.contains("3 ledger(s)"), "{all}");
     // Closed items still count toward the total and not toward open.
-    assert!(all.contains("0 open      1 total"), "{all}");
+    assert!(all.contains("0 open      1 total      0 ready"), "{all}");
+
+    // The starter uses this prefix to recognize enrollment and read the total.
+    let parser = regex::Regex::new(r"^\s*(\S+)\s+(\d+) open\s+(\d+) total\b").unwrap();
+    let counts = parser
+        .captures(
+            all.lines()
+                .find(|line| line.starts_with("bosatsu"))
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!((&counts[1], &counts[2], &counts[3]), ("bosatsu", "0", "1"));
 
     let acme_only = try_as(
         &kernel,
@@ -762,8 +773,8 @@ fn the_inventory_json_pins_counts_order_and_capability_filtering() {
     );
     assert_eq!(all, concat!(
         "{\"schema\":1,\"ledgers\":[",
-        "{\"name\":\"acme\",\"graph\":\"urn:iki:ledger:graph:acme\",\"open\":1,\"total\":2,\"condition_stuck\":0},",
-        "{\"name\":\"default\",\"graph\":\"urn:iki:ledger:graph:default\",\"open\":1,\"total\":1,\"condition_stuck\":0}]}\n"
+        "{\"name\":\"acme\",\"graph\":\"urn:iki:ledger:graph:acme\",\"open\":1,\"ready\":1,\"total\":2,\"condition_stuck\":0},",
+        "{\"name\":\"default\",\"graph\":\"urn:iki:ledger:graph:default\",\"open\":1,\"ready\":1,\"total\":1,\"condition_stuck\":0}]}\n"
     ));
     let doc: ikigai_ledger::json::LedgersDocument = serde_json::from_str(&all).unwrap();
     assert_eq!(doc.ledgers[0].total, 2);
@@ -775,7 +786,7 @@ fn the_inventory_json_pins_counts_order_and_capability_filtering() {
         &[("as", "application/json")],
     )
     .unwrap();
-    assert_eq!(scoped, "{\"schema\":1,\"ledgers\":[{\"name\":\"acme\",\"graph\":\"urn:iki:ledger:graph:acme\",\"open\":1,\"total\":2,\"condition_stuck\":0}]}\n");
+    assert_eq!(scoped, "{\"schema\":1,\"ledgers\":[{\"name\":\"acme\",\"graph\":\"urn:iki:ledger:graph:acme\",\"open\":1,\"ready\":1,\"total\":2,\"condition_stuck\":0}]}\n");
     let empty = try_as(
         &kernel,
         &grants_for("unfiled"),
@@ -801,4 +812,13 @@ fn the_inventory_json_refuses_a_missing_store_grant() {
     .unwrap_err();
     assert!(matches!(error, Error::Denied(_)), "{error}");
     assert!(error.to_string().contains(&graph_read("acme")), "{error}");
+}
+
+#[test]
+fn inventory_meta_keeps_the_summary_on_one_line() {
+    let meta = ok(&kernel(), Verb::Meta, "urn:iki:ledger:ledgers", &[]);
+    assert!(
+        meta.contains("the named graph it lives in, and how many open items"),
+        "{meta}"
+    );
 }

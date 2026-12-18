@@ -264,12 +264,11 @@ called `default`. The capability column names the grant for **that** ledger.
 | `…:{ledger}:sessions` | Source | every session summary in the ledger, newest first, paged; item ids only | `summaries:{ledger}` or `read:{ledger}` |
 | `…:{ledger}:sessions` | Sink | `plan` or `move` the summaries an earlier version left in the ledger graph into the session graph | `write:{ledger}` |
 | `…:{ledger}:item:{id}:history` | Source | every event on the item, in commit order, with what each edit changed | `read:{ledger}` |
-| `…:{ledger}:item:{id}:condition` | Source · Sink · Delete | the item's close condition: what each requirement and party still lacks / declare it (Turtle, `when=close`) / remove it | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
-| `…:{ledger}:item:{id}:condition:use:close:met` | Exists | whether the close condition holds now | `read:{ledger}` |
-| `…:{ledger}:item:{id}:condition:use:revisit:met` | Exists | whether a deferred item's revisit condition (`when=revisit` on the condition resource) holds now; refused when it cannot be checked | `read:{ledger}` |
+| `…:{ledger}:item:{id}:condition` | Source · Sink · Delete | the item's close, ready and revisit conditions / declare or remove one (`when=close`, `ready`, or `revisit`, Turtle to declare) | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
+| `…:{ledger}:item:{id}:condition:use:{use}:met` | Exists | whether the named close, ready or revisit condition holds now; an uncheckable revisit condition is refused | `read:{ledger}` |
+| `…:{ledger}:acknowledgment` | Sink | a principal party's part of a condition, or its withdrawal | `comment:{ledger}` or `write:{ledger}`, with a principal the requirement lists |
 | `…:{ledger}:item:{id}:revisit` | Source · Sink · Delete | whether deferred, its revisit date or `no date`, and its revisit condition's signal / replace the date (`content=YYYY-MM-DD`) / remove it | `read:{ledger}` / `write:{ledger}` / `write:{ledger}` |
 | `…:{ledger}:item:{id}:condition:use:close:stuck` | Exists | whether the close condition cannot be met as things stand | `read:{ledger}` |
-| `…:{ledger}:acknowledgment` | Sink | a principal party's part of a close condition, or its withdrawal | `comment:{ledger}` or `write:{ledger}`, with a principal the requirement lists |
 | `urn:iki:ledger:evidence-kind:name:{name}` | Source · Exists | an evidence kind this host registers: its label and IRI pattern | any `read:*` |
 | `…:{ledger}:history` | Sink | an import principal's past claim, release, edit and status events for one item; history only | `write:{ledger}`, and enrolled as `ledger:Importer` |
 | `urn:iki:ledger:ledgers` | Source | which ledgers exist | any `read:*` |
@@ -414,7 +413,110 @@ written by these reads, and a stuck condition does not change how a close is ref
   the close landed (measured). Keep the default unless the store's budget is raised too. Past the bound the ledger answers
   in its own words, with nothing written: the item's detail says `close condition: cannot be
   checked, because …`, and the condition's faces, `met`, an acknowledgment and the close are
-  refused, naming the bound in bytes. The ready condition (`when=ready`) is not in this release and is refused.
+  refused, naming the bound in bytes. These byte bounds govern the close check; ready reads
+  use the same rules without embedding the party IRIs in the query text.
+
+## A ready condition: when to offer an item
+
+Declare Turtle on `urn:iki:ledger:{ledger}:item:{id}:condition` with `when=ready`. It
+uses the same requirements as a close condition, but does not take `ledger:overridable`.
+Declaring again replaces only the ready condition. Delete the resource with `when=ready` to
+remove it. The condition resource shows both uses and
+`…:condition:use:ready:met` (Exists) answers whether the ready condition holds.
+
+`next` leaves an open item out while its ready condition is unmet. The item's detail
+names what is missing. `next` shows the first missing row in words and as `missing` in JSON
+with `why: "ready-condition"`. The inventory's `ready` count (`ledger:readyCount` in Turtle)
+matches unfiltered `next` before ranking and limiting. An item can also have a `blocks` link,
+which keeps its own reason. A cycle through either kind of dependency is named instead of
+returning an empty ready set. `items without=blocked` is unchanged: an unmet ready
+condition does not remove an item from that listing.
+A first `claim item=…` also checks the ready condition and refuses with `Conflict` when it is
+unmet, naming what is missing. A holder can renew an existing claim even if readiness later
+changes. To start early on purpose, send `early=true` with the same claim grant. Only a claim
+that bypasses an unmet ready condition records `ledger:claimedEarly true`. The item's history
+shows that early start. All other claim rules still apply. Closing the item does not check its
+ready condition.
+
+**Wait for one item to close.** If #1 deploys a release and #2 publishes it, use a
+`blocks` link. Closing #2 releases #1, without requiring any particular reason or evidence.
+Use a ready condition for what a blocks link cannot say. The worked test is
+`one_item_to_close_is_still_a_blocks_link` in `tests/ready_condition.rs`.
+
+```sh
+sink urn:iki:ledger:link item=2 content=1 type=blocks
+source urn:iki:ledger:next
+# not #1: blocked by #2
+sink urn:iki:ledger:close item=2
+source urn:iki:ledger:next
+# #1 can now be offered.
+```
+
+**Wait for each pin move to close with a CI run.** Declare this on the rollout, #1,
+with `sink urn:iki:ledger:item:1:condition when=ready` and the Turtle as content.
+The host must register the `github-actions-run` kind. The worked test is
+`labeled_children_join_the_set_and_each_needs_standing_close_evidence`.
+
+```turtle
+@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+
+[] a ledger:Condition ;
+   ledger:requires [
+       rdfs:label "each pin move has a CI run" ;
+       ledger:partyLink ledger:parent ;
+       ledger:partyLabel "pin-move" ;
+       ledger:minParties 2 ;
+       ledger:evidenceKind kind:github-actions-run
+   ] .
+```
+
+File #2 and #3 with `labels=pin-move`, and link each with
+`sink urn:iki:ledger:link item=2 content=1 type=parent` (then `item=3`).
+Close each `done` with its own run, for example
+`sink urn:iki:ledger:close item=2 reason=done evidence=https://github.com/acme/lib/actions/runs/77`.
+A close without evidence does not count. If a new child gets that label later, it joins the
+set and holds #1 again until its own standing close has evidence. A reopened party no
+longer counts, and a party in another ledger stays missing because its close evidence is
+not mirrored here.
+
+**Wait for a job to run on a new release.** On the follow-up check, #1, declare the
+condition below with `when=ready`. There is no date in a condition. If readiness
+turned on the clock, a cached answer could go stale without a write to invalidate it.
+Have the job acknowledge from its verified principal after it runs. The worked test is
+`scheduled_job_holds_next_until_its_principal_acknowledges`.
+
+```turtle
+@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix kind: <urn:iki:ledger:evidence-kind:name:> .
+
+[] a ledger:Condition ;
+   ledger:requires [
+       rdfs:label "release job has run" ;
+       ledger:partyPrincipal <urn:iki:host:gonk:client:release-job> ;
+       ledger:evidenceKind kind:github-actions-run
+   ] .
+```
+
+```sh
+# Run under the release-job principal with comment:default.
+sink urn:iki:ledger:acknowledgment item=1 when=ready requirement=1 evidence=https://github.com/acme/lib/actions/runs/77
+source urn:iki:ledger:next
+# #1 can now be offered.
+```
+
+If the job has its own item, it can instead close `done` with evidence, as in the pin-move
+example. An acknowledgment may name a requirement IRI rather than a number. With both
+conditions present, an unqualified number selects the close condition, so use `when=ready`
+or the ready requirement's IRI. The acknowledgment's maker can withdraw it using
+`withdraw=<acknowledgment IRI>`, which holds the item again if nothing else meets the
+requirement.
+
+**Upgrade every host serving `next` or accepting claims for the ledger before declaring its first ready
+condition.** A host without ready-condition support ignores `ledger:readyWhen` and can offer or claim the item.
+The declaring write repeats that warning. Existing stores need no migration.
 
 ## Ledgers: a name, not a tag and not an argument
 
@@ -1080,11 +1182,11 @@ first".
 
 | resource | document |
 | --- | --- |
-| `ledgers` | `{schema, ledgers: [{name, graph, open, total, condition_stuck}]}` — the plain inventory’s rows in name order, filtered by the same read grants; `graph` is the graph IRI, counts are integers, and an empty inventory has `ledgers: []` |
-| `item:{id}` | `{schema, ledger, item}` |
+| `ledgers` | `{schema, ledgers: [{name, graph, open, ready, total, condition_stuck}]}` — the plain inventory’s rows in name order, filtered by the same read grants; `graph` is the graph IRI, counts are integers, `ready` agrees with an unfiltered `next` for that ledger, and an empty inventory has `ledgers: []` |
+| `item:{id}` | `{schema, ledger, item}`, plus `conditions` if declared. An unmet ready condition has `waiting_on` in words. |
 | `items` | `{schema, ledger, count, total, offset, items: [item…], unreadable: [{iri, defects}]}` — `count` is the PAGE (`items`' length), `total` how many items the filter admits, `offset` how many the page skipped; `count < total` says the page is not the set. `unreadable` is the plain face's ⚠ footer, as data: the items NOT in `items`. An item listed with a stand-in timestamp carries its own `defects` instead |
 | `count` | `{schema, ledger, total}` — `items`' `total` for the same filter, without the page and without the corpus check behind `unreadable` |
-| `next` | `{schema, ledger, policy, weighs, generated_at, ready, ranking: [{rank, score, because, item}], excluded: [{why, reason, holder, expires, blocked_by, item}]}` — `why` is `claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred` or `blocked` |
+| `next` | `{schema, ledger, policy, weighs, generated_at, ready, ranking: [{rank, score, because, item}], excluded: [{why, reason, holder, expires, blocked_by, item}]}` — `why` is `claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, `offered` or `ready-condition`. For `ready-condition`, `missing` carries the first row as `{requirement, label, party, why, kind}`. |
 | `doctor` | `{schema, ledger, lifecycle, checked_at, checks, problems: [{check, item: {number, display, iri}, detail, remedy, holder, states, expires}]}` |
 | `append`, `comment`, `close`, `link` | `{schema, ledger, outcome, item: {number, display, iri}, …}` — `outcome` is `filed`, `existing`, `commented`, `closed`, `linked` or `unlinked`, and only that outcome's own fields follow: `status` and `key` (append), `comment` (comment, and close with a note), `handback` (`set` or `cleared`, a comment that changed a hand-back), `reason` (close), `type` and `target` (link) |
 
@@ -1571,7 +1673,7 @@ Two things that were designed in rather than discovered later:
 
 The optional `excluded=all|count|none` controls exclusions on both `next` resources.
 `all` is the default and retains the existing answer. `count` groups exclusions by
-`claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, or `offered`;
+`claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, `ready-condition`, or `offered`;
 only reasons with a nonzero count appear. Plain text gives a labeled count per reason.
 JSON replaces `excluded` with an `excluded_counts` object. In Turtle, each
 `ledger:exclusionCount` links the selection to a `ledger:ExclusionCount` node named

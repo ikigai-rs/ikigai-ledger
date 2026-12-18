@@ -1,6 +1,6 @@
 # Choosing an exclusion mode at 50,000 open items
 
-The median JSON request took 3.49 seconds with the full list and about 0.66 seconds
+The median JSON request took 3.36 seconds with the full list and about 0.67 seconds
 with either compact mode. The answer shrank from 9,669,229 bytes to 1,957 bytes with
 reason counts or 1,870 bytes with only the ranking and its metadata.
 
@@ -31,20 +31,20 @@ All times are seconds. Answer size is in bytes.
 
 | Face | excluded | Bytes | Run 1 | Run 2 | Run 3 | Median |
 |---|---|---:|---:|---:|---:|---:|
-| text/plain | all | 645,641 | 0.693845 | 0.666319 | 0.671234 | 0.671234 |
-| text/plain | count | 485 | 0.672622 | 0.668116 | 0.680579 | 0.672622 |
-| text/plain | none | 394 | 0.673601 | 0.664878 | 0.662390 | 0.664878 |
-| application/json | all | 9,669,229 | 3.487412 | 3.497956 | 3.460236 | 3.487412 |
-| application/json | count | 1,957 | 0.658742 | 0.664817 | 0.660830 | 0.660830 |
-| application/json | none | 1,870 | 0.663102 | 0.663646 | 0.661531 | 0.663102 |
-| text/turtle | all | 4,262,554 | 1.359672 | 1.341642 | 1.333029 | 1.341642 |
-| text/turtle | count | 3,765 | 0.677999 | 0.662081 | 0.670523 | 0.670523 |
-| text/turtle | none | 2,609 | 0.664899 | 0.658646 | 0.663703 | 0.663703 |
+| text/plain | all | 645,641 | 0.885642 | 0.674228 | 0.685534 | 0.685534 |
+| text/plain | count | 485 | 0.795075 | 0.677998 | 0.680370 | 0.680370 |
+| text/plain | none | 394 | 0.713986 | 0.670119 | 0.681717 | 0.681717 |
+| application/json | all | 9,669,229 | 3.362771 | 3.350501 | 3.477755 | 3.362771 |
+| application/json | count | 1,957 | 0.665721 | 0.672895 | 0.670885 | 0.670885 |
+| application/json | none | 1,870 | 0.666765 | 0.671818 | 0.682985 | 0.671818 |
+| text/turtle | all | 4,262,554 | 1.300774 | 1.310315 | 1.311526 | 1.310315 |
+| text/turtle | count | 3,765 | 0.675526 | 0.667169 | 0.672226 | 0.672226 |
+| text/turtle | none | 2,609 | 0.666729 | 0.670213 | 0.668716 | 0.668716 |
 
 ## Why the JSON times converge
 
 The previous single debug run took 6.77 seconds for JSON `count` and 1.83 seconds for
-`none`. That gap did not recur. Here `count` was 2.272 milliseconds faster at the median,
+`none`. That gap did not recur. Here `count` was 0.933 milliseconds faster at the median,
 but the order reversed in round two. The difference is smaller than the spread of the
 three `count` runs. These samples do not establish a speed advantage for either mode
 or identify the cause of the earlier outlier.
