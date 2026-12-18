@@ -32,7 +32,8 @@
 //! say *why not that one*, and "why not" is the question a selection gets asked. The cost
 //! is that this reads every open item into memory once per call; at a backlog's scale
 //! that is nothing, and the honest trigger for revisiting it is an open set large enough
-//! that the read shows up, not a rule of thumb.
+//! that the read shows up, not a rule of thumb. `docs/next-profile.md` measured it (ledger
+//! #5009): about 0.1 ms a cold call per open item, two thirds of it the readiness read.
 //!
 //! ⚠ **Selection OFFERS; it never authorizes.** `next` naming an item is an affordance.
 //! Acting on it — claiming it, closing it, changing it — still requires the actor's own

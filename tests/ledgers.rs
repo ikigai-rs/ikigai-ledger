@@ -762,8 +762,8 @@ fn the_inventory_json_pins_counts_order_and_capability_filtering() {
     );
     assert_eq!(all, concat!(
         "{\"schema\":1,\"ledgers\":[",
-        "{\"name\":\"acme\",\"graph\":\"urn:iki:ledger:graph:acme\",\"open\":1,\"total\":2},",
-        "{\"name\":\"default\",\"graph\":\"urn:iki:ledger:graph:default\",\"open\":1,\"total\":1}]}\n"
+        "{\"name\":\"acme\",\"graph\":\"urn:iki:ledger:graph:acme\",\"open\":1,\"total\":2,\"condition_stuck\":0},",
+        "{\"name\":\"default\",\"graph\":\"urn:iki:ledger:graph:default\",\"open\":1,\"total\":1,\"condition_stuck\":0}]}\n"
     ));
     let doc: ikigai_ledger::json::LedgersDocument = serde_json::from_str(&all).unwrap();
     assert_eq!(doc.ledgers[0].total, 2);
@@ -775,7 +775,7 @@ fn the_inventory_json_pins_counts_order_and_capability_filtering() {
         &[("as", "application/json")],
     )
     .unwrap();
-    assert_eq!(scoped, "{\"schema\":1,\"ledgers\":[{\"name\":\"acme\",\"graph\":\"urn:iki:ledger:graph:acme\",\"open\":1,\"total\":2}]}\n");
+    assert_eq!(scoped, "{\"schema\":1,\"ledgers\":[{\"name\":\"acme\",\"graph\":\"urn:iki:ledger:graph:acme\",\"open\":1,\"total\":2,\"condition_stuck\":0}]}\n");
     let empty = try_as(
         &kernel,
         &grants_for("unfiled"),
