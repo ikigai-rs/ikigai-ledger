@@ -404,8 +404,11 @@ async fn ready_inner(
     // ★ Only what readiness and the policies read unless `full` (ledger #3257); [`complete`]
     // reloads the items an answer shows. A narrowed `next` reads only the admitted items and
     // what deciding them needs (ledger #5111): [`narrowed_pool`].
+    // ★ A ready condition that waits on an open item keeps the whole-ledger read: a cycle
+    // through a condition is refused wherever it is, and finding one needs every open item.
+    let whole = admitted.is_none() || holds.values().any(|hold| !hold.open_parties.is_empty());
     let pool = match &admitted {
-        None => {
+        _ if whole => {
             let open = if full {
                 model::load_open_items(client).await?
             } else {
@@ -435,6 +438,7 @@ async fn ready_inner(
             }
         }
         Some(admitted) => narrowed_pool(client, admitted, full, &holds).await?,
+        None => unreachable!("whole covers an unnarrowed call"),
     };
     let Pool {
         open,
