@@ -141,6 +141,10 @@ ledger:Exclusion a rdfs:Class ;
     rdfs:label "Exclusion" ;
     rdfs:comment "One open item the ready-set query REFUSED to offer, and the deterministic reason (blocked, claimed, deferred, filtered). Recorded because \"why not that one\" is the question a selection gets asked, and an answer that cannot say is overridden and then ignored. Skolemized as {selection}:excluded:{n}." .
 
+ledger:ExclusionCount a rdfs:Class ;
+    rdfs:label "Exclusion count" ;
+    rdfs:comment "The number of open items excluded for one reason, skolemized as {selection}:exclusion-count:reason:{reason}." .
+
 ledger:Status a rdfs:Class ;
     rdfs:label "Status" ;
     rdfs:comment "The state of an item. An IRI rather than a string, so the values are a closed, dereferenceable set that a mapping from a relational source can target directly (kata's CHECK-constrained enum is exactly this, waiting for an IRI)." .
@@ -453,6 +457,17 @@ ledger:excludedCount a rdf:Property ;
     rdfs:domain ledger:Selection ;
     rdfs:range xsd:integer ;
     rdfs:label "excludedCount" .
+
+ledger:exclusionCount a rdf:Property ;
+    rdfs:domain ledger:Selection ;
+    rdfs:range ledger:ExclusionCount ;
+    rdfs:label "exclusion count by reason" ;
+    rdfs:comment "Links a selection to a count with ledger:reason and ledger:exclusionSize." .
+
+ledger:exclusionSize a rdf:Property ;
+    rdfs:domain ledger:ExclusionCount ;
+    rdfs:range xsd:integer ;
+    rdfs:label "exclusion count for a reason" .
 
 ledger:ranking a rdf:Property ;
     rdfs:domain ledger:Selection ;
@@ -1288,11 +1303,3 @@ ledger:MinPartiesShape a sh:NodeShape ;
     rdfs:comment "ledger:minParties only beside ledger:partyLink: every listed principal is needed." ;
     sh:targetSubjectsOf ledger:minParties ;
     sh:property [ sh:path ledger:partyLink ; sh:minCount 1 ] .
-
-ledger:exclusionCount a rdf:Property ;
-    rdfs:label "exclusion count by reason" ;
-    rdfs:comment "Links a selection to a skolemized count node with ledger:reason and ledger:exclusionSize." .
-
-ledger:exclusionSize a rdf:Property ;
-    rdfs:range xsd:integer ;
-    rdfs:label "exclusion count for a reason" .

@@ -55,7 +55,9 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
 - **`urn:iki:ledger:next`** (`Selection::plain` in `src/select.rs`): ranked item lines, each
   with its score and its reasons in words, then the policy and what was excluded and why
   (`not #1: blocked by #2`), or `nothing is ready (…)` with the reasons. With `excluded=count`,
-  reason categories and their counts are labeled in words; `excluded=none` omits them.
+  each reason has a labeled count. `excluded=none` omits the breakdown. When nothing ranks,
+  both compact answers give the excluded total or say no open items match the filter,
+  then name the policy and what it weighs.
 - **Revisit dates and conditions** (`src/endpoints.rs`, `src/endpoints/condition.rs`, ledger
   #4935): a deferred item's detail has one labeled line, `revisit: revisit by 2026-12-20;
   condition met` (or `no date`, `condition none`, `condition not met`, `condition cannot be

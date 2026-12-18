@@ -1572,11 +1572,16 @@ Two things that were designed in rather than discovered later:
 The optional `excluded=all|count|none` controls exclusions on both `next` resources.
 `all` is the default and retains the existing answer. `count` groups exclusions by
 `claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, or `offered`;
-only reasons with a nonzero count appear. Plain text gives a labeled count per reason;
-JSON replaces `excluded` with an `excluded_counts` object; Turtle links skolemized
-`ledger:exclusionCount` nodes to `ledger:reason` and `ledger:exclusionSize`. `none`
-omits exclusions and their counts entirely. Ranking and readiness are unchanged. Compact
-modes load only the fields needed to determine readiness for excluded items.
+only reasons with a nonzero count appear. Plain text gives a labeled count per reason.
+JSON replaces `excluded` with an `excluded_counts` object. In Turtle, each
+`ledger:exclusionCount` links the selection to a `ledger:ExclusionCount` node named
+`{selection}:exclusion-count:reason:{reason}` with `ledger:reason` and `ledger:exclusionSize`.
+
+`none` omits the exclusion section on all three faces. When nothing ranks, both compact
+plain answers still say how many open items were excluded or that no open items match
+the filter. Both give the policy and what it weighs. Ranking and readiness are unchanged.
+Compact modes load only the fields needed to determine readiness for excluded items.
+See [measurements at 50,000 open items](docs/next-excluded-modes.md).
 
 ⚠ **Selection OFFERS; it never authorizes.** `next` naming an item is an affordance. Acting
 on it still requires the actor's own capability, checked by the kernel at that action.

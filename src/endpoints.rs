@@ -9262,7 +9262,7 @@ impl Endpoint for NextEndpoint {
             select::complete(&client, &mut selection).await?;
         }
         let counts = (excluded == "count").then(|| selection.exclusion_counts());
-        if excluded != "all" {
+        if want != PLAIN && excluded != "all" {
             selection.excluded.clear();
         }
         let repr = match want {

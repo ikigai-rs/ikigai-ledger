@@ -39,7 +39,7 @@ fn fixture() -> Kernel {
 #[test]
 fn default_and_all_match_main() {
     let kernel = fixture();
-    // Captured from origin/main (before #5039) with this fixture and fixed clock.
+    // Captured from origin/main (before ledger #5039) with this fixture and fixed clock.
     for (face, expected) in [
         ("text/plain", include_str!("fixtures/next-main-plain")),
         ("application/json", include_str!("fixtures/next-main-json")),

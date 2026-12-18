@@ -382,6 +382,23 @@ fn exclusion_modes_preserve_default_and_isolate_cached_answers() {
                             && q.object.to_string() == format!("\"{reason}\"")
                     })
                     .unwrap();
+                let link = quads
+                    .iter()
+                    .find(|q| {
+                        q.predicate.as_str() == "https://ikigai-rs.dev/ns/ledger#exclusionCount"
+                            && q.object.to_string() == node.subject.to_string()
+                    })
+                    .unwrap();
+                let oxrdf::NamedOrBlankNode::NamedNode(selection) = &link.subject else {
+                    panic!("selection must be a named node");
+                };
+                assert_eq!(
+                    node.subject.to_string(),
+                    format!("<{}:exclusion-count:reason:{reason}>", selection.as_str())
+                );
+                assert!(quads.iter().any(|q| q.subject == node.subject
+                    && q.predicate.as_str() == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+                    && q.object.to_string() == "<https://ikigai-rs.dev/ns/ledger#ExclusionCount>"));
                 assert!(quads.iter().any(|q| q.subject == node.subject
                     && q.predicate.as_str() == "https://ikigai-rs.dev/ns/ledger#exclusionSize"
                     && q.object.to_string().starts_with(&format!("\"{total}\""))));
@@ -425,5 +442,21 @@ fn named_ledger_accepts_compact_exclusions() {
     );
     assert!(count.contains("claimed: 1"), "{count}");
     let none = source(&kernel, "urn:iki:ledger:acme:next", &[("excluded", "none")]);
-    assert!(!none.contains("excluded"), "{none}");
+    assert_eq!(none, "nothing is ready (1 open item excluded)\npolicy: priority-recency (weighs priority, recency, number)\n");
+    assert_eq!(count, format!("{none}excluded by reason:\n  claimed: 1\n"));
+}
+
+#[test]
+fn compact_empty_selection_explains_why_nothing_is_ready() {
+    let kernel = kernel();
+    for mode in ["none", "count"] {
+        let answer = source(&kernel, "urn:iki:ledger:next", &[("excluded", mode)]);
+        assert_eq!(answer, "nothing is ready (the ledger has no open items matching the filter)\npolicy: priority-recency (weighs priority, recency, number)\n");
+    }
+    for title in ["First", "Second"] {
+        let item = append(&kernel, title, &[]);
+        sink(&kernel, "urn:iki:ledger:defer", &[("item", &item)]);
+    }
+    let none = source(&kernel, "urn:iki:ledger:next", &[("excluded", "none")]);
+    assert!(none.contains("2 open items excluded"), "{none}");
 }

@@ -550,20 +550,45 @@ impl Selection {
         counts
     }
 
+    fn plain_policy(&self) -> String {
+        format!(
+            "policy: {} (weighs {})",
+            self.policy,
+            self.weighs.join(", ")
+        )
+    }
+
+    fn plain_ranking(&self) -> String {
+        let mut out = String::new();
+        for (rank, (ranked, item)) in self.ranked.iter().enumerate() {
+            out.push_str(&format!("{:>2}. {}\n", rank + 1, item.line()));
+            out.push_str(&format!(
+                "    {} — {}\n",
+                ranked.score,
+                ranked.because.join("; ")
+            ));
+        }
+        out.push_str(&format!(
+            "\n{}\nready: {}",
+            self.plain_policy(),
+            self.ready_count
+        ));
+        out
+    }
+
     /// The compact human face, with optional reason counts.
     pub fn plain_compact(&self, counts: Option<&BTreeMap<&str, usize>>) -> String {
-        let mut copy = self.clone();
-        copy.excluded.clear();
-        let mut out = if copy.ranked.is_empty() {
-            format!("nothing is ready\npolicy: {}\n", copy.policy)
+        let mut out = if self.ranked.is_empty() {
+            let why = match self.excluded.len() {
+                0 => "the ledger has no open items matching the filter".to_string(),
+                1 => "1 open item excluded".to_string(),
+                n => format!("{n} open items excluded"),
+            };
+            format!("nothing is ready ({why})\n{}\n", self.plain_policy())
         } else {
-            let mut out = copy.plain();
-            if let Some(pos) = out.rfind("   excluded: 0") {
-                out.replace_range(pos..pos + "   excluded: 0".len(), "");
-            }
-            out
+            format!("{}\n", self.plain_ranking())
         };
-        if let Some(counts) = counts {
+        if let Some(counts) = counts.filter(|counts| !counts.is_empty()) {
             out.push_str("excluded by reason:\n");
             for (reason, count) in counts {
                 out.push_str(&format!("  {reason}: {count}\n"));
@@ -597,22 +622,8 @@ impl Selection {
                 self.policy
             );
         }
-        let mut out = String::new();
-        for (rank, (ranked, item)) in self.ranked.iter().enumerate() {
-            out.push_str(&format!("{:>2}. {}\n", rank + 1, item.line()));
-            out.push_str(&format!(
-                "    {} — {}\n",
-                ranked.score,
-                ranked.because.join("; ")
-            ));
-        }
-        out.push_str(&format!(
-            "\npolicy: {} (weighs {})\nready: {}   excluded: {}\n",
-            self.policy,
-            self.weighs.join(", "),
-            self.ready_count,
-            self.excluded.len()
-        ));
+        let mut out = self.plain_ranking();
+        out.push_str(&format!("   excluded: {}\n", self.excluded.len()));
         for (item, why) in &self.excluded {
             out.push_str(&format!(
                 "  not {}: {}\n",
@@ -736,13 +747,19 @@ impl Selection {
 
         if let Some(Some(counts)) = compact {
             for (reason, count) in counts {
-                let node = NamedNode::new(format!("{selection}:excluded-count:{reason}"))
+                let node = NamedNode::new(format!("{selection}:exclusion-count:reason:{reason}"))
                     .map_err(|e| Error::Endpoint(format!("exclusion count IRI: {e}")))?;
                 push(
                     &mut graph,
                     &subject,
                     v::EXCLUSION_COUNT,
                     node.clone().into(),
+                );
+                push(
+                    &mut graph,
+                    &node,
+                    v::ext::TYPE,
+                    model::named(v::EXCLUSION_COUNT_CLASS),
                 );
                 push(&mut graph, &node, v::REASON, model::plain(reason));
                 push(

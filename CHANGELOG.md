@@ -2,11 +2,11 @@
 
 ## Unreleased (0.27.8)
 
-- `next` accepts `excluded=all|count|none` on each face; `all` remains the default. Compact modes avoid loading full excluded items. Nothing persisted changes (ledger #5039).
+- `next` accepts `excluded=all|count|none` on each face. `all` remains the default. Compact modes avoid loading full excluded items. Nothing persisted changes (ledger #5039).
 - A cold `next` no longer probes every open item for a standing offer (ledger #5009). The query that finds offered items, and items with live waiters, joined every open item to the offers and places it found. It took 0.45 s at 50,000 open items even when nothing was offered. It now checks "open" as a filter over the few rows it finds, and takes under a millisecond. The answer is the same, and nothing stored changes. `docs/next-profile.md` has the measurements of `next` by queue size: what grows with the ledger (the readiness read of every open item), and why a ledger written faster than a cold `next` takes to compute serves every call cold. The benchmark is `cargo test --release --test next_profile -- --ignored --nocapture --test-threads=1`.
 - Close conditions distinguish **met**, **waiting**, and **stuck as things stand** (ledger #4830). The condition's three faces show its state and classify each gap. `…:condition:use:close:stuck` (Exists, `read:`) checks the state, the doctor lists open stuck items with a remedy, and the inventory counts them in one snapshot per ledger. The close guard, override and `next` are unchanged.
 - **Upgrade:** No migration or stored data changes. A JSON reader can ignore the additive state and missing-row fields. A 0.27.7 reader of the same store still checks the close condition but does not show its state or classes. Versions before 0.27.6 still ignore the condition when closing, as noted below.
-- Vocabulary 0.27.8, new terms only: `ledger:conditionState`, `ledger:missingClass`, and `ledger:conditionStuckCount`. Redeploy `/ns/ledger` when releasing.
+- Vocabulary 0.27.8, new terms only: `ledger:conditionState`, `ledger:missingClass`, `ledger:conditionStuckCount`, `ledger:ExclusionCount`, `ledger:exclusionCount`, and `ledger:exclusionSize`. Redeploy `/ns/ledger` when releasing.
 
 ## 0.27.7
 
