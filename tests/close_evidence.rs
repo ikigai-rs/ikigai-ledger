@@ -715,3 +715,62 @@ fn the_readmes_query_lists_the_fixes_that_did_not_hold() {
     assert_eq!(rows[0]["item"]["value"], failed);
     assert_eq!(rows[0]["commit"]["value"], COMMIT);
 }
+
+/// Every line of an item's plain history, without its time, from its first event.
+fn history_lines(kernel: &Kernel, id: &str) -> Vec<String> {
+    source(kernel, &format!("urn:iki:ledger:item:{id}:history"), &[])
+        .lines()
+        .skip(1)
+        .map(|line| line.split_once("  ").unwrap().1.to_string())
+        .collect()
+}
+
+/// ★ A close that finds the item already closed (ledger #5136) writes an event of its own, and
+/// the history says what it did: a verdict change and an evidence join, on the plain face and
+/// the JSON face, never "nothing changed".
+#[test]
+fn a_re_close_is_in_the_history_with_its_verdict_and_evidence() {
+    let kernel = kernel();
+    append(&kernel, "Fix the widget", &[]);
+    sink(&kernel, CLOSE, &[("item", "1"), ("reason", "done")]);
+    // A verdict-changing re-close.
+    sink(&kernel, CLOSE, &[("item", "1"), ("reason", "wontfix")]);
+    // An evidence-joining re-close.
+    sink(
+        &kernel,
+        CLOSE,
+        &[("item", "1"), ("reason", "wontfix"), ("evidence", COMMIT)],
+    );
+    let lines = history_lines(&kernel, "1");
+    assert!(
+        lines.iter().any(|line| line.trim_end() == "close wontfix"),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.trim_end() == format!("close wontfix, evidence {COMMIT}")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line.contains("no object recorded")),
+        "{lines:?}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&source(
+        &kernel,
+        "urn:iki:ledger:item:1:history",
+        &[("as", "application/json")],
+    ))
+    .unwrap();
+    let recloses: Vec<&serde_json::Value> = json["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "close")
+        .collect();
+    assert_eq!(recloses.len(), 2, "{json}");
+    assert_eq!(recloses[0]["reason"], "wontfix");
+    assert!(recloses[0]["evidence"].as_array().is_none_or(Vec::is_empty));
+    assert_eq!(recloses[1]["reason"], "wontfix");
+    assert_eq!(recloses[1]["evidence"], serde_json::json!([COMMIT]));
+}

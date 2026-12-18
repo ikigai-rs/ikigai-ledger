@@ -5815,7 +5815,19 @@ impl CloseEndpoint {
                 // (ledger #5136). An edit event moves it, so the later write always wins. It
                 // goes AHEAD of the status, deciding inside the update whether the item is closed.
                 if found_closed {
-                    reclose_edit(client, &item.iri, &edit_event_iri, &fence, &who, now)
+                    reclose_edit(
+                        client,
+                        &item.iri,
+                        &edit_event_iri,
+                        &fence,
+                        &who,
+                        now,
+                        reason,
+                        &evidence
+                            .iter()
+                            .map(|one| one.iri.as_str())
+                            .collect::<Vec<_>>(),
+                    )
                 } else {
                     String::new()
                 },
@@ -6612,8 +6624,9 @@ fn edit_event(
 /// The edit event of a close that finds the item already closed (ledger #5136), as one
 /// operation of the close's update, under `fence`: it holds only while the item's status is
 /// still `closed` as the update begins, so a first close (which writes its status event) records
-/// none. Its `ledger:editKind` is `edit` and it names no object, as any write that changes no
-/// field does.
+/// none. Its `ledger:editKind` is `close`, and it carries the verdict (`ledger:closedReason`)
+/// and the evidence IRIs the close sent, so the history says what the re-close did.
+#[allow(clippy::too_many_arguments)]
 fn reclose_edit(
     client: &StoreClient<'_, '_>,
     item: &str,
@@ -6621,11 +6634,18 @@ fn reclose_edit(
     fence: &str,
     who: &Attribution,
     now: u64,
+    reason: &str,
+    evidence: &[&str],
 ) -> String {
+    let mut triples = edit_event_triples(event, item, "close", who, now);
+    triples.push_str(&format!("\n<{event}> <{}> <{reason}> .", v::CLOSED_REASON));
+    for iri in evidence {
+        triples.push_str(&format!("\n<{event}> <{}> <{iri}> .", v::EVIDENCE));
+    }
     batch(&[
         format!(
             "INSERT {{ {} }} WHERE {{ {} }}",
-            client.in_graph(&edit_event_triples(event, item, "edit", who, now)),
+            client.in_graph(&triples),
             client.in_graph(&format!(
                 "{} <{item}> <{}> <{}> . {fence}",
                 live(item),

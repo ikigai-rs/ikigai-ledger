@@ -737,7 +737,7 @@ ledger:ReleaseEvent a rdfs:Class ;
 
 ledger:EditEvent a rdfs:Class ;
     rdfs:label "edit event" ;
-    rdfs:comment "An edit that creates no node of its own, so that every write has a who: one per write, naming the edit in ledger:editKind, its maker in ledger:committer and, when it changed something, what it changed (ledger:editLabel, ledger:stateFrom and ledger:stateTo, ledger:editLinkType and ledger:editTarget, ledger:editField). A claim, a release and a close or reopen are recorded by their own events instead." .
+    rdfs:comment "An edit that creates no node of its own, so that every write has a who: one per write, naming the edit in ledger:editKind, its maker in ledger:committer and, when it changed something, what it changed (ledger:editLabel, ledger:stateFrom and ledger:stateTo, ledger:editLinkType and ledger:editTarget, ledger:editField). A claim, a release and a reopen are recorded by their own events, and so is the first close; a close that finds the item already closed (a verdict edit or an evidence join, since 0.27.9) is an edit event of kind close, carrying ledger:closedReason and the evidence it sent." .
 
 ledger:LapseEvent a rdfs:Class ;
     rdfs:label "lapse event" ;
@@ -811,7 +811,7 @@ ledger:acks a rdf:Property ;
 ledger:editKind a rdf:Property ;
     rdfs:range xsd:string ;
     rdfs:label "edit kind" ;
-    rdfs:comment "Which edit a ledger:EditEvent records, as a literal: label, unlabel, link, unlink, defer, resume, about, unabout, edit (an item's title, body, priority, revision or about), state (a lifecycle transition), condition (a close condition declared or declared again) or uncondition (a close condition removed)." .
+    rdfs:comment "Which edit a ledger:EditEvent records, as a literal: label, unlabel, link, unlink, defer, resume, about, unabout, edit (an item's title, body, priority, revision or about), state (a lifecycle transition), condition (a close condition declared or declared again), uncondition (a close condition removed) or close (since 0.27.9: a close that found the item already closed, which edits its verdict or joins evidence; it carries ledger:closedReason and the ledger:evidence IRIs the close sent)." .
 # What an edit changed (ledger #2841): each is written by the update that makes the change, only
 # when it changes something, so a write that changed nothing has an event that names no object.
 

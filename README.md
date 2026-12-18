@@ -2440,6 +2440,7 @@ replaced in place and nothing else remembers them:
 | `link`, `unlink` | `editLinkType`: the link predicate, and `editTarget`: the other item's IRI, possibly in another ledger |
 | `about`, `unabout` | `editTarget`: each target IRI |
 | `edit` | `editField`: the name of each field changed (`title`, `body`, `priority`, `revision`, `about`), never its value |
+| `close` | since 0.27.9, a close that finds the item already closed (a verdict edit or an evidence join): `closedReason` and each `evidence` IRI the close sent. The history reads it like a close: `close wontfix, evidence …`. A first close has its status event instead; an import does not take this kind |
 
 - ★ **Decided inside the update, never read and then written.** A transition's `stateFrom` is what
   its compare-and-set's `WHERE` bound, so the events of an item's transitions form one unbroken

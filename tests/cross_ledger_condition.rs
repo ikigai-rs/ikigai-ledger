@@ -674,3 +674,24 @@ fn two_recloses_whose_mirror_writes_cross_leave_the_mirror_with_the_final_verdic
         assert_eq!(counted, second == "done", "{after:?}");
     }
 }
+
+/// ★ A 0.27.8 re-close writes no event, so its mirror write lands at the SAME version the
+/// 0.27.9 write held: close with evidence (format 2, reason `done`), then the older write at
+/// that version replaces the mirror, and the new facts are gone.
+#[test]
+fn an_older_write_at_the_same_version_replaces_the_new_facts() {
+    let kernel = host();
+    governed(&kernel, "close");
+    close_other(&kernel, &[("evidence", RUN)]);
+    assert!(whys(&kernel, "close").is_empty());
+    let m = held_mirror(&kernel);
+    assert_eq!(held(&mirror(&kernel), "mirrorFormat"), ["2"]);
+    assert_eq!(held(&mirror(&kernel), "subjectClosedReason").len(), 1);
+    older_write(&kernel, &m, false, m.version);
+    let rows = mirror(&kernel);
+    for gone in ["mirrorFormat", "subjectClosedReason", "subjectEvidence"] {
+        assert!(held(&rows, gone).is_empty(), "{gone} survived: {rows:?}");
+    }
+    assert_eq!(whys(&kernel, "close"), ["mirror from an older release"]);
+    assert_eq!(met(&kernel, "close").trim(), "false");
+}
