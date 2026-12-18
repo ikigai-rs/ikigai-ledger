@@ -169,6 +169,15 @@ fn scheduled_job_holds_next_until_its_principal_acknowledges() {
     assert_eq!(next, format!("nothing is ready (1 open item excluded)\npolicy: priority-recency\n  not #1: waiting on its ready condition: release job has run: {JOB} has not acknowledged\n"));
     let excluded = &json(&kernel, NEXT)["excluded"][0];
     assert_eq!(excluded["why"], "ready-condition");
+    let counts = source(
+        &kernel,
+        NEXT,
+        &[("excluded", "count"), ("as", "application/json")],
+    );
+    let counts: serde_json::Value = serde_json::from_str(&counts).unwrap();
+    assert_eq!(counts["excluded_counts"]["ready-condition"], 1);
+    assert_eq!(counts["ranking"], serde_json::json!([]));
+    assert!(!source(&kernel, NEXT, &[("excluded", "none")]).contains(JOB));
     assert_eq!(excluded["missing"]["party"], JOB);
     assert_eq!(excluded["missing"]["why"], "not acknowledged");
     assert_eq!(excluded["missing"]["label"], "release job has run");

@@ -612,3 +612,34 @@ fn measure_inventory() {
     drop(kernel);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+#[ignore]
+fn measure_exclusion_faces_50000_open() {
+    // Each sample gets a fresh store, endpoint caches and clock. Rotate both
+    // dimensions so each mode and each face goes first once.
+    let mut faces = ["text/plain", "application/json", "text/turtle"];
+    let mut modes = ["all", "count", "none"];
+    for run in 1..=3 {
+        for face in faces {
+            for excluded in modes {
+                let kernel = kernel();
+                bulk(&kernel, 66_666);
+                let start = Instant::now();
+                let answer = source(
+                    &kernel,
+                    "urn:iki:ledger:next",
+                    &[("as", face), ("excluded", excluded)],
+                );
+                let elapsed = start.elapsed();
+                println!(
+                    "run={run} face={face} excluded={excluded} bytes={} seconds={:.6}",
+                    answer.len(),
+                    elapsed.as_secs_f64()
+                );
+            }
+        }
+        faces.rotate_left(1);
+        modes.rotate_left(1);
+    }
+}

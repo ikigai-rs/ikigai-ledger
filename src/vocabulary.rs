@@ -220,6 +220,8 @@ term! {
     RANKING_CLASS => "Ranking";
     /// `ledger:Exclusion`
     EXCLUSION_CLASS => "Exclusion";
+    /// `ledger:ExclusionCount`
+    EXCLUSION_COUNT_CLASS => "ExclusionCount";
     /// `ledger:Status`
     STATUS_CLASS => "Status";
     /// `ledger:CloseReason`
@@ -322,6 +324,10 @@ term! {
     CONDITION_STUCK_COUNT => "conditionStuckCount";
     /// `ledger:excludedCount`
     EXCLUDED_COUNT => "excludedCount";
+    /// `ledger:exclusionCount`
+    EXCLUSION_COUNT => "exclusionCount";
+    /// `ledger:exclusionSize`
+    EXCLUSION_SIZE => "exclusionSize";
     /// `ledger:ranking`
     RANKING => "ranking";
     /// `ledger:excluded`
@@ -543,7 +549,7 @@ pub const PREFIXES: &str = concat!(
 
 /// This crate's own classes other than [`ITEM_CLASS`] — the bookkeeping a ledger keeps
 /// about itself. None of them is a LEVEL of item, so `append kind=` refuses them.
-pub const STRUCTURAL_CLASSES: [&str; 32] = [
+pub const STRUCTURAL_CLASSES: [&str; 33] = [
     COMMENT_CLASS,
     REPLAY_CLASS,
     DISPATCH_NOTE_CLASS,
@@ -554,6 +560,7 @@ pub const STRUCTURAL_CLASSES: [&str; 32] = [
     SELECTION_CLASS,
     RANKING_CLASS,
     EXCLUSION_CLASS,
+    EXCLUSION_COUNT_CLASS,
     STATUS_CLASS,
     CLOSE_REASON_CLASS,
     LIFECYCLE_CLASS,

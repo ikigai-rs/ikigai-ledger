@@ -253,3 +253,210 @@ fn an_empty_ledger_says_nothing_is_ready_rather_than_failing() {
     assert!(next.contains("nothing is ready"), "{next}");
     assert!(next.contains("no open items"), "{next}");
 }
+
+#[test]
+fn excluded_count_summarizes_reasons() {
+    let kernel = kernel();
+    append(&kernel, "Held", &[]);
+    sink(
+        &kernel,
+        "urn:iki:ledger:claim",
+        &[("item", "#1"), ("content", "worker")],
+    );
+    let count = source(&kernel, "urn:iki:ledger:next", &[("excluded", "count")]);
+    assert!(count.contains("claimed: 1"), "{count}");
+    assert!(!count.contains("#1"), "{count}");
+}
+
+#[test]
+fn exclusion_modes_preserve_default_and_isolate_cached_answers() {
+    use ikigai_core::{Clock, Error, Fallback, Kernel, Space, Time};
+    use std::sync::Arc;
+    struct Fixed;
+    impl Clock for Fixed {
+        fn now(&self) -> Time {
+            Time::from_millis(1_789_430_400_000)
+        }
+    }
+    let store = ikigai_store::DurableStore::in_memory().unwrap();
+    let space = Fallback::new(vec![
+        Arc::new(ikigai_store::space(store)) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space()),
+    ]);
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(Fixed));
+    append(&kernel, "Blocker", &[]);
+    append(&kernel, "Blocked", &[]);
+    append(&kernel, "Held", &[]);
+    append(&kernel, "Deferred", &[]);
+    append(&kernel, "Also deferred", &[]);
+    blocks(&kernel, "#1", "#2");
+    sink(
+        &kernel,
+        "urn:iki:ledger:claim",
+        &[("item", "#3"), ("content", "worker")],
+    );
+    sink(&kernel, "urn:iki:ledger:defer", &[("item", "#4")]);
+    sink(&kernel, "urn:iki:ledger:defer", &[("item", "#5")]);
+    for face in ["text/plain", "application/json", "text/turtle"] {
+        let default = source(&kernel, "urn:iki:ledger:next", &[("as", face)]);
+        let all = source(
+            &kernel,
+            "urn:iki:ledger:next",
+            &[("as", face), ("excluded", "all")],
+        );
+        assert_eq!(default, all, "{face}");
+        let count = source(
+            &kernel,
+            "urn:iki:ledger:next",
+            &[("as", face), ("excluded", "count")],
+        );
+        let none = source(
+            &kernel,
+            "urn:iki:ledger:next",
+            &[("as", face), ("excluded", "none")],
+        );
+        assert_ne!(all, count);
+        assert_ne!(count, none);
+        assert_eq!(
+            count,
+            source(
+                &kernel,
+                "urn:iki:ledger:next",
+                &[("as", face), ("excluded", "count")]
+            )
+        );
+        assert_eq!(
+            all,
+            source(
+                &kernel,
+                "urn:iki:ledger:next",
+                &[("as", face), ("excluded", "all")]
+            )
+        );
+        assert_eq!(
+            none,
+            source(
+                &kernel,
+                "urn:iki:ledger:next",
+                &[("as", face), ("excluded", "none")]
+            )
+        );
+        if face == "text/plain" {
+            for (reason, total) in [("blocked", 1), ("claimed", 1), ("deferred", 2)] {
+                assert!(count.contains(&format!("{reason}: {total}")), "{count}");
+                assert_eq!(
+                    all.lines()
+                        .filter(|line| line.contains(&format!(": {reason}")))
+                        .count(),
+                    total
+                );
+            }
+            assert!(!none.contains("excluded"));
+        } else if face == "application/json" {
+            let all: serde_json::Value = serde_json::from_str(&all).unwrap();
+            let count: serde_json::Value = serde_json::from_str(&count).unwrap();
+            let none: serde_json::Value = serde_json::from_str(&none).unwrap();
+            for reason in ["blocked", "claimed", "deferred"] {
+                let listed = all["excluded"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| e["why"] == reason)
+                    .count();
+                assert_eq!(count["excluded_counts"][reason], listed);
+            }
+            assert!(none.get("excluded").is_none());
+            assert!(none.get("excluded_counts").is_none());
+        } else {
+            let quads: Vec<_> = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::Turtle)
+                .for_reader(count.as_bytes())
+                .map(Result::unwrap)
+                .collect();
+            for (reason, total) in [("blocked", "1"), ("claimed", "1"), ("deferred", "2")] {
+                let node = quads
+                    .iter()
+                    .find(|q| {
+                        q.predicate.as_str() == "https://ikigai-rs.dev/ns/ledger#reason"
+                            && q.object.to_string() == format!("\"{reason}\"")
+                    })
+                    .unwrap();
+                let link = quads
+                    .iter()
+                    .find(|q| {
+                        q.predicate.as_str() == "https://ikigai-rs.dev/ns/ledger#exclusionCount"
+                            && q.object.to_string() == node.subject.to_string()
+                    })
+                    .unwrap();
+                let oxrdf::NamedOrBlankNode::NamedNode(selection) = &link.subject else {
+                    panic!("selection must be a named node");
+                };
+                assert_eq!(
+                    node.subject.to_string(),
+                    format!("<{}:exclusion-count:reason:{reason}>", selection.as_str())
+                );
+                assert!(quads.iter().any(|q| q.subject == node.subject
+                    && q.predicate.as_str() == "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+                    && q.object.to_string() == "<https://ikigai-rs.dev/ns/ledger#ExclusionCount>"));
+                assert!(quads.iter().any(|q| q.subject == node.subject
+                    && q.predicate.as_str() == "https://ikigai-rs.dev/ns/ledger#exclusionSize"
+                    && q.object.to_string().starts_with(&format!("\"{total}\""))));
+            }
+            assert!(!count.contains("_:"));
+            assert!(!none.contains("_:"));
+            assert!(!none.contains("excluded"));
+        }
+    }
+    let err = try_verb(
+        &kernel,
+        Verb::Source,
+        "urn:iki:ledger:next",
+        &[("excluded", "wrong")],
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+    let message = err.to_string();
+    for word in ["excluded", "all", "count", "none"] {
+        assert!(message.contains(word), "{message}");
+    }
+}
+
+#[test]
+fn named_ledger_accepts_compact_exclusions() {
+    let kernel = kernel();
+    sink(
+        &kernel,
+        "urn:iki:ledger:acme:append",
+        &[("content", "Held")],
+    );
+    sink(
+        &kernel,
+        "urn:iki:ledger:acme:claim",
+        &[("item", "#1"), ("content", "worker")],
+    );
+    let count = source(
+        &kernel,
+        "urn:iki:ledger:acme:next",
+        &[("excluded", "count")],
+    );
+    assert!(count.contains("claimed: 1"), "{count}");
+    let none = source(&kernel, "urn:iki:ledger:acme:next", &[("excluded", "none")]);
+    assert_eq!(none, "nothing is ready (1 open item excluded)\npolicy: priority-recency (weighs priority, recency, number)\n");
+    assert_eq!(count, format!("{none}excluded by reason:\n  claimed: 1\n"));
+}
+
+#[test]
+fn compact_empty_selection_explains_why_nothing_is_ready() {
+    let kernel = kernel();
+    for mode in ["none", "count"] {
+        let answer = source(&kernel, "urn:iki:ledger:next", &[("excluded", mode)]);
+        assert_eq!(answer, "nothing is ready (the ledger has no open items matching the filter)\npolicy: priority-recency (weighs priority, recency, number)\n");
+    }
+    for title in ["First", "Second"] {
+        let item = append(&kernel, title, &[]);
+        sink(&kernel, "urn:iki:ledger:defer", &[("item", &item)]);
+    }
+    let none = source(&kernel, "urn:iki:ledger:next", &[("excluded", "none")]);
+    assert!(none.contains("2 open items excluded"), "{none}");
+}
