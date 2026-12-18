@@ -357,7 +357,7 @@ fn an_unknown_kind_on_a_ready_condition_fails_closed_and_the_doctor_names_it() {
 }
 
 #[test]
-fn a_party_in_another_ledger_counts_as_missing_even_after_it_closes() {
+fn a_party_in_another_ledger_counts_once_it_closes_done_with_its_evidence() {
     let kernel = host();
     let local = append_iri(&kernel, "Roll out the release", &[]);
     sink(
@@ -376,15 +376,11 @@ fn a_party_in_another_ledger_counts_as_missing_even_after_it_closes() {
         &[("item", "1"), ("evidence", RUN)],
     );
     declare(&kernel, &CHILDREN.replace("ledger:minParties 2 ;", ""));
-    let plain = source(&kernel, NEXT, &[]);
-    assert!(
-        plain.contains("in the ledger remote; its close evidence is not mirrored here"),
-        "{plain}"
-    );
-    assert_eq!(
-        json(&kernel, NEXT)["excluded"][0]["missing"]["why"],
-        "in another ledger"
-    );
+    // Until 0.27.9 this party counted as missing; its mirror now carries the close (#5136).
+    ready(&kernel, 1);
+    assert!(json(&kernel, NEXT)["excluded"]
+        .as_array()
+        .is_none_or(|rows| rows.is_empty()));
 }
 
 #[test]
