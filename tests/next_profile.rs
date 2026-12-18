@@ -40,6 +40,8 @@ const DC: &str = "http://purl.org/dc/terms/";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
 
+const RARE_ITEM: usize = 3;
+
 /// What a queue ledger looks like, one property at a time.
 #[derive(Clone, Copy, Debug)]
 struct Shape {
@@ -63,6 +65,9 @@ struct Shape {
     /// live place on them; the same share again with only a live place, and with only an
     /// expired one. 0 in a queue: `next`'s offers query then finds nothing.
     offered: usize,
+    /// One open item of a rare kind among open and closed items of a common one (the
+    /// operator's queue: its worker asks for the rare class).
+    rare: bool,
 }
 
 impl Shape {
@@ -77,6 +82,7 @@ impl Shape {
             waiting: 10,
             comments: 1,
             offered: 0,
+            rare: false,
         }
     }
 }
@@ -122,6 +128,16 @@ fn one(shape: &Shape, k: usize, open: bool, seq: &mut usize, out: &mut String) {
         k % 4,
         ["gpu", "cpu", "io"][k % 3]
     ));
+    if shape.rare {
+        let kind = if open && k == RARE_ITEM {
+            "Rare"
+        } else {
+            "Common"
+        };
+        out.push_str(&format!(
+            "<{it}> <{RDF_TYPE}> <urn:example:ledger:{kind}>.\n"
+        ));
+    }
     *seq += 1;
     out.push_str(&format!(
         "<urn:iki:ledger:default:transition:seq:{s}> <{RDF_TYPE}> <{NS}Transition>; <{DC}created> {created}; \
@@ -1033,6 +1049,58 @@ fn next_under_writes() {
             ms(at(0.9)),
             ms(*times.last().unwrap())
         );
+        drop(b);
+        drop(store);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// Narrowed `next` (ledger #5111), cold and warm, plain and JSON: 20,000 and 50,000 open items
+/// with one and four closed per open (`labels=gpu`, a third of them), and the operator's queue,
+/// 537 open items of which one is the rare kind, with about 12,700 closed (24 per open).
+#[test]
+#[ignore]
+fn next_narrowed() {
+    let rare = Shape {
+        rare: true,
+        closed_per_open: 24,
+        ..Shape::queue(537)
+    };
+    let mut cases: Vec<(String, Shape, Args)> = vec![(
+        "operator: 537 open, ~12,900 closed, kind=Rare".into(),
+        rare,
+        &[("kind", "urn:example:ledger:Rare"), ("limit", "0")],
+    )];
+    for n in sizes("NEXT_PROFILE_SIZES", &[20000, 50000]) {
+        for closed in [1, 4] {
+            cases.push((
+                format!("{n} open, {closed} closed per open, labels=gpu"),
+                Shape {
+                    closed_per_open: closed,
+                    ..Shape::queue(n)
+                },
+                &[("labels", "gpu"), ("limit", "0")],
+            ));
+        }
+    }
+    println!("| shape | face | cold ms (median of 3) | warm ms | answer bytes |");
+    println!("|---|---|---:|---:|---:|");
+    for (name, shape, args) in cases {
+        let (store, path) = populated("narrowed", &shape);
+        let b = bench(&store, true);
+        for (face, extra) in [
+            ("plain", &[][..]),
+            ("json", &[("as", "application/json")][..]),
+        ] {
+            let mut all = args.to_vec();
+            all.extend_from_slice(extra);
+            let (cold, warm, bytes) = cold_warm(&b, &all, 3);
+            println!(
+                "| {name} | {face} | {} | {} | {bytes} |",
+                ms(cold),
+                ms(warm)
+            );
+        }
         drop(b);
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
