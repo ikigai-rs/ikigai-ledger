@@ -370,13 +370,6 @@ async fn ready_inner(
     full: bool,
     kinds: &[EvidenceKind],
 ) -> Result<ReadySet> {
-    // ★ Only what readiness and the policies read unless `full` (ledger #3257); [`complete`]
-    // reloads the items an answer shows.
-    let open = if full {
-        model::load_open_items(client).await?
-    } else {
-        model::load_open_for_readiness(client).await?
-    };
     // ★ Blockers in other ledgers, from this ledger's own graph (ledger #2829): the mirror the
     // ledger keeps of each cross-ledger `blocks` says whether its subject is open, and that is
     // all a ledger reads of another.
@@ -406,25 +399,69 @@ async fn ready_inner(
         None
     };
 
-    let open_iris: BTreeSet<&str> = open.iter().map(|i| i.iri.as_str()).collect();
-    let numbers: BTreeMap<&str, i64> = open.iter().map(|i| (i.iri.as_str(), i.number)).collect();
-    // Edges: blocker → blocked, restricted to open items. A closed blocker blocks
-    // nothing, which is what makes closing an item the act that releases work.
-    let edges: BTreeMap<&str, Vec<&str>> = open
-        .iter()
-        .map(|item| {
-            let targets = item
-                .blocks
+    // ★ Only what readiness and the policies read unless `full` (ledger #3257); [`complete`]
+    // reloads the items an answer shows. A narrowed `next` reads only the admitted items and
+    // what deciding them needs (ledger #5111): [`narrowed_pool`].
+    let pool = match &admitted {
+        None => {
+            let open = if full {
+                model::load_open_items(client).await?
+            } else {
+                model::load_open_for_readiness(client).await?
+            };
+            let universe: BTreeSet<String> = open.iter().map(|i| i.iri.clone()).collect();
+            // Edges: blocker → blocked, restricted to open items. A closed blocker blocks
+            // nothing, which is what makes closing an item the act that releases work.
+            let edges = open
                 .iter()
-                .map(String::as_str)
-                .filter(|t| open_iris.contains(*t))
+                .map(|item| {
+                    let targets = item
+                        .blocks
+                        .iter()
+                        .filter(|t| universe.contains(*t))
+                        .cloned()
+                        .collect();
+                    (item.iri.clone(), targets)
+                })
                 .collect();
-            (item.iri.as_str(), targets)
-        })
+            Pool {
+                open,
+                universe,
+                edges,
+                blocks_scope: None,
+                waits_scope: None,
+            }
+        }
+        Some(admitted) => narrowed_pool(client, admitted, full, &holds).await?,
+    };
+    let Pool {
+        open,
+        universe,
+        edges: owned_edges,
+        blocks_scope,
+        waits_scope,
+    } = pool;
+    let open_iris: BTreeSet<&str> = universe.iter().map(String::as_str).collect();
+    let mut numbers: BTreeMap<String, i64> =
+        open.iter().map(|i| (i.iri.clone(), i.number)).collect();
+    let edges: BTreeMap<&str, Vec<&str>> = owned_edges
+        .iter()
+        .map(|(from, to)| (from.as_str(), to.iter().map(String::as_str).collect()))
         .collect();
 
-    if let Some(cycle) = find_cycle(&edges) {
+    // The cycle check covers the part of the graph an answer can depend on: all of it, or
+    // what the admitted items reach.
+    let cycle_graph: BTreeMap<&str, Vec<&str>> = match &blocks_scope {
+        None => edges.clone(),
+        Some(scope) => edges
+            .iter()
+            .filter(|(from, _)| scope.contains(**from))
+            .map(|(from, to)| (*from, to.clone()))
+            .collect(),
+    };
+    if let Some(cycle) = find_cycle(&cycle_graph) {
         let ledger = client.ledger();
+        remember_numbers(client, &mut numbers, &cycle).await?;
         return Err(Error::Endpoint(format!(
             "the `blocks` graph has a cycle and the ready set cannot be computed: {}. \
              Refusing rather than answering \"nothing is ready\", which is \
@@ -435,7 +472,7 @@ async fn ready_inner(
                 .map(|iri| numbers
                     .get(iri.as_str())
                     .map(|n| ledger.number(*n))
-                    .unwrap_or_else(|| (*iri).to_string()))
+                    .unwrap_or_else(|| iri.to_string()))
                 .collect::<Vec<_>>()
                 .join(" → "),
             ledger.resource("link")
@@ -466,8 +503,12 @@ async fn ready_inner(
             targets.sort_unstable();
             targets.dedup();
         }
+        if let Some(scope) = &waits_scope {
+            waits.retain(|node, _| scope.contains(*node));
+        }
         if let Some(cycle) = find_cycle(&waits) {
             let ledger = client.ledger();
+            remember_numbers(client, &mut numbers, &cycle).await?;
             let path = cycle
                 .iter()
                 .map(|iri| {
@@ -490,7 +531,7 @@ async fn ready_inner(
             for target in targets {
                 map.entry((*target).to_string())
                     .or_default()
-                    .push(*numbers.get(blocker).unwrap_or(&0));
+                    .push(*numbers.get(*blocker).unwrap_or(&0));
             }
         }
         for list in map.values_mut() {
@@ -504,6 +545,11 @@ async fn ready_inner(
     let downstream = downstream_counts(&edges);
     let leverage: BTreeMap<String, (usize, usize)> = open
         .iter()
+        .filter(|item| {
+            admitted
+                .as_ref()
+                .is_none_or(|admitted| admitted.contains(&item.iri))
+        })
         .map(|item| {
             let direct = edges
                 .get(item.iri.as_str())
@@ -518,8 +564,8 @@ async fn ready_inner(
         .collect();
 
     // The borrows of `open` end here, so the items can be moved into the partition below.
+    drop(cycle_graph);
     drop(edges);
-    drop(numbers);
     drop(open_iris);
 
     let mut ready = Vec::new();
@@ -577,6 +623,148 @@ async fn ready_inner(
         excluded,
         leverage,
     })
+}
+
+/// What a ready set is computed over: the open items read, and the graph among the open
+/// items it must know of.
+struct Pool {
+    /// The open items read, in the order [`model::load_open_for_readiness`] gives them.
+    open: Vec<Item>,
+    /// Every open item the graph below names, read or not.
+    universe: BTreeSet<String>,
+    /// Blocker → blocked, among `universe`.
+    edges: BTreeMap<String, Vec<String>>,
+    /// The nodes the `blocks` cycle check covers; `None`, all of them.
+    blocks_scope: Option<BTreeSet<String>>,
+    /// The nodes the ready-condition cycle check covers; `None`, all of them.
+    waits_scope: Option<BTreeSet<String>>,
+}
+
+/// The pool for a narrowed `next` (ledger #5111): the admitted items in the form the answer
+/// needs, the open items that block them (read as items, for their numbers), and the part of
+/// the graph the answer depends on, whose members are only asked whether they are open.
+async fn narrowed_pool(
+    client: &StoreClient<'_, '_>,
+    admitted: &BTreeSet<String>,
+    full: bool,
+    holds: &BTreeMap<String, Hold>,
+) -> Result<Pool> {
+    let all = model::blocks_edges(client).await?;
+    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (from, targets) in &all {
+        for to in targets {
+            reverse.entry(to).or_default().push(from);
+        }
+    }
+    let waiting = holds.values().any(|hold| !hold.open_parties.is_empty());
+    // A superset, through closed items too: whether each is open is asked once, below.
+    let reach = |waits: bool, open: Option<&BTreeSet<String>>| -> BTreeSet<String> {
+        let live = |iri: &str| open.is_none_or(|open| open.contains(iri));
+        let mut seen: BTreeSet<String> = admitted.iter().cloned().collect();
+        let mut stack: Vec<&str> = admitted.iter().map(String::as_str).collect();
+        while let Some(node) = stack.pop() {
+            let mut next: Vec<&str> = Vec::new();
+            if waits {
+                next.extend(reverse.get(node).into_iter().flatten().copied());
+                if let Some(hold) = holds.get(node) {
+                    next.extend(hold.open_parties.iter().map(String::as_str));
+                }
+            } else {
+                next.extend(all.get(node).into_iter().flatten().map(String::as_str));
+            }
+            for to in next {
+                if live(to) && !seen.contains(to) {
+                    seen.insert(to.to_string());
+                    stack.push(to);
+                }
+            }
+        }
+        seen
+    };
+    let mut wanted = reach(false, None);
+    for item in admitted {
+        wanted.extend(reverse.get(item.as_str()).into_iter().flatten().map(|s| s.to_string()));
+    }
+    if waiting {
+        wanted.extend(reach(true, None));
+    }
+    let open_set = model::open_among(client, &wanted).await?;
+    let universe: BTreeSet<String> = open_set;
+    let edges: BTreeMap<String, Vec<String>> = universe
+        .iter()
+        .map(|from| {
+            let targets = all
+                .get(from)
+                .into_iter()
+                .flatten()
+                .filter(|to| universe.contains(*to))
+                .cloned()
+                .collect();
+            (from.clone(), targets)
+        })
+        .collect();
+    let admitted_open: Vec<String> = admitted
+        .iter()
+        .filter(|iri| universe.contains(*iri))
+        .cloned()
+        .collect();
+    // The blockers read beside the admitted items: open, and directly blocking one of them.
+    let mut blockers: BTreeSet<String> = BTreeSet::new();
+    for item in &admitted_open {
+        for from in reverse.get(item.as_str()).into_iter().flatten() {
+            if universe.contains(*from) && !admitted.contains(*from) {
+                blockers.insert((*from).to_string());
+            }
+        }
+    }
+    let blockers: Vec<String> = blockers.into_iter().collect();
+    let mut open = if full {
+        model::load_open_items_of(client, &admitted_open).await?
+    } else {
+        model::load_open_for_readiness_of(client, &admitted_open).await?
+    };
+    open.extend(model::load_open_for_readiness_of(client, &blockers).await?);
+    let blocks_scope = {
+        let mut seen: BTreeSet<String> = admitted_open.iter().cloned().collect();
+        let mut stack: Vec<&String> = admitted_open.iter().collect();
+        while let Some(node) = stack.pop() {
+            for to in edges.get(node).into_iter().flatten() {
+                if seen.insert(to.clone()) {
+                    stack.push(to);
+                }
+            }
+        }
+        seen
+    };
+    let waits_scope = waiting.then(|| reach(true, Some(&universe)));
+    Ok(Pool {
+        open,
+        universe,
+        edges,
+        blocks_scope: Some(blocks_scope),
+        waits_scope,
+    })
+}
+
+/// The numbers of the items on `cycle` that were not read, so the refusal names them as the
+/// whole-ledger one does.
+async fn remember_numbers(
+    client: &StoreClient<'_, '_>,
+    numbers: &mut BTreeMap<String, i64>,
+    cycle: &[String],
+) -> Result<()> {
+    let missing: Vec<String> = cycle
+        .iter()
+        .filter(|iri| !numbers.contains_key(*iri))
+        .cloned()
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    for item in model::load_open_for_readiness_of(client, &missing).await? {
+        numbers.insert(item.iri, item.number);
+    }
+    Ok(())
 }
 
 /// Every item of this ledger an open item of another ledger blocks, with those blockers'
