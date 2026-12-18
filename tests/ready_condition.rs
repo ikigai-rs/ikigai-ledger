@@ -254,14 +254,16 @@ fn a_blocks_edge_and_ready_condition_are_independent_and_claim_is_guarded() {
 }
 
 #[test]
-fn next_names_a_mixed_cycle_even_outside_the_requested_filter() {
+fn next_names_a_mixed_cycle_when_the_filter_admits_an_item_in_it() {
     let kernel = host();
     append(&kernel, "Check the release", &[]);
     append(&kernel, "Publish the release", &[("labels", "pin-move")]);
     link(&kernel, "2", "1", "parent");
     link(&kernel, "1", "2", "blocks");
     declare(&kernel, CHILDREN);
-    let error = try_verb(&kernel, Verb::Source, NEXT, &[("labels", "irrelevant")]).unwrap_err();
+    // a filter that admits no item of the cycle no longer refuses (ledger #5111)
+    assert!(try_verb(&kernel, Verb::Source, NEXT, &[("labels", "irrelevant")]).is_ok());
+    let error = try_verb(&kernel, Verb::Source, NEXT, &[("labels", "pin-move")]).unwrap_err();
     let Error::Endpoint(words) = error else {
         panic!("{error:?}")
     };
