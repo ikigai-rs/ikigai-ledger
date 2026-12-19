@@ -207,7 +207,7 @@ ledger:status a rdf:Property ;
 ledger:closedReason a rdf:Property ;
     rdfs:range ledger:CloseReason ;
     rdfs:label "closedReason" ;
-    rdfs:comment "An item's verdict while it is closed, removed on reopen. Since 0.18.0 also on the close's StatusEvent, where it stays (ledger #2842): the role of a ledger:evidence is read from it. No domain: a dated event must not become an inferred Item. A close written before 0.18.0 has none on its event." .
+    rdfs:comment "An item's verdict while it is closed, removed on reopen. Since 0.18.0 also on the close's StatusEvent, where it stays (ledger #2842): the role of a ledger:evidence is read from it. No domain: a dated event must not become an inferred Item. A close written before 0.18.0 has none on its event. Since 0.27.9 (ledger #5136) also on a ledger:EditEvent of kind close, the verdict a close that found the item already closed sent." .
 
 ledger:priority a rdf:Property ;
     rdfs:domain ledger:Item ;
@@ -715,7 +715,7 @@ ledger:StatusEvent a rdfs:Class ;
 
 ledger:evidence a rdf:Property ;
     rdfs:label "evidence" ;
-    rdfs:comment "On a close's StatusEvent or on a ledger:Acknowledgment (since 0.27.6). What closed an item, on that close's StatusEvent, written in the same update as the close and kept there across a reopen (ledger #2842). Repeatable. Its role is read from where it hangs and the target's kind: a commit on a done close is the fix, an item on a duplicate or superseded close is its target, a test is the proof. An item was resolved when the close was made; any other IRI is stored as given and never fetched. History, not an edge: a delete of the item it names leaves it, as it leaves ledger:editTarget." .
+    rdfs:comment "On a close's StatusEvent or on a ledger:Acknowledgment (since 0.27.6). What closed an item, on that close's StatusEvent, written in the same update as the close and kept there across a reopen (ledger #2842). Repeatable. Its role is read from where it hangs and the target's kind: a commit on a done close is the fix, an item on a duplicate or superseded close is its target, a test is the proof. An item was resolved when the close was made; any other IRI is stored as given and never fetched. History, not an edge: a delete of the item it names leaves it, as it leaves ledger:editTarget. Since 0.27.9 (ledger #5136) also on a ledger:EditEvent of kind close: the evidence a close that found the item already closed sent." .
 
 # ---- attribution events (ledger #2819) ---------------------------------------
 # A claim is current state, retracted by its release; these record who claimed,

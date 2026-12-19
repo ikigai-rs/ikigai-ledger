@@ -6626,7 +6626,7 @@ fn edit_event(
 /// still `closed` as the update begins, so a first close (which writes its status event) records
 /// none. Its `ledger:editKind` is `close`, and it carries the verdict (`ledger:closedReason`)
 /// and the evidence IRIs the close sent, so the history says what the re-close did.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // reason: one operation's inputs, each distinct
 fn reclose_edit(
     client: &StoreClient<'_, '_>,
     item: &str,

@@ -174,7 +174,7 @@ fn held_mirror(kernel: &Kernel) -> Held {
 }
 
 /// The triples every release from 0.17.0 to 0.27.8 wrote for a mirror (`write_mirror`'s
-/// template, unchanged in those releases): nine predicates, with their literal datatypes.
+/// template, unchanged in those releases): eight predicates, with their literal datatypes.
 fn older_template(m: &Held, open: bool, version: i64) -> String {
     format!(
         "<{mirror}> a <{NS}Mirror> ; <{NS}onItem> <{target}> ; <{NS}linkType> <{link}> ; \
