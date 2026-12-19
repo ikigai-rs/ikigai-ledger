@@ -8,11 +8,14 @@
 //!     linkType ledger:blocks                        linkType ledger:blocks
 //!     linkTarget acme#7                             mirrorOf cli#4            (its IRI only)
 //!     committer … ; committedAt …                   subjectOpen true ; linkPresent true
-//!                                                   mirrorVersion 3
+//!                                                   mirrorVersion 3 ; mirrorFormat 2
+//!                                                   (closed: subjectClosedReason,
+//!                                                    subjectEvidence …)
 //! ```
 //!
-//! A ledger stays a boundary for content: the target's graph learns the subject's IRI and
-//! whether it is open, and nothing else, so `next` and a reader there read their own graph
+//! A ledger stays a boundary for content: the target's graph learns the subject's IRI,
+//! whether it is open and, while it is closed, its standing close reason and evidence IRIs
+//! (ledger #5136: admitting the link admits those two facts), and nothing else, so `next` and a reader there read their own graph
 //! only. The edge itself is the subject's, written beside it and archived with it.
 //!
 //! # ★ Two graphs cannot be one update, so the mirror is a compare-and-set on a version
@@ -282,13 +285,28 @@ struct Snapshot {
     open: bool,
     version: i64,
     links: Vec<(String, String)>,
+    /// While closed: the standing close reason and its evidence IRIs (ledger #5136).
+    close: Close,
 }
+
+/// What a mirror of format [`MIRROR_FORMAT`] says of its subject's standing close: its reason
+/// and the evidence IRIs on its latest status event, when that event is a close. Empty while
+/// the subject is open.
+#[derive(Clone, Default)]
+struct Close {
+    reason: Option<String>,
+    evidence: Vec<String>,
+}
+
+/// The mirror's shape this release writes (`ledger:mirrorFormat`): 2 adds the close reason and
+/// evidence. A mirror without it is the shape every earlier release wrote.
+pub(crate) const MIRROR_FORMAT: i64 = 2;
 
 /// The subject's status, version and links, in ONE query, so the three are one moment.
 async fn snapshot(client: &StoreClient<'_, '_>, subject: &str) -> Result<Option<Snapshot>> {
     let rows = client
         .select(&format!(
-            "SELECT ?status ?version ?type ?target WHERE {{ {} }}",
+            "SELECT ?status ?version ?type ?target ?reason ?evidence WHERE {{ {} }}",
             client.in_graph(&format!(
                 "{{ SELECT ?status (COUNT(DISTINCT ?event) AS ?version) WHERE {{ \
                    <{subject}> <{status}> ?status . \
@@ -296,7 +314,13 @@ async fn snapshot(client: &StoreClient<'_, '_>, subject: &str) -> Result<Option<
                      FILTER(?class = <{status_event}> || ?class = <{edit_event}>) {imported} }} \
                  }} GROUP BY ?status }} \
                  OPTIONAL {{ ?link <{type_}> <{link}> ; <{on}> <{subject}> ; \
-                   <{link_type}> ?type ; <{link_target}> ?target . }}",
+                   <{link_type}> ?type ; <{link_target}> ?target . }} \
+                 OPTIONAL {{ <{subject}> <{status}> <{closed}> ; <{reason}> ?reason . }} \
+                 OPTIONAL {{ <{subject}> <{status}> <{closed}> . \
+                   ?close <{type_}> <{status_event}> ; <{on}> <{subject}> ; \
+                     <{status}> <{closed}> ; <{sequence}> ?seq ; <{evidence}> ?evidence . \
+                   FILTER NOT EXISTS {{ ?later <{type_}> <{status_event}> ; <{on}> <{subject}> ; \
+                     <{sequence}> ?after . FILTER(?after > ?seq) }} }}",
                 status = v::STATUS,
                 imported = not_imported("?event"),
                 on = v::ON_ITEM,
@@ -306,6 +330,10 @@ async fn snapshot(client: &StoreClient<'_, '_>, subject: &str) -> Result<Option<
                 link = v::LINK_CLASS,
                 link_type = v::LINK_TYPE,
                 link_target = v::LINK_TARGET,
+                closed = v::CLOSED,
+                reason = v::CLOSED_REASON,
+                sequence = v::EVENT_SEQUENCE,
+                evidence = v::EVIDENCE,
             ))
         ))
         .await?;
@@ -323,11 +351,31 @@ async fn snapshot(client: &StoreClient<'_, '_>, subject: &str) -> Result<Option<
             ))
         })
         .filter(|(predicate, _)| mirrored(predicate))
-        .collect();
+        .fold(Vec::new(), |mut links, pair| {
+            if !links.contains(&pair) {
+                links.push(pair);
+            }
+            links
+        });
+    let mut close = Close::default();
+    if !open {
+        close.reason = rows
+            .iter()
+            .find_map(|row| row.get("reason").map(|b| b.value.clone()));
+        for row in &rows {
+            if let Some(evidence) = row.get("evidence") {
+                if !close.evidence.contains(&evidence.value) {
+                    close.evidence.push(evidence.value.clone());
+                }
+            }
+        }
+        close.evidence.sort();
+    }
     Ok(Some(Snapshot {
         open,
         version,
         links,
+        close,
     }))
 }
 
@@ -340,6 +388,7 @@ async fn write_mirror(
     predicate: &str,
     target: &str,
     state: (bool, bool, i64),
+    close: &Close,
     now: u64,
 ) -> Result<()> {
     let (present, open, version) = state;
@@ -348,9 +397,24 @@ async fn write_mirror(
     };
     let there = StoreClient::new(inv, ledger);
     let mirror = mirror_iri(target, predicate, subject);
+    // ★ The close facts ride the same template, so the same compare-and-set decides them:
+    // one update replaces the whole mirror, and a crash before it leaves the old one whole.
+    let mut facts = format!(" ; <{}> {}", v::MIRROR_FORMAT, integer(MIRROR_FORMAT));
+    if !open {
+        if let Some(reason) = &close.reason {
+            facts.push_str(&format!(" ; <{}> <{reason}>", v::SUBJECT_CLOSED_REASON));
+        }
+        for evidence in &close.evidence {
+            facts.push_str(&format!(
+                " ; <{}> {}",
+                v::SUBJECT_EVIDENCE,
+                crate::sparql::iri(evidence, "evidence")?
+            ));
+        }
+    }
     let template = format!(
         "<{mirror}> <{}> <{}> ; <{}> <{target}> ; <{}> <{predicate}> ; <{}> <{subject}> ; \
-         <{}> {} ; <{}> {} ; <{}> {} ; <{}> {} .",
+         <{}> {} ; <{}> {} ; <{}> {} ; <{}> {}{facts} .",
         v::ext::TYPE,
         v::MIRROR_CLASS,
         v::ON_ITEM,
@@ -428,6 +492,7 @@ pub(super) async fn sync(
             &predicate,
             &target,
             (present, snapshot.open, snapshot.version),
+            &snapshot.close,
             now,
         )
         .await?;

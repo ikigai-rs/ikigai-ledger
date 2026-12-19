@@ -395,8 +395,23 @@ written by these reads, and a stuck condition does not change how a close is ref
 - **Withdrawing**: `sink …:acknowledgment item=12 withdraw=<acknowledgment IRI>`, by its maker
   only. Declaring again mints new requirement IRIs, so older acknowledgments stop counting and
   stay as comments.
-- **A party in another ledger counts as missing** in this release (`… is in the ledger cli; its
-  close evidence is not mirrored here`): only a mirror of it is in this ledger.
+- **A party in another ledger is read through its mirror** (0.27.9, ledger #5136). A
+  `parent` or `blocks` link from another ledger leaves a `ledger:Mirror` here, and from 0.27.9
+  that mirror (`ledger:mirrorFormat 2`) carries the subject's standing close reason
+  (`ledger:subjectClosedReason`) and its evidence IRIs (`ledger:subjectEvidence`). The party
+  has done its part when the mirrored close is `done` and carries evidence of each required
+  kind, exactly as a party here. **A reader of this ledger sees a linked party's close reason
+  and evidence IRIs**, on the condition's faces and in the graph: admitting the link admits
+  them, as it already admitted whether the party is open. Nothing else of the other item (its
+  title, body, comments or labels) is mirrored. A mirror an older release wrote carries
+  neither, so its party stays missing (`… is in the ledger cli, and its mirror here was
+  written by an older release, with no close reason or evidence; link it again from cli to
+  refresh the mirror`); the subject's next close, reopen or link rewrites it in one update. A
+  `related` edge into another ledger has no mirror, so its party still counts as missing (`…
+  is in the ledger cli; its close evidence is not mirrored here`). A close that finds the item
+  already closed (a verdict edit or an evidence join) records an edit event, so the item's
+  event count, and with it `mirrorVersion`, moves and the later of two such closes always
+  wins the mirror.
 - **The check** is one published SPARQL template, `src/condition/missing.rq`: run
   `src/condition/lists.rq` for the item first, fill `$GRAPH`, `$ITEM`, `$KINDS` and each list,
   and run it through `urn:iki:store:graph-select` to audit the ledger's answer. The lists keep a
@@ -478,8 +493,8 @@ Close each `done` with its own run, for example
 `sink urn:iki:ledger:close item=2 reason=done evidence=https://github.com/acme/lib/actions/runs/77`.
 A close without evidence does not count. If a new child gets that label later, it joins the
 set and holds #1 again until its own standing close has evidence. A reopened party no
-longer counts, and a party in another ledger stays missing because its close evidence is
-not mirrored here.
+longer counts. A child in another ledger is read through its mirror here, which carries
+its close reason and evidence IRIs (and nothing else of it) from 0.27.9.
 
 **Wait for a job to run on a new release.** On the follow-up check, #1, declare the
 condition below with `when=ready`. There is no date in a condition. If readiness
@@ -1086,7 +1101,9 @@ the standing close event and remain in its history across a reopen or deletion o
 
 Since 0.17.0 (ledger #2829) `blocks`, `parent`, `related` and `caused-by` may point at an item of ANOTHER
 ledger. A ledger stays a boundary for content; only the edge crosses, and the target ledger learns
-the subject's IRI and whether it is open, nothing else:
+the subject's IRI, whether it is open and, from 0.27.9, while it is closed, its standing close
+reason and evidence IRIs (so **a reader of this ledger sees a linked party's close reason and
+evidence IRIs**), and nothing else:
 
 ```text
 $ sink urn:iki:ledger:cli:link item=4 content=acme#7 type=blocks      # or content=<acme#7's IRI>
@@ -1109,7 +1126,9 @@ $ source urn:iki:ledger:acme:item:7                                    # under a
   so a caller without it learns nothing of the other ledger. Unlinking takes the same grants; without the target's store grants a `blocks` or `parent` link or unlink is refused before
   anything changes, naming them, because the edge and its mirror are two writes.
 - **The mirror** is a `ledger:Mirror` in the target's graph (`onItem` the target, `linkType`,
-  `mirrorOf` the subject's IRI, `subjectOpen`, `linkPresent`, `mirrorVersion`), written by the
+  `mirrorOf` the subject's IRI, `subjectOpen`, `linkPresent`, `mirrorVersion`, and from 0.27.9
+  `mirrorFormat 2` with `subjectClosedReason` and `subjectEvidence` while the subject is
+  closed; `mirrorVersion` stays the subject's event count and the compare-and-set), written by the
   ledger after every link, unlink, close and reopen of the subject. `blocks` and `parent` are
   mirrored; `related` and `caused-by` are not. The target's `next` reads its own graph only and excludes an item
   with an open blocker elsewhere (`blocked_elsewhere` in JSON); a store write cuts its cache like
@@ -2421,6 +2440,7 @@ replaced in place and nothing else remembers them:
 | `link`, `unlink` | `editLinkType`: the link predicate, and `editTarget`: the other item's IRI, possibly in another ledger |
 | `about`, `unabout` | `editTarget`: each target IRI |
 | `edit` | `editField`: the name of each field changed (`title`, `body`, `priority`, `revision`, `about`), never its value |
+| `close` | since 0.27.9, a close that finds the item already closed (a verdict edit or an evidence join): `closedReason` and each `evidence` IRI the close sent. The history reads it like a close: `close wontfix, evidence …`. A first close has its status event instead; an import does not take this kind |
 
 - ★ **Decided inside the update, never read and then written.** A transition's `stateFrom` is what
   its compare-and-set's `WHERE` bound, so the events of an item's transitions form one unbroken

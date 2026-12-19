@@ -1,6 +1,6 @@
 # Design: a declared condition, for close and for readiness
 
-Status: **approved; step 1 built, step 2 in review** (ledger #4825 and ledger #4826).
+Status: **approved; steps 1 and 2 built, step 3 in review** (ledger #4825, ledger #4826 and ledger #5136; step 3 under the hub's option A: admitting a link admits the mirrored close reason and evidence IRIs).
 Step 1 includes computed waiting and stuck states (ledger #4830, in 0.27.8).
 The spike was ledger #4754. Brian approved the spike on 2026-12-06 as a design note only, asked that it design the condition
 language once, for the readiness condition ("hold until a condition holds") too, and then
@@ -489,7 +489,7 @@ requirement 2, the library's owner signs off: met.
 The first line is the answer a dashboard needs. The JSON face carries the same as
 `{"close": {"met": false, "overridable": true, "requirements": [{"label": …, "met": …,
 "parties": [{"party": …, "status": "open" | "not-done" | "evidence-missing" | "not-acknowledged"
-| "done", "missing_kinds": […], "by": […]}]}]}, "ready": null}`. The Turtle face is the
+| "in-another-ledger" | "older-mirror" | "done", "missing_kinds": […], "by": […]}]}]}, "ready": null}`. The Turtle face is the
 condition's triples and, for each missing row, a `ledger:Missing` node with `ledger:requirement`,
 `ledger:party`, `ledger:why` and `ledger:evidenceKind`, so a dashboard can join it with a SPARQL
 of its own.
@@ -591,7 +591,7 @@ Evidence kinds are host configuration fixed at boot, like policies. The build mu
 `next` with conditions on the `next_benchmark` load before it ships, because the ready set is
 computed over every open item.
 
-## Across ledgers (not in the first build)
+## Across ledgers (step 3, ledger #5136)
 
 An item party in another ledger, such as a child linked by a cross-ledger `parent`, is
 reflected in this ledger only by a `ledger:Mirror` that carries `ledger:subjectOpen` and no
@@ -599,7 +599,13 @@ close reason or evidence. The first build counts such a party as missing, with t
 words (`in the ledger cli; its close evidence is not mirrored here`), and so fails closed. A
 dispatcher can override, with that reason recorded. The third step extends the mirror with the
 subject's standing close reason and its evidence IRIs (written by the same versioned mirror
-write, `ledger:mirrorVersion`), and the missing query then reads the mirror. A principal party
+write, `ledger:mirrorVersion`), and the missing query then reads the mirror. As built (0.27.9):
+the shape is told by a separate `ledger:mirrorFormat 2`, since `mirrorVersion` is the
+subject's event count and the compare-and-set; the facts are `ledger:subjectClosedReason` and
+`ledger:subjectEvidence`; a mirror without the format is a party missing as
+`mirror from an older release`, whose words name the refresh. A `related` edge into another
+ledger has no mirror and stays missing as `in another ledger`. A reader of this ledger sees a
+linked party's close reason and evidence IRIs, and nothing else of it. A principal party
 acknowledges in the condition's ledger, so it needs that ledger's comment grant and no other.
 
 ## Capabilities

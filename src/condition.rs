@@ -808,6 +808,28 @@ pub fn in_words(parts: &[&str]) -> String {
     }
 }
 
+/// Why a party in another ledger is missing when its mirror here was written by a release
+/// before 0.27.9 (ledger #5136), and how to refresh it: `{party} is in the ledger cli, and its
+/// mirror here was written by an older release, with no close reason or evidence; link it
+/// again from cli to refresh the mirror`. `ledger` is the party's ledger's name, when known.
+pub(crate) fn older_mirror_words(party: &str, ledger: Option<&str>) -> String {
+    match ledger {
+        Some(name) => format!(
+            "{party} is in the ledger {name}, and its mirror here was written by an older \
+             release, with no close reason or evidence; link it again from {name} to refresh \
+             the mirror"
+        ),
+        None => format!(
+            "{party} is in another ledger, and its mirror here was written by an older release, \
+             with no close reason or evidence; link it again from its ledger to refresh the \
+             mirror"
+        ),
+    }
+}
+
+/// The `why` of a party whose mirror an older release wrote.
+pub(crate) const OLDER_MIRROR: &str = "mirror from an older release";
+
 #[cfg(test)]
 mod tests {
     use super::*;

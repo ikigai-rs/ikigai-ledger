@@ -118,6 +118,10 @@ async fn ready_holds(
                         .unwrap_or_else(|| "another ledger".to_string());
                     format!("{display} is in {ledger}; its close evidence is not mirrored here")
                 }
+                condition::OLDER_MIRROR => {
+                    let ledger = party.as_deref().and_then(Ledger::of_subject);
+                    condition::older_mirror_words(&display, ledger.as_ref().map(|l| l.name()))
+                }
                 "evidence missing" => match kind
                     .as_ref()
                     .and_then(|iri| kinds.iter().find(|k| k.iri() == *iri))

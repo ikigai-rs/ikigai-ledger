@@ -2895,8 +2895,11 @@ fn an_unregistered_kind_needs_a_person_even_when_a_principal_can_acknowledge_aga
     assert_eq!(stuck(&kernel, "1"), "true\n");
 }
 
+/// A party in another ledger is read through its mirror (ledger #5136). Behind a mirror an
+/// older release wrote, which carries no close reason or evidence, it needs a person, and every
+/// face says how to refresh the mirror.
 #[test]
-fn a_party_in_another_ledger_needs_a_person() {
+fn a_party_behind_an_older_mirror_needs_a_person() {
     let kernel = host();
     let item = append_iri(&kernel, "Governed", &[]);
     let receipt = sink(
@@ -2911,11 +2914,69 @@ fn a_party_in_another_ledger_needs_a_person() {
         &[("item", party), ("content", &item), ("type", "parent")],
     );
     declare(&kernel, "1", ONE_CHILD);
+    // Open behind a current mirror: waiting, as a party here is.
+    assert_eq!(gap_class(&kernel, "1", "open"), "waiting");
+    assert_eq!(stuck(&kernel, "1"), "false\n");
+    // As 0.27.8 wrote it: no format, no close facts.
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[(
+            "content",
+            &format!(
+                "PREFIX ledger: <{NS}> WITH <urn:iki:ledger:graph:default> \
+                 DELETE {{ ?m ledger:mirrorFormat ?f }} WHERE {{ ?m ledger:mirrorFormat ?f }}"
+            ),
+        )],
+    );
+    assert_eq!(
+        gap_class(&kernel, "1", "mirror from an older release"),
+        "needs-a-person"
+    );
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+    let face = source(&kernel, &condition_iri("1"), &[]);
+    assert!(
+        face.contains(
+            "in the ledger other, and its mirror here was written by an older release, with no \
+             close reason or evidence; link it again from other to refresh the mirror (needs a \
+             person).\n"
+        ),
+        "{face}"
+    );
+    let doctor = source(&kernel, "urn:iki:ledger:doctor", &[]);
+    assert!(doctor.contains(&format!(
+        "  condition-stuck #1's close condition cannot be met as things stand. {party} is in the ledger other, and its mirror here was written by an older release, with no close reason or evidence; link it again from other to refresh the mirror.\n"
+    )), "{doctor}");
+    // The remedy the words give: the link sent again rewrites the mirror in the new format.
+    sink(
+        &kernel,
+        "urn:iki:ledger:other:link",
+        &[("item", party), ("content", &item), ("type", "parent")],
+    );
+    assert_eq!(gap_class(&kernel, "1", "open"), "waiting");
+}
+
+/// A `related` edge into another ledger has no mirror, so its party's close cannot be read here.
+#[test]
+fn a_related_party_in_another_ledger_needs_a_person() {
+    let kernel = host();
+    append(&kernel, "Governed", &[]);
+    let receipt = sink(
+        &kernel,
+        "urn:iki:ledger:other:append",
+        &[("content", "Away")],
+    );
+    let party = receipt.split_whitespace().nth(1).unwrap();
+    link(&kernel, "1", party, "related");
+    declare(
+        &kernel,
+        "1",
+        &ONE_CHILD.replace("ledger:parent", "ledger:related"),
+    );
     assert_eq!(
         gap_class(&kernel, "1", "in another ledger"),
         "needs-a-person"
     );
-    assert_eq!(stuck(&kernel, "1"), "true\n");
     let face = source(&kernel, &condition_iri("1"), &[]);
     assert!(
         face.contains(
@@ -2923,10 +2984,6 @@ fn a_party_in_another_ledger_needs_a_person() {
         ),
         "{face}"
     );
-    let doctor = source(&kernel, "urn:iki:ledger:doctor", &[]);
-    assert!(doctor.contains(&format!(
-        "  condition-stuck #1's close condition cannot be met as things stand. {party} is in another ledger, and its close evidence is not readable here.\n"
-    )), "{doctor}");
 }
 
 #[test]
