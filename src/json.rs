@@ -999,11 +999,12 @@ pub struct HistoryEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_early: Option<bool>,
     /// Why a `release` happened: `released`, `closed` or `takeover`; or the verdict of a
-    /// `closed`: `done`, `duplicate` …, missing on a close written before 0.18.0.
+    /// `closed` or of a `close` edit (a re-close, since 0.27.9): `done`, `duplicate` …, missing
+    /// on a close written before 0.18.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// What closed it, on a `closed`: IRIs, as the close stored them, and nothing looked up.
-    /// Added in 0.18.0 (ledger #2842).
+    /// What closed it, on a `closed` or a `close` edit (a re-close, since 0.27.9): IRIs, as the
+    /// close stored them, and nothing looked up. Added in 0.18.0 (ledger #2842).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
     /// Items or pull requests that introduced the defect.

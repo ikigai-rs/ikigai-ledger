@@ -5770,6 +5770,15 @@ impl CloseEndpoint {
             // stragglers are swept once the item is closed, below.
             let places = wait::place_iris(client, &item.iri).await?;
             let mut events = counts::StatusEvents::read(client, &item.iri).await?;
+            let edit_event_iri = event_iri(&item.iri, "edit", now)?;
+            // Read afresh on each attempt, and only to keep a first close's update small (its
+            // condition check is near the store's bound): the update still decides.
+            let found_closed = client
+                .ask(&format!(
+                    "ASK {{ {} }}",
+                    client.in_graph(&format!("<{}> <{}> <{}>", item.iri, v::STATUS, v::CLOSED))
+                ))
+                .await?;
             let event_iri = events.mint(now)?;
             let marker = format!("{event_iri}:condition-held");
             let (check, linked) = gate.check(client, &item.iri, &self.kinds).await?;
@@ -5800,6 +5809,28 @@ impl CloseEndpoint {
             let mut ops = vec![
                 // The close condition, checked once, first (ledger #4825).
                 gate.open_op(client, &item.iri, &marker, &check),
+                // ★ A close that finds the item already closed edits its verdict and writes no
+                // status event, so the count the cross-ledger mirror is versioned by would not
+                // move, and two such closes could land their mirror writes in either order
+                // (ledger #5136). An edit event moves it, so the later write always wins. It
+                // goes AHEAD of the status, deciding inside the update whether the item is closed.
+                if found_closed {
+                    reclose_edit(
+                        client,
+                        &item.iri,
+                        &edit_event_iri,
+                        &fence,
+                        &who,
+                        now,
+                        reason,
+                        &evidence
+                            .iter()
+                            .map(|one| one.iri.as_str())
+                            .collect::<Vec<_>>(),
+                    )
+                } else {
+                    String::new()
+                },
                 // Editing the verdict of an already closed item must not move its close time.
                 event,
                 // An override's three facts, on this close's event once it is written.
@@ -6588,6 +6619,42 @@ fn edit_event(
     now: u64,
 ) -> Result<String> {
     edit_event_naming(client, item, &[item], kind, who, now, &[])
+}
+
+/// The edit event of a close that finds the item already closed (ledger #5136), as one
+/// operation of the close's update, under `fence`: it holds only while the item's status is
+/// still `closed` as the update begins, so a first close (which writes its status event) records
+/// none. Its `ledger:editKind` is `close`, and it carries the verdict (`ledger:closedReason`)
+/// and the evidence IRIs the close sent, so the history says what the re-close did.
+#[allow(clippy::too_many_arguments)] // reason: one operation's inputs, each distinct
+fn reclose_edit(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    event: &str,
+    fence: &str,
+    who: &Attribution,
+    now: u64,
+    reason: &str,
+    evidence: &[&str],
+) -> String {
+    let mut triples = edit_event_triples(event, item, "close", who, now);
+    triples.push_str(&format!("\n<{event}> <{}> <{reason}> .", v::CLOSED_REASON));
+    for iri in evidence {
+        triples.push_str(&format!("\n<{event}> <{}> <{iri}> .", v::EVIDENCE));
+    }
+    batch(&[
+        format!(
+            "INSERT {{ {} }} WHERE {{ {} }}",
+            client.in_graph(&triples),
+            client.in_graph(&format!(
+                "{} <{item}> <{}> <{}> . {fence}",
+                live(item),
+                v::STATUS,
+                v::CLOSED
+            ))
+        ),
+        revise(client, item, event),
+    ])
 }
 
 /// One fact an edit event records about what it changed (ledger #2841).

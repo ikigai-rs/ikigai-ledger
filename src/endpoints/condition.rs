@@ -317,7 +317,9 @@ impl Missing {
 fn classify(rows: &mut [Missing], kinds: &[EvidenceKind]) {
     for row in rows.iter_mut() {
         row.class = match row.why.as_str() {
-            "closed, not done" | "in another ledger" => Class::NeedsAPerson,
+            "closed, not done" | "in another ledger" | crate::condition::OLDER_MIRROR => {
+                Class::NeedsAPerson
+            }
             "not acknowledged" if row.withdrawn => Class::NeedsAPerson,
             "evidence missing"
                 if !row.principal
@@ -567,7 +569,10 @@ async fn item_parties(
                                  FILTER(?after > ?seq) }} }} }} \
                  UNION {{ ?req ledger:partyLink ?link . \
                    {{ ?m a ledger:Mirror ; ledger:onItem <{item}> ; ledger:linkType ?link ; \
-                        ledger:mirrorOf ?party ; ledger:linkPresent true }} \
+                        ledger:mirrorOf ?party ; ledger:linkPresent true . \
+                      OPTIONAL {{ ?m ledger:subjectOpen false ; \
+                                    ledger:subjectClosedReason ?reason }} \
+                      OPTIONAL {{ ?m ledger:subjectOpen false ; ledger:subjectEvidence ?close }} }} \
                    UNION {{ ?req ledger:partyLink ledger:related . ?k a ledger:Link ; \
                         ledger:onItem <{item}> ; ledger:linkType ledger:related ; \
                         ledger:linkTarget ?party }} \
@@ -585,7 +590,14 @@ async fn item_parties(
             continue;
         };
         let list = by.entry(req.value.clone()).or_default();
-        if list.iter().any(|p| p.iri == party.value) {
+        // A party in another ledger shows each evidence IRI its mirror carries, one per row.
+        if let Some(known) = list.iter_mut().find(|p| p.iri == party.value) {
+            if let Some(close) = row.get("close").filter(|_| row.get("away").is_some()) {
+                if !known.by.contains(&close.value) {
+                    known.by.push(close.value.clone());
+                    known.by.sort();
+                }
+            }
             continue;
         }
         let away = row
@@ -675,6 +687,8 @@ pub(super) enum Status {
     EvidenceMissing(Vec<String>),
     NotAcknowledged,
     Away,
+    /// In another ledger, behind a mirror an older release wrote (ledger #5136).
+    OlderMirror,
 }
 
 impl Status {
@@ -686,6 +700,7 @@ impl Status {
             Status::EvidenceMissing(_) => "evidence-missing",
             Status::NotAcknowledged => "not-acknowledged",
             Status::Away => "in-another-ledger",
+            Status::OlderMirror => "older-mirror",
         }
     }
 }
@@ -803,6 +818,11 @@ async fn build_report(
                 .collect();
             if mine.iter().any(|row| row.why == "in another ledger") {
                 Status::Away
+            } else if mine
+                .iter()
+                .any(|row| row.why == crate::condition::OLDER_MIRROR)
+            {
+                Status::OlderMirror
             } else if mine.iter().any(|row| row.why == "open") {
                 Status::Open
             } else if mine.iter().any(|row| row.why == "closed, not done") {
@@ -928,6 +948,14 @@ fn party_line(
             "in the ledger {}; its close evidence is not mirrored here",
             party.away.as_deref().unwrap_or("another")
         ),
+        Status::OlderMirror => {
+            let words = crate::condition::older_mirror_words("", party.away.as_deref());
+            words
+                .trim_start()
+                .strip_prefix("is ")
+                .unwrap_or(&words)
+                .to_string()
+        }
     };
     let mut rows = report
         .rows
@@ -977,6 +1005,7 @@ fn party_clause(
             "{who} is in the ledger {}; its close evidence is not mirrored here",
             party.away.as_deref().unwrap_or("another")
         ),
+        Status::OlderMirror => crate::condition::older_mirror_words(who, party.away.as_deref()),
     }
 }
 
@@ -2958,6 +2987,18 @@ impl StuckItem<'_> {
             "in another ledger" => {
                 format!("{who} is in another ledger, and its close evidence is not readable here.")
             }
+            crate::condition::OLDER_MIRROR => format!(
+                "{}.",
+                crate::condition::older_mirror_words(
+                    &who,
+                    self.first
+                        .party
+                        .as_deref()
+                        .and_then(Ledger::of_subject)
+                        .as_ref()
+                        .map(|l| l.name())
+                )
+            ),
             _ => unreachable!("a stuck item has only gaps that need a person"),
         }
     }
