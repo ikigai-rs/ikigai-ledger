@@ -10,7 +10,7 @@ and how to report a barrier. It is not a conformance claim. Adapted from the
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-ledger/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-ledger/security/advisories/new) |
-| Last reviewed | 2026-12-09 |
+| Last reviewed | 2026-12-18 |
 
 ## What it emits that people read
 
@@ -177,7 +177,9 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   a word and the parties counted in words (`2 of 3 parties done, at least 3 needed`), then an
   indented line per party whose status is words (`open`, `closed wontfix, not done`, `closed
   done, but without a CI run`, `has not acknowledged`, `acknowledged at …, with a pull request`,
-  `in the ledger cli; its close evidence is not mirrored here`); an item without one reads
+  `in the ledger cli; its close evidence is not mirrored here` for a `related` party in another
+  ledger, and `in the ledger cli, and its mirror here was written by an older release, with no
+  close reason or evidence; link it again from cli to refresh the mirror`); an item without one reads
   `#12: no close condition. No ready condition.` Evidence kinds are named by their labels in words
   (`a pull request`, `a CI run`), never by a sign. An item that carries one gains a `close
   condition: not met, 1 of 2 requirements; see …` detail line. The refused close is one
@@ -276,6 +278,7 @@ source review or run assistive technology. The result format follows the
 | Existing item and close output (ledger #4830) | Pass | `cargo test --test faces --test close_condition --test close_condition_gap --test close_condition_query_bound` (Cargo 1.100.1): existing faces, refusal and override behavior, and unchanged items without conditions. |
 | Revisit stuck refusal | Pass | `cargo test --test revisit_condition a_revisit_condition_triggers_when_it_holds_and_never_resumes_the_item` (Cargo 1.100.1): pins the refusal and checks the revisit met answer. |
 | State and class in words (ledger #4830) | Pass | Manual source review of `src/endpoints/condition.rs` and the inventory renderer in `src/endpoints.rs`, 2026-12-09. No new state is signaled by color, punctuation, or indentation alone. |
+| A party in another ledger read through its mirror (ledger #5136) | Pass | `cargo test --test cross_ledger_condition --test close_condition` (Cargo 1.100.1), 2026-12-18: the older-mirror sentence is pinned on the condition's plain face, the close refusal, `next` and the doctor (`a_party_behind_an_older_mirror_needs_a_person`, `an_older_mirror_reads_as_missing_until_a_refresh_after_the_close`, `the_ready_condition_follows_a_party_in_another_ledger_through_its_mirror`); it names the party, its ledger, why it is missing and the remedy, in words. A mirrored party's open, not-done and missing-evidence lines reuse the existing sentences. Checks wording; no usability evaluation. |
 | Browser presentation, zoom, reflow, contrast and themes | Blocked | No browser evaluation run. This library emits text, JSON and Turtle rather than a page; evaluation requires a host's rendered interface. No browser or version to report. |
 | Manual keyboard | Blocked | No person performed a keyboard pass in a host or terminal for this review. Library tests do not establish keyboard usability. |
 | Automated accessibility checker | Blocked | No axe or other accessibility checker run; no rendered host interface was evaluated. Rust tests are not an accessibility checker. |

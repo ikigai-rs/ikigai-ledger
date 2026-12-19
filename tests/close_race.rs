@@ -230,7 +230,7 @@ fn racing_closes_record_one_event_with_all_their_evidence() {
         values(
             kernel,
             &format!(
-                "SELECT ?v WHERE {{ GRAPH <{LIVE}> {{ ?e <{NS}onItem> <{item}> ; \
+                "SELECT ?v WHERE {{ GRAPH <{LIVE}> {{ ?e a <{NS}StatusEvent> ; <{NS}onItem> <{item}> ; \
                  <{NS}evidence> ?v }} }} ORDER BY ?v"
             ),
         ),

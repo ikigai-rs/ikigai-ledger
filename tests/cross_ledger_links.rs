@@ -9,7 +9,8 @@
 //! - a cross-ledger `blocks` excludes the target from `next` until the subject closes, and a
 //!   concurrent close (or reopen, link or unlink) does not leave the mirror stale: the races
 //!   are forced, not hoped for;
-//! - a reader with only the target's grant sees the IRI and the open bit and nothing else;
+//! - a reader with only the target's grant sees the IRI and the open bit and, once the subject
+//!   closes, its close reason and evidence IRIs (ledger #5136), and nothing else;
 //! - a caller without `link-in` is refused, and `write` on the target does not stand in.
 
 mod common;
@@ -176,7 +177,9 @@ fn a_reader_with_only_the_targets_grant_sees_the_iri_and_the_open_bit_and_nothin
         "no content: {detail}"
     );
 
-    // The target's graph holds nothing of the subject but its IRI and the bit.
+    // The target's graph holds nothing of the subject but its IRI and the bit and, once it
+    // closes, its close reason and evidence IRIs (ledger #5136, the hub's option A); never its
+    // title.
     let raw = select(
         &kernel,
         &format!(
@@ -196,6 +199,14 @@ fn a_reader_with_only_the_targets_grant_sees_the_iri_and_the_open_bit_and_nothin
     ));
 
     sink(&kernel, &at(SUBJECT, "close"), &[("item", "1")]);
+    let raw = select(
+        &kernel,
+        &format!(
+            "SELECT ?s ?p ?o WHERE {{ GRAPH <urn:iki:ledger:graph:{TARGET}> {{ ?s ?p ?o }} }}"
+        ),
+    );
+    assert!(!raw.contains("Ship the CLI flag"), "{raw}");
+    assert!(raw.contains(&format!("{NS}subjectClosedReason")), "{raw}");
     let detail = try_as(&kernel, &reader, Verb::Source, &at(TARGET, "item:1"), &[]).unwrap();
     assert!(
         detail.contains(&format!(

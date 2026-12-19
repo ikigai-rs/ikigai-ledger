@@ -247,7 +247,7 @@ fn line(event: &json::HistoryEvent) -> String {
             Some(reason) => format!("{holder} ({reason})"),
             None => holder.clone(),
         }),
-        "closed" => Some(closed(event)),
+        "closed" | "close" => Some(closed(event)),
         // `lapse worker-1 at epoch 2, whose lease ran out at …`
         "lapse" => event.holder.as_ref().map(|holder| {
             let mut said = holder.clone();

@@ -486,6 +486,12 @@ term! {
     LINK_PRESENT => "linkPresent";
     /// `ledger:mirrorVersion` — the subject's event count the mirror was written from.
     MIRROR_VERSION => "mirrorVersion";
+    /// `ledger:mirrorFormat` — a mirror's shape (ledger #5136): absent before 0.27.9, `2` adds the close facts.
+    MIRROR_FORMAT => "mirrorFormat";
+    /// `ledger:subjectClosedReason` — a closed subject's standing close reason, on a format-2 mirror.
+    SUBJECT_CLOSED_REASON => "subjectClosedReason";
+    /// `ledger:subjectEvidence` — an evidence IRI of a closed subject's standing close, on a format-2 mirror.
+    SUBJECT_EVIDENCE => "subjectEvidence";
     /// `ledger:Condition` — a declared close condition on one item (ledger #4825).
     CONDITION_CLASS => "Condition";
     /// `ledger:closeWhen` — an item's close condition, at most one.
