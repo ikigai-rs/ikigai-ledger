@@ -41,6 +41,7 @@
 //! nothing downstream should read a ranking as one.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ikigai_core::{Error, Result};
 use oxrdf::{Graph, NamedNode, Triple};
@@ -405,7 +406,14 @@ async fn ready_inner(
     // reloads the items an answer shows. A narrowed `next` reads only the admitted items and
     // what deciding them needs (ledger #5111): [`narrowed_pool`].
     let pool = match &admitted {
-        None => {
+        Some(admitted) if reads_narrowed_under(admitted.len(), cutoff()) => {
+            NARROWED_READS.fetch_add(1, Ordering::Relaxed);
+            narrowed_pool(client, admitted, full, &holds).await?
+        }
+        wide => {
+            if wide.is_some() {
+                WHOLE_READS.fetch_add(1, Ordering::Relaxed);
+            }
             let open = if full {
                 model::load_open_items(client).await?
             } else {
@@ -426,15 +434,37 @@ async fn ready_inner(
                     (item.iri.clone(), targets)
                 })
                 .collect();
+            // A filtered call checks cycles only where its admitted items reach, whichever
+            // read it takes, so the answer never depends on the cutoff (ledger #5111).
+            let (blocks_scope, waits_scope) = match wide {
+                None => (None, None),
+                Some(admitted) => {
+                    let reverse = reverse_edges(&edges);
+                    let blocks = blocks_scope_of(admitted, &edges, &reverse, Some(&universe));
+                    let waits = holds
+                        .values()
+                        .any(|hold| !hold.open_parties.is_empty())
+                        .then(|| {
+                            reach_through(
+                                admitted,
+                                &edges,
+                                &reverse,
+                                &holds,
+                                (true, false, true),
+                                Some(&universe),
+                            )
+                        });
+                    (Some(blocks), waits)
+                }
+            };
             Pool {
                 open,
                 universe,
                 edges,
-                blocks_scope: None,
-                waits_scope: None,
+                blocks_scope,
+                waits_scope,
             }
         }
-        Some(admitted) => narrowed_pool(client, admitted, full, &holds).await?,
     };
     let Pool {
         open,
@@ -652,54 +682,17 @@ async fn narrowed_pool(
     holds: &BTreeMap<String, Hold>,
 ) -> Result<Pool> {
     let all = model::blocks_edges(client).await?;
-    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for (from, targets) in &all {
-        for to in targets {
-            reverse.entry(to).or_default().push(from);
-        }
-    }
+    let reverse = reverse_edges(&all);
     let waiting = holds.values().any(|hold| !hold.open_parties.is_empty());
-    // A superset, through closed items too: whether each is open is asked once, below. `up`
-    // walks to blockers, `down` to what an item blocks, `parties` to the open parties of a
-    // ready condition.
-    let reach = |up: bool, down: bool, parties: bool, open: Option<&BTreeSet<String>>| {
-        let live = |iri: &str| open.is_none_or(|open| open.contains(iri));
-        let mut seen: BTreeSet<String> = admitted.iter().cloned().collect();
-        let mut stack: Vec<&str> = admitted.iter().map(String::as_str).collect();
-        while let Some(node) = stack.pop() {
-            let mut next: Vec<&str> = Vec::new();
-            if up {
-                next.extend(reverse.get(node).into_iter().flatten().copied());
-            }
-            if parties {
-                if let Some(hold) = holds.get(node) {
-                    next.extend(hold.open_parties.iter().map(String::as_str));
-                }
-            }
-            if down {
-                next.extend(all.get(node).into_iter().flatten().map(String::as_str));
-            }
-            for to in next {
-                if live(to) && !seen.contains(to) {
-                    seen.insert(to.to_string());
-                    stack.push(to);
-                }
-            }
-        }
-        seen
-    };
-    // What a cycle can change an answer through: the ancestors and descendants of the
-    // admitted items over `blocks` (a cycle node that reaches one, or is reached from one, is
-    // itself one of them), and, when a ready condition waits on an open item, whatever an
-    // admitted item waits for.
-    let blocks_reach = |open: Option<&BTreeSet<String>>| {
-        let mut scope = reach(true, false, false, open);
-        scope.extend(reach(false, true, false, open));
-        scope
+    // A superset, through closed items too: whether each is open is asked once, below.
+    let blocks_reach =
+        |open: Option<&BTreeSet<String>>| blocks_scope_of(admitted, &all, &reverse, open);
+    let reach = |open: Option<&BTreeSet<String>>| {
+        reach_through(admitted, &all, &reverse, holds, (true, false, true), open)
     };
     let mut wanted = blocks_reach(None);
     if waiting {
-        wanted.extend(reach(true, false, true, None));
+        wanted.extend(reach(None));
     }
     let open_set = model::open_among(client, &wanted).await?;
     let universe: BTreeSet<String> = open_set;
@@ -740,7 +733,7 @@ async fn narrowed_pool(
     // One order over both reads, as the whole-ledger read gives it.
     model::sort_items_newest_first(&mut open);
     let blocks_scope = blocks_reach(Some(&universe));
-    let waits_scope = waiting.then(|| reach(true, false, true, Some(&universe)));
+    let waits_scope = waiting.then(|| reach(Some(&universe)));
     Ok(Pool {
         open,
         universe,
@@ -748,6 +741,126 @@ async fn narrowed_pool(
         blocks_scope: Some(blocks_scope),
         waits_scope,
     })
+}
+
+/// Blocked → blockers, from blocker → blocked.
+fn reverse_edges<V: AsRef<[String]>>(all: &BTreeMap<String, V>) -> BTreeMap<&str, Vec<&str>> {
+    let mut reverse: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (from, targets) in all {
+        for to in targets.as_ref() {
+            reverse.entry(to).or_default().push(from);
+        }
+    }
+    reverse
+}
+
+/// The nodes reached from `admitted`. `(up, down, parties)`: `up` walks to blockers, `down` to
+/// what an item blocks, `parties` to the open parties of a ready condition. With `open`, only
+/// through open items.
+fn reach_through(
+    admitted: &BTreeSet<String>,
+    all: &BTreeMap<String, Vec<String>>,
+    reverse: &BTreeMap<&str, Vec<&str>>,
+    holds: &BTreeMap<String, Hold>,
+    (up, down, parties): (bool, bool, bool),
+    open: Option<&BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let live = |iri: &str| open.is_none_or(|open| open.contains(iri));
+    let mut seen: BTreeSet<String> = admitted.iter().cloned().collect();
+    let mut stack: Vec<&str> = admitted.iter().map(String::as_str).collect();
+    while let Some(node) = stack.pop() {
+        let mut next: Vec<&str> = Vec::new();
+        if up {
+            next.extend(reverse.get(node).into_iter().flatten().copied());
+        }
+        if parties {
+            if let Some(hold) = holds.get(node) {
+                next.extend(hold.open_parties.iter().map(String::as_str));
+            }
+        }
+        if down {
+            next.extend(all.get(node).into_iter().flatten().map(String::as_str));
+        }
+        for to in next {
+            if live(to) && !seen.contains(to) {
+                seen.insert(to.to_string());
+                stack.push(to);
+            }
+        }
+    }
+    seen
+}
+
+/// What a `blocks` cycle can change an answer through: the ancestors and descendants of the
+/// admitted items (a cycle node that reaches one, or is reached from one, is itself one of
+/// them).
+fn blocks_scope_of(
+    admitted: &BTreeSet<String>,
+    all: &BTreeMap<String, Vec<String>>,
+    reverse: &BTreeMap<&str, Vec<&str>>,
+    open: Option<&BTreeSet<String>>,
+) -> BTreeSet<String> {
+    let none = BTreeMap::new();
+    let mut scope = reach_through(admitted, all, reverse, &none, (true, false, false), open);
+    scope.extend(reach_through(
+        admitted,
+        all,
+        reverse,
+        &none,
+        (false, true, false),
+        open,
+    ));
+    scope
+}
+
+/// The most admitted items a filtered `next` reads by name. An absolute count, not a fraction
+/// of the open items: the narrowed read stopped being faster between 1,000 and 2,000 admitted
+/// items at both 5,000 and 20,000 open items (`docs/next-profile.md`, "The cutoff"), because
+/// its cost grows with the admitted items it names, not with the ledger. Above it, the
+/// whole-ledger read is cheaper than listing them in `VALUES` lists, and the answer is the
+/// same either way.
+const NARROW_MAX_ADMITTED: usize = 1000;
+
+/// Whether a filter admitting `admitted` items gets the narrowed reads (`true`) or the
+/// whole-ledger read (`false`) under a cutoff of `cutoff` admitted items.
+#[doc(hidden)]
+pub fn reads_narrowed_under(admitted: usize, cutoff: usize) -> bool {
+    admitted <= cutoff
+}
+
+/// The cutoff in force: [`NARROW_MAX_ADMITTED`], or what a test or the profile set.
+fn cutoff() -> usize {
+    match CUTOFF_FOR_TESTS.load(Ordering::Relaxed) {
+        usize::MAX => NARROW_MAX_ADMITTED,
+        cutoff => cutoff,
+    }
+}
+
+static CUTOFF_FOR_TESTS: AtomicUsize = AtomicUsize::new(usize::MAX);
+static NARROWED_READS: AtomicUsize = AtomicUsize::new(0);
+static WHOLE_READS: AtomicUsize = AtomicUsize::new(0);
+
+/// Use `cutoff` admitted items instead of [`NARROW_MAX_ADMITTED`] (`None` restores it). Tests
+/// and the profile only: both reads give the same answer.
+#[doc(hidden)]
+pub fn set_cutoff_for_tests(cutoff: Option<usize>) {
+    CUTOFF_FOR_TESTS.store(cutoff.unwrap_or(usize::MAX), Ordering::Relaxed);
+}
+
+/// The cutoff in force.
+#[doc(hidden)]
+pub fn narrow_cutoff() -> usize {
+    cutoff()
+}
+
+/// How many filtered calls took the narrowed reads and how many the whole-ledger read, since
+/// the process began. Tests only.
+#[doc(hidden)]
+pub fn filtered_reads_for_tests() -> (usize, usize) {
+    (
+        NARROWED_READS.load(Ordering::Relaxed),
+        WHOLE_READS.load(Ordering::Relaxed),
+    )
 }
 
 /// The numbers of the items on `cycle` that were not read, so the refusal names them as the

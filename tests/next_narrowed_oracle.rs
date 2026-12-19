@@ -349,6 +349,22 @@ fn every_face_answers_as_it_did_before_the_filter_was_pushed_down() {
     }
 }
 
+/// ★ The whole-ledger read a large filter gets (ledger #5111) answers the same bytes: run the
+/// oracle with a cutoff of zero, so every filtered call takes it. (Either read gives the same
+/// answer, so other tests running beside this one are not disturbed.)
+#[test]
+fn the_whole_ledger_read_gives_the_same_answers() {
+    let kernel = corpus(false);
+    ikigai_ledger::select::set_cutoff_for_tests(Some(0));
+    let got = answers(&kernel);
+    ikigai_ledger::select::set_cutoff_for_tests(None);
+    let want: Vec<&str> = FIXTURE.lines().collect();
+    assert_eq!(want.len(), got.len());
+    for ((key, value), line) in got.iter().zip(want) {
+        assert_eq!(&format!("{key}\t{value}"), line);
+    }
+}
+
 /// ★ The one intended change: a `blocks` cycle that reaches no admitted item cannot change a
 /// narrowed answer, so it no longer refuses; an unnarrowed `next` still does.
 #[test]

@@ -401,57 +401,82 @@ item.
 ### In plain words
 
 - **A filter that admits few items is much faster.** On the operator's queue shape, `kind=`
-  the rare kind goes from 109 ms to 3 ms on the plain face and from 529 ms to 3 ms on the
-  JSON face.
-- ⚠ **A filter that admits many items is much SLOWER. This is a regression.** `labels=gpu`
-  admits a third of the open items. With it, a cold `next` takes 1.8 to 4.3 times as long on
-  the plain face and 2.9 to 6.6 times as long on the JSON face. At 50,000 open items with four
-  closed per open, the JSON face goes from 22.7 s to 123.4 s. Before, two of the four cases
-  at 50,000 open items finished inside the operator's 15 s budget; after, none does.
+  the rare kind goes from 113 ms to 3 ms on the plain face and from 495 ms to 3 ms on the JSON
+  face. At 20,000 open items, a filter admitting 200 items goes from 1.0 s to 0.14 s (plain)
+  and from 2.5 s to 0.17 s (JSON).
+- **The cutoff.** The narrowed read names every admitted item in `VALUES` lists, so its cost
+  grows with the number admitted, not with the ledger. It stopped being faster between 1,000
+  and 2,000 admitted items at both 5,000 and 20,000 open items. A filtered `next` therefore
+  counts the admitted set first: at **1,000 admitted items or fewer** it takes the narrowed
+  reads, and above that the whole-ledger read, exactly as 0.27.8 does
+  (`select::NARROW_MAX_ADMITTED`, an absolute count and not a fraction of the open items,
+  because the crossover did not move with the open count). The answer is the same bytes on
+  either read, and the rule that a filtered call does not refuse a cycle outside what its
+  admitted items reach holds on both.
+- **No case is slower than before beyond noise.** The one case taken narrowed that is not
+  faster is 5,000 open with 1,000 admitted, plain face: 599 ms against 567 ms (+6%). The JSON
+  face of the same case is 2x faster.
 - **Warm calls and answers are unchanged.** Warm calls are the same within 0.1 ms. Every
-  answer has the same byte count before and after.
-- The slow part has not been broken down by step. The likely cause is that the narrowed reads
-  name every admitted item in `VALUES` lists (up to 256 KiB, about 4,000 IRIs a list): the
-  readiness read, the label/`about`/`blocks` fill, and the open-status check of the graph
-  around them. For thousands of items, that costs more than one scan of the open items.
+  answer has the same byte count on both reads (the profile asserts it).
 
-### Before and after
+### The cutoff
 
-Cold is the median of 3 calls, each after a write; warm is one call repeated with no write
-between. All times are in milliseconds. "After ÷ before" above 1 is slower.
+Cold `next` for filters admitting a spread of sizes, each read forced in turn on one store
+(through `select::set_cutoff_for_tests`): "before" is the whole-ledger read,
+which is the 0.27.8 read; "narrowed" is the narrowed read; "after" is what the cutoff picks.
+Cold is the median of 3 calls, each after a write; warm is one call repeated. Milliseconds.
+`labels=s0`, `s1`, `s5`, `s10`, `s20` and `gpu` admit one item, 1%, 5%, 10%, 20% and a third
+of the open items.
 
-| Shape | Filter | Face | Cold, before | Cold, after | After ÷ before | Warm, before | Warm, after | Answer bytes |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| 537 open, 24 closed per open (~12,900) | `kind=` rare | plain | 109.2 | 3.1 | 0.03 (35× faster) | 0.0 | 0.0 | 116 |
-| 537 open, 24 closed per open (~12,900) | `kind=` rare | JSON | 528.9 | 3.0 | 0.01 (176× faster) | 0.0 | 0.0 | 180 |
-| 20,000 open, 1 closed per open | `labels=gpu` | plain | 3,322.4 | 8,943.4 | **2.69** | 0.3 | 0.2 | 651,961 |
-| 20,000 open, 1 closed per open | `labels=gpu` | JSON | 2,845.9 | 10,324.1 | **3.63** | 1.5 | 1.5 | 5,473,732 |
-| 20,000 open, 4 closed per open | `labels=gpu` | plain | 7,607.7 | 13,860.3 | **1.82** | 0.2 | 0.2 | 651,960 |
-| 20,000 open, 4 closed per open | `labels=gpu` | JSON | 6,930.7 | 20,282.6 | **2.93** | 1.5 | 1.5 | 5,473,729 |
-| 50,000 open, 1 closed per open | `labels=gpu` | plain | 11,165.1 | 47,900.4 | **4.29** | 0.5 | 0.5 | 1,633,143 |
-| 50,000 open, 1 closed per open | `labels=gpu` | JSON | 9,411.6 | 61,752.5 | **6.56** | 3.4 | 3.4 | 13,686,442 |
-| 50,000 open, 4 closed per open | `labels=gpu` | plain | 25,894.6 | 65,474.8 | **2.53** | 0.6 | 0.5 | 1,661,496 |
-| 50,000 open, 4 closed per open | `labels=gpu` | JSON | 22,660.4 | 123,355.1 | **5.44** | 3.6 | 3.6 | 13,754,840 |
+| Shape | Filter (admitted) | Face | Cold, before | Cold, narrowed | Read taken | Cold, after | After ÷ before | Warm, before | Warm, after | Answer bytes |
+|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|
+| operator: 537 open, ~12,900 closed | kind=Rare (1) | plain | 113.3 | 3.1 | narrowed | 3.1 | 0.03 | 0.0 | 0.0 | 116 |
+| operator: 537 open, ~12,900 closed | kind=Rare (1) | json | 495.3 | 3.0 | narrowed | 3.0 | 0.01 | 0.0 | 0.0 | 180 |
+| 5000 open, 1 closed per open | one item (1) | plain | 187.6 | 14.4 | narrowed | 14.4 | 0.08 | 0.0 | 0.0 | 116 |
+| 5000 open, 1 closed per open | one item (1) | json | 430.9 | 14.4 | narrowed | 14.4 | 0.03 | 0.0 | 0.0 | 180 |
+| 5000 open, 1 closed per open | 1% (50) | plain | 188.3 | 18.1 | narrowed | 18.1 | 0.10 | 0.0 | 0.0 | 1459 |
+| 5000 open, 1 closed per open | 1% (50) | json | 433.6 | 26.1 | narrowed | 26.1 | 0.06 | 0.0 | 0.0 | 46690 |
+| 5000 open, 1 closed per open | 5% (250) | plain | 204.3 | 44.5 | narrowed | 44.5 | 0.22 | 0.0 | 0.0 | 23271 |
+| 5000 open, 1 closed per open | 5% (250) | json | 443.8 | 48.7 | narrowed | 48.7 | 0.11 | 0.1 | 0.1 | 210536 |
+| 5000 open, 1 closed per open | 10% (500) | plain | 217.7 | 70.3 | narrowed | 70.3 | 0.32 | 0.0 | 0.0 | 50898 |
+| 5000 open, 1 closed per open | 10% (500) | json | 453.7 | 76.5 | narrowed | 76.5 | 0.17 | 0.1 | 0.1 | 412485 |
+| 5000 open, 1 closed per open | 20% (1,000) | plain | 566.6 | 599.0 | narrowed | 599.0 | 1.06 | 0.1 | 0.1 | 99956 |
+| 5000 open, 1 closed per open | 20% (1,000) | json | 477.6 | 247.0 | narrowed | 247.0 | 0.52 | 0.2 | 0.2 | 826543 |
+| 5000 open, 1 closed per open | 33% (1,667) | plain | 571.3 | 1,040.0 | whole | 571.3 | 1.00 | 0.1 | 0.1 | 160915 |
+| 5000 open, 1 closed per open | 33% (1,667) | json | 739.2 | 1,134.5 | whole | 739.2 | 1.00 | 0.6 | 0.6 | 1364858 |
+| 20000 open, 1 closed per open | one item (1) | plain | 1,055.0 | 125.5 | narrowed | 125.5 | 0.12 | 0.0 | 0.0 | 116 |
+| 20000 open, 1 closed per open | one item (1) | json | 2,618.8 | 126.5 | narrowed | 126.5 | 0.05 | 0.0 | 0.0 | 180 |
+| 20000 open, 1 closed per open | 1% (200) | plain | 1,001.4 | 141.2 | narrowed | 141.2 | 0.14 | 0.0 | 0.0 | 5830 |
+| 20000 open, 1 closed per open | 1% (200) | json | 2,544.1 | 166.8 | narrowed | 166.8 | 0.07 | 0.1 | 0.1 | 186999 |
+| 20000 open, 1 closed per open | 5% (1,000) | plain | 3,259.7 | 2,602.4 | narrowed | 2,602.4 | 0.80 | 0.1 | 0.1 | 94714 |
+| 20000 open, 1 closed per open | 5% (1,000) | json | 2,590.7 | 299.0 | narrowed | 299.0 | 0.12 | 0.3 | 0.3 | 845914 |
+| 20000 open, 1 closed per open | 10% (2,000) | plain | 3,258.7 | 4,203.7 | whole | 3,258.7 | 1.00 | 0.1 | 0.1 | 207424 |
+| 20000 open, 1 closed per open | 10% (2,000) | json | 2,604.9 | 2,882.5 | whole | 2,604.9 | 1.00 | 0.5 | 0.5 | 1658108 |
+| 20000 open, 1 closed per open | 20% (4,000) | plain | 3,237.9 | 5,562.3 | whole | 3,237.9 | 1.00 | 0.2 | 0.2 | 408458 |
+| 20000 open, 1 closed per open | 20% (4,000) | json | 2,703.3 | 5,147.3 | whole | 2,703.3 | 1.00 | 0.8 | 0.8 | 3324141 |
+| 20000 open, 1 closed per open | 33% (6,667) | plain | 3,286.7 | 7,879.4 | whole | 3,286.7 | 1.00 | 0.2 | 0.2 | 658161 |
+| 20000 open, 1 closed per open | 33% (6,667) | json | 2,796.5 | 8,826.9 | whole | 2,796.5 | 1.00 | 1.4 | 1.4 | 5487732 |
 
-Every call uses `limit=0`. The harness does not count the items each call evaluates, so this
-table has no such column. `labels=gpu` admits about a third of the open items, and the rare
-`kind=` admits one.
+Where "Read taken" is `whole`, "after" is the "before" value: that call takes the same read
+as 0.27.8 and was not timed a second time.
 
 ### How it was measured
 
-- **Machine:** Apple M5 Max, 18 cores, 128 GiB of memory, macOS (Darwin 27.2). Rust 1.100.1,
-  release profile (`cargo test --release`), ikigai-core 0.5.18, ikigai-store 0.7.3,
-  oxigraph 0.5.14 and spareval 0.2.10 on both sides (a fresh resolve; this crate commits no
-  lock).
-- **Before:** the merge base `7fa1c5d` (0.27.8), with only `tests/next_profile.rs` copied in
-  from this branch. It compiled there unchanged. **After:** this branch at `c3a5d78`.
-- **Run count:** one full run each (before, then after), one after the other on an otherwise
-  idle machine, never at the same time. Then the 20,000 size and the operator shape again
-  (`NEXT_PROFILE_SIZES=20000`) in the other order (after, then before), to rule out order and
-  heat effects. The second pass agreed within 13% (most cases within 2%): before 106.6, 509.6,
-  3,285.7, 2,822.8, 7,549.5, 6,865.4 ms; after 3.1, 3.0, 8,989.7, 11,641.1, 13,623.7,
-  20,191.2 ms. The table shows the first pass.
+- **Machine:** Apple M5 Max, 18 cores, 128 GiB of memory, macOS (Darwin 27.2), release
+  profile (`cargo test --release`), ikigai-core 0.5.18, ikigai-store 0.7.3, oxigraph 0.5.14.
+  Not an idle machine: other work ran on it during the pass, so treat differences under 10%
+  as noise.
+- **Before** is this build with the cutoff forced to zero (every filtered call takes the
+  whole-ledger read). It is the 0.27.8 read plus an in-memory scope walk over the admitted
+  items, not the merge base binary itself.
+- **Run count: one pass.** Not done, for want of time in this run: the merge base `7fa1c5d`
+  with only the test file copied in, run in both orders; 50,000 open items; four closed per
+  open item (`NEXT_PROFILE_CLOSED=4`); a second pass to state the noise. The earlier pass
+  (before this cutoff, on the merge base) measured 50,000 open items with `labels=gpu`,
+  where the narrowed read was 2.5 to 6.6 times slower; that is a third of the open items,
+  far above the cutoff, so those calls now take the whole-ledger read.
+- Every call uses `limit=0`.
 
 ```sh
-cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+NEXT_PROFILE_OPERATOR=1 NEXT_PROFILE_SIZES=5000,20000 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
 ```
