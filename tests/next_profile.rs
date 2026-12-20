@@ -1176,7 +1176,7 @@ fn next_narrowed() {
     for (name, shape, filters) in cases {
         let (store, path) = populated("narrowed", &shape);
         let b = bench(&store, true);
-        for (filter, _admits, args) in filters {
+        for (filter, admits, args) in filters {
             for (face, extra) in [
                 ("plain", &[][..]),
                 ("json", &[("as", "application/json")][..]),
@@ -1184,13 +1184,14 @@ fn next_narrowed() {
                 let mut all: Vec<(&str, &str)> =
                     args.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 all.extend_from_slice(extra);
-                #[allow(unused_mut)]
-                let mut reads: Vec<(&str, Option<usize>)> = vec![("shipped", None)];
-                #[cfg(feature = "test-hooks")]
-                if _admits <= force_max {
-                    reads.push(("whole", Some(0)));
-                    reads.push(("narrowed", Some(usize::MAX - 1)));
-                }
+                // The shipped read always; under `test-hooks`, each forced read too.
+                let forced: &[(&str, Option<usize>)] =
+                    if cfg!(feature = "test-hooks") && admits <= force_max {
+                        &[("whole", Some(0)), ("narrowed", Some(usize::MAX - 1))]
+                    } else {
+                        &[]
+                    };
+                let reads = std::iter::once(("shipped", None)).chain(forced.iter().copied());
                 let mut sizes = Vec::new();
                 for (read, _cutoff) in reads {
                     #[cfg(feature = "test-hooks")]
@@ -1211,7 +1212,6 @@ fn next_narrowed() {
         }
         #[cfg(feature = "test-hooks")]
         ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
-        let _ = force_max;
         drop(b);
         drop(store);
         std::fs::remove_dir_all(path).unwrap();

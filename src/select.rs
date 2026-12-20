@@ -825,14 +825,21 @@ fn blocks_scope_of(
 /// whole-ledger read's with the ledger. Above it, a filtered `next` takes the whole-ledger read
 /// (0.27.8's), and the answer is the same either way.
 ///
-/// ★ Why 500 (`docs/next-profile.md`, "The cutoff", rows "5000 open, 1 closed per open" and
-/// "20000 open, 1 closed per open"): at 5,000 open, 500 admitted (`10%`) is faster narrowed on
-/// both faces (plain 70.3 ms against 217.7 ms whole, JSON 76.5 against 453.7), and 1,000 admitted
-/// (`20%`) is SLOWER on the plain face (599.0 against 566.6). At 20,000 open, 200 admitted
-/// (`1%`) and 1,000 admitted (`5%`) are both faster narrowed, so 500, between them, is too. The
-/// fixed-count rows (500, 750, 1,000, 1,500, 2,000 admitted) that would place the crossover
-/// within 250 items at each size were not measured in rework 4: see "Not done" there. Until
-/// they are, 500 is the largest count every measured row supports.
+/// ★ Why 500, and why a count (`docs/next-profile.md`, "The cutoff", the fixed-count rows
+/// `n500` to `n2000` at "5000 open, 1 closed per open" and "20000 open, 1 closed per open";
+/// B is the merge base 7fa1c5d, N this build forced narrowed):
+/// - 500 admitted is faster narrowed at both sizes on both faces: at 5,000 open, plain 137.8 ms
+///   against 400.6 (B), JSON 148.5 against 779.5; at 20,000 open, plain 302.5 against 1,710.6,
+///   JSON 328.7 against 3,831.2.
+/// - 750 admitted is still faster narrowed (5,000 open: plain 804.0 against 958.9; 20,000:
+///   3,847.7 against 4,950.5), but by less than at 500.
+/// - 1,000 admitted is SLOWER narrowed on the plain face at 5,000 open (1,043.9 against 964.6,
+///   +8%) and level at 20,000 (4,894.3 against 4,927.4); 1,500 is slower on both faces at both
+///   sizes. So the plain face crosses over between 750 and 1,000 admitted at both 5,000 and
+///   20,000 open: the crossover does not move with the ledger's size, which is why the cutoff
+///   is an absolute count, not a fraction of the open items.
+/// The rework rule was to raise it only if 1,000 were faster at every size; it is not, and 750
+/// leaves less margin than the noise between passes allows, so the cutoff stays at 500.
 const NARROW_MAX_ADMITTED: usize = 500;
 
 /// Whether a filter admitting `admitted` items gets the narrowed reads (`true`) or the
