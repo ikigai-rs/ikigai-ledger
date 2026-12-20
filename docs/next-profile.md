@@ -420,9 +420,9 @@ item.
   the open items would have to differ by size (about 18% at 5,000 open, about 5% at 20,000).
   The cutoff is therefore an absolute count: a filtered `next` that admits **500 items or
   fewer** takes the narrowed reads, and above that it takes the whole-ledger read
-  (`select::NARROW_MAX_ADMITTED`). 500 is the largest fixed count that was faster narrowed
-  on both faces at every measured size. 750 was also faster, by more than the noise, but the
-  rule for this rework allowed raising the cutoff only if 1,000 were faster at every size.
+  (`select::NARROW_MAX_ADMITTED`). 500 and 750 were both faster narrowed
+  on both faces at every measured size. The cutoff stays at 500 because the rule for this
+  rework allowed raising it only if 1,000 were faster at every size, and it was not.
 - **The plain face reloads above 500 ranked items, in every read.** The profile calls with
   `limit=0`, so the plain face runs `select::complete`. Above `COMPLETE_BY_PAGE = 500` ranked
   items, `model::complete` (`src/model.rs:2610`, `:2635`) reloads every open item with
