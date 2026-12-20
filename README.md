@@ -1312,9 +1312,14 @@ Anything else, or a ledger without a valid marker, takes today's query and answe
 did. `cursor=` with `offset=` (other than the default 0), with another listing shape or with a
 cursor from another listing is refused with `InvalidArgument`. The plain face ends its page with
 `pass cursor=…`; the Turtle face accepts `cursor=` and carries none. **Every write through this
-crate clears the marker in its own update** (no writer maintains the sets yet), so until a backfill
+crate clears the marker in its own update, switch on or off** (no writer maintains the sets yet), so until a backfill
 runs again the fast path is off; a raw `urn:iki:store:update` cannot be covered. The switch is
-process-wide. `next` has no `cursor=`.
+process-wide (the write door that clears the marker has no space to ask): a space that sets
+`ordered_listing` decides, and a space that never sets it leaves it as it is, so a second default
+space does not turn it off (`a_second_default_space_leaves_the_switch_on`). Every write clears the
+marker with the switch on or off, so turning it on later never serves a stale projection. A
+`cursor=` over a key whose item is gone is refused. `next` has no `cursor=` (a decision, not a
+gap).
 
 ## Sorting a listing
 

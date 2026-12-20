@@ -730,7 +730,10 @@ fn bindings(answer: &str, var: &str) -> Vec<String> {
 }
 
 /// Every item with its canonical number, created (MIN) and modified (MAX), and open status.
-#[allow(clippy::type_complexity)]
+#[allow(
+    clippy::type_complexity,
+    reason = "a one-use row of facts a struct would only rename"
+)]
 fn item_facts(kernel: &Kernel) -> Vec<(String, u64, Option<String>, Option<String>, bool)> {
     let query = format!(
         "SELECT ?item (MAX(STR(?number)) AS ?n) (MIN(STR(?created)) AS ?c) (MAX(STR(?modified)) AS ?m) \
@@ -853,7 +856,10 @@ fn projection_page(
     limit: usize,
     visits: &mut Visits,
 ) -> Vec<String> {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "a recursive walk carrying its frame; a struct would only rename the arguments"
+    )]
     fn walk(
         kernel: &Kernel,
         set: &str,

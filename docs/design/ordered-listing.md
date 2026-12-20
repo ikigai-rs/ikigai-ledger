@@ -49,8 +49,10 @@ response equals today's; page selection is bounded, the count is not.
 
 ## The projection
 
-One graph per ledger, `urn:iki:ledger:order:graph:{ledger}` (prototype: `…:graph:default`),
-read under the same grant as the ledger's own graph. Four declared sets, the default listing's
+The ledger's OWN graph, `urn:iki:ledger:graph:{ledger}` (decision A below), read under the same
+grant as the ledger's own reads. Node IRIs carry the ledger segment:
+`urn:iki:ledger:{ledger}:order:set:{set}:node:{prefix}`, and the validity marker is
+`urn:iki:ledger:{ledger}:order:marker`. Four declared sets, the default listing's
 two orders over two memberships: `all-modified`, `open-modified`, `all-created`,
 `open-created`.
 
@@ -75,12 +77,12 @@ never answers for them.
 Quads, exact terms only:
 
 ```turtle
-<urn:iki:ledger:order:set:{set}:node:>            ledger:orderChild  "2026" .   # year
-<urn:iki:ledger:order:set:{set}:node:2026>        ledger:orderChild  "12" .     # month
-<urn:iki:ledger:order:set:{set}:node:202612>      ledger:orderChild  "16" .     # day
-<urn:iki:ledger:order:set:{set}:node:20261216>    ledger:orderChild  "18" .     # hour
-<urn:iki:ledger:order:set:{set}:node:2026121618>  ledger:orderChild  "47" .     # minute
-<urn:iki:ledger:order:set:{set}:node:202612161847> ledger:orderMember "31000…|urn:iki:ledger:…" .
+<urn:iki:ledger:{ledger}:order:set:{set}:node:>            ledger:orderChild  "2026" .   # year
+<urn:iki:ledger:{ledger}:order:set:{set}:node:2026>        ledger:orderChild  "12" .     # month
+<urn:iki:ledger:{ledger}:order:set:{set}:node:202612>      ledger:orderChild  "16" .     # day
+<urn:iki:ledger:{ledger}:order:set:{set}:node:20261216>    ledger:orderChild  "18" .     # hour
+<urn:iki:ledger:{ledger}:order:set:{set}:node:2026121618>  ledger:orderChild  "47" .     # minute
+<urn:iki:ledger:{ledger}:order:set:{set}:node:202612161847> ledger:orderMember "31000…|urn:iki:ledger:…" .
 ```
 
 (For the inverted order the segments are the inverted digits.) A page reads one node's
@@ -103,12 +105,17 @@ seconds and the number digits when it grows past a bound; not prototyped.
 
 ### Cursor
 
-The cursor is the last returned key (in the served form it would also carry the set name and a
-listing-shape digest, so a cursor from another filter or sort is refused with
-`InvalidArgument`). A page after a cursor walks the cursor's own path, skipping siblings before
+The cursor is the last returned key. The served form (`order::encode_cursor`) carries the
+version, the ledger and the set name (the listing shape: membership and order), so a cursor from
+another ledger, membership or sort is refused with `InvalidArgument`; a request that is not the
+default listing shape refuses any `cursor=` too. A key whose item is gone is refused, not
+restarted at offset 0. A page after a cursor walks the cursor's own path, skipping siblings before
 it, so a deep page costs what a first page costs. Within one walk no row is returned twice
 whose key did not change; an item whose key changes mid-walk moves, and is seen at its new
-place if that is after the cursor, or missed if before it. Not served in this change.
+place if that is after the cursor, or missed if before it. Served, behind the switch. Today,
+no writer maintains the sets, so a write clears the marker and the next `cursor=` is refused
+(`a_walk_over_a_real_writer_is_refused_not_repeated`): a walk never repeats a row, and a
+walk interrupted by a write must restart.
 
 ### Maintenance
 
@@ -157,8 +164,8 @@ LIMIT 1`. `projection`: the walk, first page, a cursor at half the set (`deep`),
 last row (`past-end`), limits 1 and 50; and an empty set. Cold: median of five, each on a
 freshly reopened store (OS cache kept); warm: median of five on one handle. `lookups`/`quads`:
 the exact-term lookups a projection page issued and the quads they returned (the SPARQL rows
-visit every candidate: the whole set). Raw cold samples are in the run logs quoted in the pull
-request.
+visit every candidate: the whole set). Raw cold samples are quoted only for the rows that print them below (the all-modified
+rows at 5,000 and 10,000); the other rows give medians only, and the harness prints the rest.
 
 ### 5,000 items, `PROFILE_OTHER=0` (ms)
 
@@ -218,6 +225,14 @@ but the fill had not finished inside the worker's 45-minute limit, so no row is 
 deep limit-1 row, the burst fixture (many items in one minute) and the edit cost as one DELETE plus
 INSERT are also not run. The raw cold samples for the rows above are in this note only where quoted.
 
+**Not measured in this rework either.** The harness above still builds its projection with a
+separate copy of the walk, not `ikigai_ledger::order::page`; the served code's rows (5,000,
+10,000 and 50,000 items, other 0 and 3,000,000, the served page with the COUNT's share, edit
+as one DELETE plus INSERT, per-writer maintenance cost, the burst fixture) were not run inside
+this worker's 45-minute limit, and no smaller bulk-load fill mode was built. The per-write cost
+of the always-on marker clause (one `DELETE WHERE` on one exact subject and predicate, no quad
+added) was not timed.
+
 ## Verdict
 
 **Holds from 5,000 to 10,000 items (measured); 50,000 not measured, so the bound over 5,000 to 50,000 is not yet shown.** Doubling the ledger doubles
@@ -230,3 +245,20 @@ minute, never with the items. So decision 2 is expected to hold; the 50,000-item
 it, and only a miss there sends the storage extension route back to Brian. One case does grow:
 items sharing a minute timestamp (a bulk import stamped alike) share one leaf that is read
 whole; a leaf split is the remedy.
+
+## Decisions (Brian, 2026-12-19)
+
+- **A.** The projection lives in the ledger's own graph. The store's graph-update door confines
+  an update to one graph, and the same graph is what makes maintenance atomic.
+- **B.** No `cursor=` on `next`: its cost is the readiness read, not paging.
+- **C.** Writer split. Common writers (append, edit, comment, close, claim, release, lapse,
+  label add and remove, defer and resume, delete) are to maintain the four sets in the same
+  update; rare writers (import, the revisit and session migrations, purge, a bulk load) clear
+  the validity marker and leave the rebuild to the backfill (ledger #4996).
+
+**State of C in this change.** EVERY writer clears the marker in its own update (with the switch
+on or off; the clause adds no quad). Incremental maintenance for the common writers is **not
+built**: it needs each writer to know the item's old and new keys inside the one update (a
+derived key, so a read before the write that a concurrent writer can invalidate, or a key
+stored on the item), and that was not reached here. Until it is, the fast path serves only
+between a backfill and the next write.

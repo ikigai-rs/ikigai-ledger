@@ -451,7 +451,7 @@ pub struct SpaceConfig {
     resend_window: std::time::Duration,
     evidence_kinds: Vec<crate::condition::EvidenceKind>,
     condition_query_bytes: usize,
-    ordered_listing: bool,
+    ordered_listing: Option<bool>,
 }
 
 impl Default for SpaceConfig {
@@ -466,7 +466,7 @@ impl Default for SpaceConfig {
             resend_window: replay::DEFAULT_WINDOW,
             evidence_kinds: Vec::new(),
             condition_query_bytes: crate::condition::DEFAULT_QUERY_BYTES,
-            ordered_listing: false,
+            ordered_listing: None,
         }
     }
 }
@@ -475,9 +475,10 @@ impl SpaceConfig {
     /// Turn the ordered projection's fast path on (ledger #4995; off by default). A host does
     /// this only after the key backfill (ledger #4996) has run. See `docs/design/ordered-listing.md`.
     ///
-    /// ⚠ The switch is process-wide: the last [`space_with`] decides.
+    /// ⚠ The switch is process-wide (the write door that clears the marker has no space to ask):
+    /// the last space that SETS it decides; a space that never calls this leaves it as it is.
     pub fn ordered_listing(mut self, on: bool) -> Self {
-        self.ordered_listing = on;
+        self.ordered_listing = Some(on);
         self
     }
 
@@ -643,7 +644,10 @@ pub fn space_with_policies(policies: Vec<Arc<dyn OrderingPolicy>>) -> EndpointSp
 ///
 /// On an empty policy list, as [`space_with_policies`] does.
 pub fn space_with(config: SpaceConfig) -> EndpointSpace {
-    crate::order::set_enabled(config.ordered_listing);
+    // Only an explicit setting moves the switch, so a second, default space cannot turn it off.
+    if let Some(on) = config.ordered_listing {
+        crate::order::set_enabled(on);
+    }
     let policies = Arc::new(Policies::new(config.policies));
     let participants: Participants = config.participants.map(Arc::from);
     let lifecycles = Arc::new(config.lifecycles);
@@ -2262,8 +2266,15 @@ async fn ordered_page(
     for key in &keys {
         match model::load_item(&client, order::key_iri(key)).await? {
             Some(item) => items.push(item),
-            // A key whose item is gone or unreadable: the projection is stale, so take
-            // today's path rather than answer a page that differs from it.
+            // A key whose item is gone or unreadable: the projection is stale. Without a
+            // cursor, take today's path; with one, refuse, since today's path would restart
+            // the walk at offset 0 and look like the next page.
+            None if cursor.is_some() => {
+                return Err(refuse(
+                    "the ordered listing is stale: a key names an item that is gone; start \
+                     again without `cursor=`",
+                ))
+            }
             None => return Ok(None),
         }
     }
@@ -2641,8 +2652,9 @@ impl Endpoint for ItemsEndpoint {
                 .summary(
                     "At most this many items on the page (default 50; `0` means 500). \
                          A page is not the set: the plain face's footer and the JSON \
-                         face's `total` give how many items match, and `offset=` reaches \
-                         the rest. The Turtle face is the page's items alone. For the total \
+                         face's `total` give how many items match, and `offset=` (or, for \
+                         the default listing when a host turned the ordered listing on, \
+                         `cursor=`) reaches the rest. The Turtle face is the page's items alone. For the total \
                          alone, read `urn:iki:ledger:count` with the same filter: it skips \
                          the page and the corpus check.",
                 )
@@ -2660,6 +2672,19 @@ impl Endpoint for ItemsEndpoint {
                 )
                 .class(v::ext::XSD_INTEGER)
                 .default_value("0")
+                .optional(),
+        )
+        .input(
+            ArgSpec::new("cursor")
+                .summary(
+                    "The cursor a page of the default listing answered (JSON `cursor`, or the \
+                         plain footer): the page after it. It pages the default listing only \
+                         (sort -modified or created, status open or all, no other filter) \
+                         and only where a host turned the ordered listing on; any other \
+                         request, or a cursor from another listing, is refused. It is refused \
+                         with `offset=`.",
+                )
+                .class(v::ext::XSD_STRING)
                 .optional(),
         )
         .input(as_arg(&READ_FACES));

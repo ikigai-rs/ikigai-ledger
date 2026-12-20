@@ -29,3 +29,38 @@ fn switch_off_serves_today_and_no_cursor() {
     let q = "SELECT ?s WHERE { GRAPH ?g { ?s ?p ?o . FILTER(CONTAINS(STR(?s), \":order:\")) } }";
     assert!(select(&kernel, q).contains("\"bindings\":[]"));
 }
+
+/// A write with the switch OFF still clears a backfilled marker, so turning the switch on later
+/// cannot serve a stale projection as exact.
+#[test]
+fn a_write_with_the_switch_off_clears_a_backfilled_marker() {
+    use ikigai_store::DurableStore;
+    const G: &str = "urn:iki:ledger:graph:default";
+    let store = DurableStore::in_memory().unwrap();
+    let kernel = kernel_over(store.clone());
+    for i in 1..=4 {
+        append(&kernel, &format!("Item {i}"), &[]);
+    }
+    let marker = format!(
+        "INSERT DATA {{ GRAPH <{G}> {{ <{}> <{}> \"1\" }} }}",
+        ikigai_ledger::order::marker("default"),
+        ikigai_ledger::order::VALID
+    );
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[("content", &marker), ("graph", G)],
+    );
+    let has = |k: &ikigai_core::Kernel| {
+        let q = format!(
+            "ASK {{ GRAPH <{G}> {{ ?s <{}> ?o }} }}",
+            ikigai_ledger::order::VALID
+        );
+        source(k, "urn:iki:store:select", &[("query", &q), ("graph", G)]).contains("true")
+    };
+    assert!(has(&kernel));
+    append(&kernel, "Another", &[]);
+    assert!(!has(&kernel));
+    // With the marker gone, a host that turns the switch on later (ordered_listing.rs
+    // `a_rare_writer_clears_the_marker_and_cursors_are_refused`) takes today's path.
+}

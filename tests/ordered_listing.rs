@@ -562,3 +562,188 @@ fn doctor_and_counts_ignore_the_projection() {
         listing
     );
 }
+
+fn refused_cursor(kernel: &Kernel, cap: &Capability, args: &[(&str, &str)]) -> bool {
+    matches!(
+        try_as(kernel, cap, Verb::Source, "urn:iki:ledger:items", args),
+        Err(Error::InvalidArgument { ref name, .. }) if name == "cursor"
+    )
+}
+
+/// A cursor whose next key names an item that is gone is refused, not restarted at offset 0.
+#[test]
+fn a_cursor_over_a_vanished_item_is_refused() {
+    let kernel = fixture(12);
+    assert!(backfill(&kernel));
+    let first = doc(&kernel, &[("limit", "2")]);
+    let cursor = first["cursor"].as_str().unwrap().to_string();
+    let next = ids(&doc(&kernel, &[("limit", "1"), ("cursor", &cursor)]))[0].clone();
+    // A raw delete of the item's triples leaves the marker (a raw update cannot be covered).
+    let q = format!("DELETE WHERE {{ GRAPH <{G}> {{ <{next}> ?p ?o }} }}",);
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[("content", &q), ("graph", G)],
+    );
+    assert!(marker_present(&kernel));
+    assert!(refused_cursor(
+        &kernel,
+        &Capability::root(),
+        &[
+            ("as", "application/json"),
+            ("limit", "2"),
+            ("cursor", &cursor)
+        ]
+    ));
+    // Without a cursor the same page is today's answer (the stale key is skipped by the query).
+    assert!(try_as(
+        &kernel,
+        &Capability::root(),
+        Verb::Source,
+        "urn:iki:ledger:items",
+        &[("limit", "2")]
+    )
+    .is_ok());
+}
+
+/// Rare writers clear the marker and leave the rebuild to the backfill: the next cursor is refused.
+#[test]
+fn a_rare_writer_clears_the_marker_and_cursors_are_refused() {
+    let kernel = fixture(6);
+    assert!(backfill(&kernel));
+    let cursor = doc(&kernel, &[("limit", "1")])["cursor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    delete(&kernel, "urn:iki:ledger:item:5", &[]);
+    delete(&kernel, "urn:iki:ledger:purge", &[("content", "5")]);
+    assert!(!marker_present(&kernel));
+    assert!(refused_cursor(
+        &kernel,
+        &Capability::root(),
+        &[("as", "application/json"), ("cursor", &cursor)]
+    ));
+}
+
+/// A real writer (not a re-backfill) moves an item between pages: the walk is refused at once,
+/// never answered with a repeated row.
+#[test]
+fn a_walk_over_a_real_writer_is_refused_not_repeated() {
+    let kernel = fixture(20);
+    assert!(backfill(&kernel));
+    let first = doc(&kernel, &[("limit", "5")]);
+    let cursor = first["cursor"].as_str().unwrap().to_string();
+    sink(
+        &kernel,
+        "urn:iki:ledger:comment",
+        &[("item", "19"), ("content", "bump"), ("author", "a")],
+    );
+    assert!(refused_cursor(
+        &kernel,
+        &Capability::root(),
+        &[
+            ("as", "application/json"),
+            ("limit", "5"),
+            ("cursor", &cursor)
+        ]
+    ));
+    // The first page without a cursor is today's answer, whole and without a cursor.
+    let again = doc(&kernel, &[("limit", "5")]);
+    assert!(again.get("cursor").is_none());
+}
+
+/// The equality walk under the narrow published grant list, not the owner.
+#[test]
+fn the_cursor_walk_under_the_narrow_grant_equals_todays_order() {
+    let kernel = fixture(14);
+    assert!(backfill(&kernel));
+    let narrow = Capability::scoped(["urn:cap:ledger:read:default", &graph_read("default")]);
+    let mut got: Vec<String> = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut args = vec![("as", "application/json"), ("limit", "3")];
+        let c;
+        if let Some(cur) = &cursor {
+            c = cur.clone();
+            args.push(("cursor", &c));
+        }
+        let page: serde_json::Value = serde_json::from_str(
+            &try_as(
+                &kernel,
+                &narrow,
+                Verb::Source,
+                "urn:iki:ledger:items",
+                &args,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        got.extend(ids(&page));
+        cursor = page["cursor"].as_str().map(str::to_string);
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(got, ids(&today(&kernel, &[], 0, 500)));
+}
+
+/// The 0.26.3 fixture opens and serves the same with the switch on and no marker.
+#[test]
+fn the_0_26_3_fixture_serves_the_same_with_the_switch_on() {
+    let on = kernel_on();
+    let off = kernel();
+    for k in [&on, &off] {
+        ok(
+            k,
+            Verb::Sink,
+            "urn:iki:store:load",
+            &[
+                ("content", include_str!("fixtures/ledger-0.26.3.nq")),
+                ("format", "application/n-quads"),
+            ],
+        );
+    }
+    for args in [
+        vec![],
+        vec![("limit", "1")],
+        vec![("status", "all")],
+        vec![("sort", "created")],
+        vec![("as", "application/json")],
+    ] {
+        assert_eq!(
+            source(&on, "urn:iki:ledger:items", &args),
+            source(&off, "urn:iki:ledger:items", &args),
+            "{args:?}"
+        );
+    }
+    assert!(!marker_present(&on));
+}
+
+/// A second, default space does not turn the switch off.
+#[test]
+fn a_second_default_space_leaves_the_switch_on() {
+    let kernel = fixture(6);
+    assert!(backfill(&kernel));
+    let _other = ikigai_ledger::space_with(SpaceConfig::default());
+    assert!(ikigai_ledger::order::enabled());
+    assert!(doc(&kernel, &[("limit", "1")]).get("cursor").is_some());
+}
+
+/// The Turtle face and an item's faces equal what they were before the projection quads existed.
+#[test]
+fn turtle_and_item_faces_ignore_the_projection() {
+    let kernel = fixture(9);
+    let turtle = || {
+        source(
+            &kernel,
+            "urn:iki:ledger:items",
+            &[("status", "all"), ("offset", "1"), ("as", "text/turtle")],
+        )
+    };
+    let item = || source(&kernel, "urn:iki:ledger:item:2", &[]);
+    let (t, i) = (turtle(), item());
+    assert!(backfill(&kernel));
+    assert_eq!(turtle(), t);
+    assert_eq!(item(), i);
+    assert!(!t.contains(":order:"));
+}

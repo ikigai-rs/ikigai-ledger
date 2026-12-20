@@ -371,10 +371,11 @@ pub(crate) async fn select_in(inv: &Invocation<'_>, graph: &str, query: &str) ->
 /// Apply a SPARQL UPDATE to one named graph, through the narrow door, with the caller's
 /// capability. [`StoreClient`]'s writes come here with the graph they are scoped to.
 pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
-    // ★ The one choke point of every ledger write: with the ordered projection's switch on, a
-    // write that no projection maintainer covers clears the validity marker in the SAME update.
+    // ★ The one choke point of every ledger write: a write that no projection maintainer covers
+    // clears the validity marker in the SAME update, switch on or off, so a process with the
+    // switch off cannot write past a backfilled marker. It adds no quad.
     let cleared;
-    let update = match crate::order::live_ledger(graph).filter(|_| crate::order::enabled()) {
+    let update = match crate::order::live_ledger(graph) {
         Some(ledger) => {
             cleared = format!(
                 "{} ;\n{}",
