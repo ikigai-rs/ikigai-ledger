@@ -555,40 +555,40 @@ three calls, each after a write. Warm is one call repeated. Every call uses `lim
 ### The same count under two filters
 
 At 20,000 × 1, `n1000` and `5%` both admit 1,000 items, and the table's N rows disagree: N JSON
-1,499.5 against 475.9 ms, N plain 4,894.3 against 3,947.9. Both rows were re-timed in one pass
-per build (B, then A with N; then A with N, then B), with `NEXT_PROFILE_ONLY_FILTERS`. This
-re-timing ran on a different machine from the table (Apple M5 Pro, 18 cores, 64 GiB, macOS
-27.2.1, Rust 1.100.1, same release profile), so compare the rows within it, not with the table:
+1,499.5 against 475.9 ms, N plain 4,894.3 against 3,947.9. Both rows were re-timed on the
+table's machine, with `NEXT_PROFILE_ONLY_FILTERS`, in two passes in opposite orders: B, then A
+with the forced whole read and N; then A, whole and N, then B. Cold, median of 3, ms:
 
-| Filter | Face | B, pass 1 / 2 | A (whole), 1 / 2 | N, pass 1 / 2 |
-|---|---|---:|---:|---:|
-| `n1000` | plain | 3,065.7 / 3,058.8 | 3,065.7 / 2,972.8 | 2,958.0 / 2,885.9 |
-| `5%` | plain | 3,022.4 / 3,030.5 | 3,048.1 / 3,004.2 | 2,454.3 / 2,404.8 |
-| `n1000` | json | 2,419.4 / 2,403.8 | 2,430.8 / 2,413.3 | 804.8 / 811.0 |
-| `5%` | json | 2,406.6 / 2,480.3 | 2,458.8 / 2,394.2 | 285.7 / 282.0 |
+| Filter | Face | B, pass 1 / 2 | A (whole, shipped), 1 / 2 | Forced whole, 1 / 2 | N, pass 1 / 2 |
+|---|---|---:|---:|---:|---:|
+| `n1000` | plain | 4,998.2 / 4,908.7 | 5,021.6 / 4,999.2 | 4,965.2 / 4,974.0 | 4,939.7 / 4,984.3 |
+| `5%` | plain | 4,978.9 / 4,869.2 | 5,004.2 / 5,012.7 | 5,049.0 / 5,029.1 | 3,960.3 / 4,033.4 |
+| `n1000` | json | 3,953.8 / 3,871.7 | 3,920.4 / 3,942.0 | 3,925.5 / 3,979.1 | 1,509.5 / 1,516.3 |
+| `5%` | json | 3,922.4 / 3,828.1 | 3,983.7 / 3,958.7 | 3,954.4 / 3,966.8 | 476.8 / 480.1 |
 
-The disagreement is real and repeatable, so the table's numbers stand and are not replaced:
-N JSON is 2.8 times higher for `n1000` than for `5%` in both passes (3.2 times in the table),
-N plain is 20% higher. Ruled out:
+The disagreement is real and repeatable, and the re-timing agrees with the table within 1.2%
+for every N cell, so the table's numbers stand. N JSON is 3.2 times higher for `n1000` than
+for `5%` in both passes and in the table; N plain is 24% higher. Ruled out:
 
-- **Noise.** The same cell differs by at most 3.0% between passes (A, `n1000`, plain: 3,065.7
-  and 2,972.8); the gap between the filters is 20% to 180%.
-- **Order and process.** It shows in both orders, and B, A and the forced whole read take the
-  same time for both filters (within 4%), so it is in the narrowed read only.
-- **Answer size.** The answers are 97,310 and 94,984 bytes.
+- **Noise.** The same cell differs by at most 2.5% between the two passes (B, `5%`, JSON:
+  3,922.4 and 3,828.1); the gap between the filters is 24% to 217%.
+- **Order and process.** It shows in both orders. B, A and the forced whole read take the same
+  time for both filters (within 2.5%), so the difference is in the narrowed read only.
+- **Answer size.** The answers are 97,310 and 94,984 bytes (plain), 873,539 and 846,514 (JSON).
 
-What is left is a property of the admitted set. It is not isolated here, but the fixture has a
-confound that would do it. `pct` (`tests/next_profile.rs:106`) is linear in `k` mod 100, and
-the `n{count}` labels pick items by a stride from an offset of the open items' index, while
+What is left is a property of the admitted set. It was not isolated, but the fixture has a
+confound that could explain it. `pct` (`tests/next_profile.rs:106`) is linear in `k` mod 100,
+and the `n{count}` labels pick items by a stride from an offset of the open items' index, while
 the `s{share}` labels pick `k` mod `every`. So the share of admitted items that carry a
-`blocks` edge is 20% for `n500` and `n1000` at 20,000 open, 10% for `n2000`, and 0% for `s1`,
-`s5` and `s10`, against the shape's 5% of all items. The narrowed read reads each admitted
-item's blockers and what it unblocks, so an admitted set with more `blocks` edges reads more.
-The fixture was not changed, because that would mean re-timing every row it touches. The
-cutoff does not rest on this: it is set at 500, where every filter timed, `n{count}` or share,
-was faster narrowed, and the rows that place the crossover are the `n{count}` ones, the ones
-with the larger share of `blocks` edges, so the confound can only make the crossover look
-lower than a 5%-edge queue's.
+`blocks` edge, at 20,000 open, is 20% for `n500` and `n1000`, 6% for `n750`, 5% for `n1500`,
+10% for `n2000`, 0% for `s1`, `s5` and `s10` and 5% for `s20`, against the shape's 5% of all
+items (computed from the fixture's formulas). The narrowed read reads each admitted item's
+blockers and what it unblocks, so an admitted set with more `blocks` edges plausibly reads
+more. The fixture was not changed, because that would mean re-timing every row it touches.
+The cutoff does not rest on this: at 500 admitted every filter timed, `n{count}` or share, was
+faster narrowed. If the edges are the cause, the `n500` and `n1000` rows, which carry four
+times the shape's share of edges, make the narrowed read look slower than it would be for a
+queue with 5% edges, so the crossover they place is low rather than high.
 
 ### Noise between passes
 

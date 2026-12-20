@@ -1173,8 +1173,9 @@ fn next_narrowed() {
     }
     println!("| shape | filter (admits) | face | read | cold ms (median of 3) | warm ms | answer bytes |");
     println!("|---|---|---|---|---:|---:|---:|");
-    // `NEXT_PROFILE_ONLY_FILTERS=n1000,5%` times only the filters whose names contain one of
-    // the comma-separated words (a re-timing of single rows, in one pass).
+    // `NEXT_PROFILE_ONLY_FILTERS='1000 items,5% ('` times only the filters whose names (as
+    // printed, for example "1000 items (1000)" and "5% (1000)") contain one of the
+    // comma-separated words: a re-timing of single rows, in one pass.
     let only: Option<Vec<String>> = std::env::var("NEXT_PROFILE_ONLY_FILTERS")
         .ok()
         .map(|v| v.split(',').map(str::to_string).collect());
