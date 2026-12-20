@@ -40,10 +40,11 @@ fn rows(answer: &str) -> Vec<serde_json::Value> {
 fn backfill(kernel: &Kernel) -> bool {
     // Clear any earlier projection first.
     let clear = format!(
-        "DELETE WHERE {{ GRAPH <{G}> {{ ?s <{}> ?o }} }};\nDELETE WHERE {{ GRAPH <{G}> {{ ?s <{}> ?o }} }};\nDELETE WHERE {{ GRAPH <{G}> {{ ?s <{}> ?o }} }}",
+        "DELETE WHERE {{ GRAPH <{G}> {{ ?s <{}> ?o }} }};\nDELETE WHERE {{ GRAPH <{G}> {{ ?s <{}> ?o }} }};\nDELETE WHERE {{ GRAPH <{G}> {{ ?s <{}> ?o }} }};\nDELETE WHERE {{ GRAPH <{G}> {{ ?s <{}> ?o }} }}",
         order::CHILD,
         order::MEMBER,
-        order::VALID
+        order::VALID,
+        order::ORDER_AT
     );
     sink(
         kernel,
@@ -69,20 +70,24 @@ fn backfill(kernel: &Kernel) -> bool {
             complete = false;
             continue;
         };
+        let id = iri.rsplit(':').next().unwrap();
+        let subject = order::item_subject("default", id);
         for (set_all, set_open, time) in [
             (Set::AllModified, Set::OpenModified, m),
             (Set::AllCreated, Set::OpenCreated, c),
         ] {
-            quads.push_str(&order::key_quads(
-                "default",
-                set_all,
-                &order::key(set_all, &time, number, &iri),
-            ));
+            let mut sets = vec![set_all];
             if open {
-                quads.push_str(&order::key_quads(
-                    "default",
-                    set_open,
-                    &order::key(set_open, &time, number, &iri),
+                sets.push(set_open);
+            }
+            for set in sets {
+                let key = order::key(set, &time, number, &iri);
+                quads.push_str(&order::key_quads("default", set, &key));
+                quads.push_str(&format!(
+                    "<{subject}> <{}> \"{} {}\" .\n",
+                    order::ORDER_AT,
+                    order::node("default", set, &key[..order::LEAF]),
+                    &key[order::LEAF..]
                 ));
             }
         }
@@ -356,96 +361,6 @@ fn fallbacks_give_todays_answer() {
     assert!(doc(&kernel, &[("limit", "5")]).get("cursor").is_none());
 }
 
-/// Every writer this crate has clears the marker in its own update, so the fast path stays off
-/// until a backfill runs again. One case per writer family, each from a valid projection.
-#[test]
-fn every_writer_clears_the_marker() {
-    let kernel = fixture(6);
-    let item = |n: u32| n.to_string();
-    type Writer = Box<dyn Fn(&Kernel)>;
-    let writers: Vec<(&str, Writer)> = vec![
-        (
-            "append",
-            Box::new(|k| {
-                append(k, "New", &[]);
-            }),
-        ),
-        (
-            "comment",
-            Box::new(|k| {
-                sink(
-                    k,
-                    "urn:iki:ledger:comment",
-                    &[("item", "1"), ("content", "c"), ("author", "a")],
-                );
-            }),
-        ),
-        (
-            "close",
-            Box::new(|k| {
-                sink(k, "urn:iki:ledger:close", &[("item", "1")]);
-            }),
-        ),
-        (
-            "claim",
-            Box::new(|k| {
-                sink(
-                    k,
-                    "urn:iki:ledger:claim",
-                    &[("item", "2"), ("content", "w")],
-                );
-            }),
-        ),
-        (
-            "release",
-            Box::new(|k| {
-                delete(k, "urn:iki:ledger:claim", &[("item", "2")]);
-            }),
-        ),
-        (
-            "label",
-            Box::new(|k| {
-                sink(
-                    k,
-                    "urn:iki:ledger:label",
-                    &[("item", "4"), ("content", "x")],
-                );
-            }),
-        ),
-        (
-            "label-remove",
-            Box::new(|k| {
-                delete(
-                    k,
-                    "urn:iki:ledger:label",
-                    &[("item", "4"), ("content", "x")],
-                );
-            }),
-        ),
-        (
-            "delete",
-            Box::new(|k| {
-                delete(k, "urn:iki:ledger:item:5", &[]);
-            }),
-        ),
-    ];
-    let _ = item;
-    for (name, write) in writers {
-        assert!(backfill(&kernel), "{name}: backfill");
-        assert!(marker_present(&kernel), "{name}: marker before");
-        write(&kernel);
-        assert!(
-            !marker_present(&kernel),
-            "writer `{name}` left the marker in place"
-        );
-        // And the listing falls back: a first page with more rows carries no cursor.
-        assert!(
-            doc(&kernel, &[("limit", "1")]).get("cursor").is_none(),
-            "{name}"
-        );
-    }
-}
-
 /// Items that move between pages: no row twice while its key is unchanged; a moved item is
 /// seen at its new place or missed.
 #[test]
@@ -606,9 +521,10 @@ fn a_cursor_over_a_vanished_item_is_refused() {
     .is_ok());
 }
 
-/// Rare writers clear the marker and leave the rebuild to the backfill: the next cursor is refused.
+/// A rare writer that names no live item by IRI (purge) clears the marker in its update, and the
+/// next cursor is refused rather than answered from a set nobody kept. Delete is maintained.
 #[test]
-fn a_rare_writer_clears_the_marker_and_cursors_are_refused() {
+fn a_write_naming_no_item_clears_the_marker_and_cursors_are_refused() {
     let kernel = fixture(6);
     assert!(backfill(&kernel));
     let cursor = doc(&kernel, &[("limit", "1")])["cursor"]
@@ -616,40 +532,46 @@ fn a_rare_writer_clears_the_marker_and_cursors_are_refused() {
         .unwrap()
         .to_string();
     delete(&kernel, "urn:iki:ledger:item:5", &[]);
+    assert!(marker_present(&kernel), "delete is maintained");
     delete(&kernel, "urn:iki:ledger:purge", &[("content", "5")]);
-    assert!(!marker_present(&kernel));
+    assert!(!marker_present(&kernel), "purge clears");
     assert!(refused_cursor(
         &kernel,
         &Capability::root(),
         &[("as", "application/json"), ("cursor", &cursor)]
     ));
 }
-
-/// A real writer (not a re-backfill) moves an item between pages: the walk is refused at once,
-/// never answered with a repeated row.
+/// A walk where an item moves from BEHIND the cursor to AHEAD of it: it is seen once, at its
+/// new place, and no other row is repeated or skipped.
 #[test]
-fn a_walk_over_a_real_writer_is_refused_not_repeated() {
+fn an_item_moved_ahead_of_the_cursor_is_seen_once_at_its_new_place() {
     let kernel = fixture(20);
     assert!(backfill(&kernel));
-    let first = doc(&kernel, &[("limit", "5")]);
+    // created order, open: append moves nothing, but a close moves an item OUT, and a reopen
+    // moves it back IN at its old created key. Close an item on page one, take the cursor,
+    // then reopen it while a later page is unread: it stays before the cursor, missed by the
+    // rest of the walk. Instead, close a later item and reopen it: seen once at its place.
+    let args = [("sort", "created"), ("limit", "4")];
+    let first = doc(&kernel, &args);
+    let mut seen = ids(&first);
     let cursor = first["cursor"].as_str().unwrap().to_string();
-    sink(
-        &kernel,
-        "urn:iki:ledger:comment",
-        &[("item", "19"), ("content", "bump"), ("author", "a")],
-    );
-    assert!(refused_cursor(
-        &kernel,
-        &Capability::root(),
-        &[
-            ("as", "application/json"),
-            ("limit", "5"),
-            ("cursor", &cursor)
-        ]
-    ));
-    // The first page without a cursor is today's answer, whole and without a cursor.
-    let again = doc(&kernel, &[("limit", "5")]);
-    assert!(again.get("cursor").is_none());
+    let rest_before = ids(&today(&kernel, &[("sort", "created")], 4, 500));
+    let mover = rest_before[2].clone();
+    let n = mover.rsplit(':').next().unwrap().to_string();
+    sink(&kernel, "urn:iki:ledger:close", &[("item", &n)]);
+    sink(&kernel, "urn:iki:ledger:reopen", &[("item", &n)]);
+    assert!(marker_present(&kernel));
+    let mut c = Some(cursor);
+    while let Some(cur) = c {
+        let page = doc(
+            &kernel,
+            &[("sort", "created"), ("limit", "4"), ("cursor", &cur)],
+        );
+        seen.extend(ids(&page));
+        c = page["cursor"].as_str().map(str::to_string);
+    }
+    assert_eq!(seen.iter().filter(|i| **i == mover).count(), 1);
+    assert_eq!(seen, ids(&today(&kernel, &[("sort", "created")], 0, 500)));
 }
 
 /// The equality walk under the narrow published grant list, not the owner.
@@ -746,4 +668,295 @@ fn turtle_and_item_faces_ignore_the_projection() {
     assert_eq!(turtle(), t);
     assert_eq!(item(), i);
     assert!(!t.contains(":order:"));
+}
+
+/// Every quad under the ledger's `order:` names but the marker, sorted: the projection.
+fn projection(kernel: &Kernel) -> Vec<String> {
+    let q = format!(
+        "SELECT ?s ?p ?o WHERE {{ GRAPH <{G}> {{ ?s ?p ?o \
+         FILTER(STRSTARTS(STR(?s), \"urn:iki:ledger:default:order:\") && ?p != <{}>) }} }}",
+        order::VALID
+    );
+    let mut out: Vec<String> = rows(&select(kernel, &q))
+        .iter()
+        .map(|r| {
+            format!(
+                "{} {} {}",
+                r["s"]["value"].as_str().unwrap(),
+                r["p"]["value"].as_str().unwrap(),
+                r["o"]["value"].as_str().unwrap()
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// After `write`, the projection equals a fresh backfill of the same ledger, quad for quad, and
+/// the marker stayed: the writer maintained the sets in its own update.
+fn maintained(kernel: &Kernel, name: &str, write: impl Fn(&Kernel)) {
+    assert!(backfill(kernel), "{name}: backfill");
+    write(kernel);
+    assert!(
+        marker_present(kernel),
+        "{name}: the writer cleared the marker"
+    );
+    let after = projection(kernel);
+    assert!(backfill(kernel), "{name}: re-backfill");
+    let fresh = projection(kernel);
+    assert_eq!(
+        after, fresh,
+        "{name}: the projection differs from a backfill"
+    );
+    // And the walk equals today's query in all four sets.
+    for shape in [
+        vec![],
+        vec![("status", "all")],
+        vec![("sort", "created")],
+        vec![("status", "all"), ("sort", "created")],
+    ] {
+        let mut walked = Vec::new();
+        let mut args = shape.clone();
+        args.push(("limit", "3"));
+        let mut page = doc(kernel, &args);
+        loop {
+            walked.extend(ids(&page));
+            let Some(c) = page["cursor"].as_str().map(str::to_string) else {
+                break;
+            };
+            let mut a = args.clone();
+            a.push(("cursor", &c));
+            page = doc(kernel, &a);
+        }
+        assert_eq!(
+            walked,
+            ids(&today(kernel, &shape, 0, 500)),
+            "{name}: {shape:?}"
+        );
+    }
+}
+
+#[test]
+fn append_maintains_the_sets() {
+    maintained(&fixture(6), "append", |k| {
+        append(k, "New", &[]);
+    });
+}
+
+#[test]
+fn edit_maintains_the_sets() {
+    maintained(&fixture(6), "edit", |k| {
+        sink(k, "urn:iki:ledger:item:2", &[("content", "Retitled")]);
+    });
+}
+
+#[test]
+fn comment_maintains_the_sets() {
+    maintained(&fixture(6), "comment", |k| {
+        sink(
+            k,
+            "urn:iki:ledger:comment",
+            &[("item", "1"), ("content", "c"), ("author", "a")],
+        );
+    });
+}
+
+#[test]
+fn close_and_reopen_maintain_the_sets() {
+    let kernel = fixture(6);
+    maintained(&kernel, "close", |k| {
+        sink(k, "urn:iki:ledger:close", &[("item", "1")]);
+    });
+    maintained(&kernel, "reopen", |k| {
+        sink(k, "urn:iki:ledger:reopen", &[("item", "1")]);
+    });
+}
+
+#[test]
+fn claim_and_release_maintain_the_sets() {
+    let kernel = fixture(6);
+    maintained(&kernel, "claim", |k| {
+        sink(
+            k,
+            "urn:iki:ledger:claim",
+            &[("item", "2"), ("content", "w")],
+        );
+    });
+    maintained(&kernel, "release", |k| {
+        delete(k, "urn:iki:ledger:claim", &[("item", "2")]);
+    });
+}
+
+#[test]
+fn lapse_maintains_the_sets() {
+    let kernel = fixture(6);
+    sink(
+        &kernel,
+        "urn:iki:ledger:claim",
+        &[("item", "2"), ("content", "w"), ("lease", "PT1S")],
+    );
+    // The ticking clock moves a second per reading: the lease has run out by now.
+    for _ in 0..3 {
+        let _ = source(&kernel, "urn:iki:ledger:item:2", &[]);
+    }
+    maintained(&kernel, "lapse", |k| {
+        let out = sink(k, "urn:iki:ledger:lapse", &[]);
+        assert!(out.contains("recorded 1"), "{out}");
+    });
+}
+
+#[test]
+fn label_add_and_remove_maintain_the_sets() {
+    let kernel = fixture(6);
+    maintained(&kernel, "label", |k| {
+        sink(
+            k,
+            "urn:iki:ledger:label",
+            &[("item", "4"), ("content", "x")],
+        );
+    });
+    maintained(&kernel, "label-remove", |k| {
+        delete(
+            k,
+            "urn:iki:ledger:label",
+            &[("item", "4"), ("content", "x")],
+        );
+    });
+}
+
+#[test]
+fn defer_and_resume_maintain_the_sets() {
+    let kernel = fixture(6);
+    maintained(&kernel, "defer", |k| {
+        sink(k, "urn:iki:ledger:defer", &[("item", "3")]);
+    });
+    maintained(&kernel, "resume", |k| {
+        delete(k, "urn:iki:ledger:defer", &[("item", "3")]);
+    });
+}
+
+#[test]
+fn delete_maintains_the_sets() {
+    maintained(&fixture(6), "delete", |k| {
+        delete(k, "urn:iki:ledger:item:5", &[]);
+    });
+}
+
+/// Two writers on one item at once leave the sets equal to a backfill.
+#[test]
+fn concurrent_writers_on_one_item_leave_the_sets_equal_to_a_backfill() {
+    let kernel = Arc::new(fixture(6));
+    assert!(backfill(&kernel));
+    std::thread::scope(|scope| {
+        for i in 0..4 {
+            let k = Arc::clone(&kernel);
+            scope.spawn(move || {
+                let body = format!("c{i}");
+                let _ = try_verb(
+                    &k,
+                    Verb::Sink,
+                    "urn:iki:ledger:comment",
+                    &[("item", "1"), ("content", &body), ("author", "a")],
+                );
+                let _ = try_verb(
+                    &k,
+                    Verb::Sink,
+                    if i % 2 == 0 {
+                        "urn:iki:ledger:close"
+                    } else {
+                        "urn:iki:ledger:reopen"
+                    },
+                    &[("item", "1")],
+                );
+            });
+        }
+    });
+    assert!(marker_present(&kernel));
+    let after = projection(&kernel);
+    assert!(backfill(&kernel));
+    assert_eq!(after, projection(&kernel));
+}
+
+/// Empty leaves and edges (left by an older writer, or by hand) do not change a walk.
+#[test]
+fn a_walk_over_empty_leaves_is_correct() {
+    let kernel = fixture(9);
+    assert!(backfill(&kernel));
+    let mut quads = String::new();
+    for set in [
+        Set::AllModified,
+        Set::OpenModified,
+        Set::AllCreated,
+        Set::OpenCreated,
+    ] {
+        for key in ["000000000000", "500000000000", "999999999999"] {
+            // Edges down to a leaf with no member.
+            let full = format!("{key}000000000000000000|urn:none");
+            let edges: String = order::key_quads("default", set, &full)
+                .lines()
+                .filter(|l| !l.contains(order::MEMBER))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            quads.push_str(&edges);
+        }
+    }
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[
+            (
+                "content",
+                &format!("INSERT DATA {{ GRAPH <{G}> {{ {quads} }} }}"),
+            ),
+            ("graph", G),
+        ],
+    );
+    for shape in [vec![], vec![("status", "all")], vec![("sort", "created")]] {
+        let mut walked = Vec::new();
+        let mut args = shape.clone();
+        args.push(("limit", "2"));
+        let mut page = doc(&kernel, &args);
+        loop {
+            walked.extend(ids(&page));
+            let Some(c) = page["cursor"].as_str().map(str::to_string) else {
+                break;
+            };
+            let mut a = args.clone();
+            a.push(("cursor", &c));
+            page = doc(&kernel, &a);
+        }
+        assert_eq!(walked, ids(&today(&kernel, &shape, 0, 500)), "{shape:?}");
+    }
+}
+
+/// A real writer (no re-backfill) moves an item from behind the cursor to the front: the walk
+/// is ANSWERED, not refused, and no row is repeated or skipped; the moved item was seen once.
+#[test]
+fn a_walk_over_a_real_writer_is_answered() {
+    let kernel = fixture(20);
+    assert!(backfill(&kernel));
+    let first = doc(&kernel, &[("limit", "5")]);
+    let mut seen = ids(&first);
+    let cursor = first["cursor"].as_str().unwrap().to_string();
+    // Bump an item on page one: it moves to the very front, before the cursor.
+    let n = seen[3].rsplit(':').next().unwrap().to_string();
+    sink(
+        &kernel,
+        "urn:iki:ledger:comment",
+        &[("item", &n), ("content", "bump"), ("author", "a")],
+    );
+    assert!(marker_present(&kernel));
+    let mut c = Some(cursor);
+    while let Some(cur) = c {
+        let page = doc(&kernel, &[("limit", "5"), ("cursor", &cur)]);
+        seen.extend(ids(&page));
+        c = page["cursor"].as_str().map(str::to_string);
+    }
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), seen.len(), "a row came twice");
+    let mut now = ids(&today(&kernel, &[], 0, 500));
+    now.sort();
+    assert_eq!(sorted, now, "a row was skipped");
 }

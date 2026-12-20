@@ -371,18 +371,30 @@ pub(crate) async fn select_in(inv: &Invocation<'_>, graph: &str, query: &str) ->
 /// Apply a SPARQL UPDATE to one named graph, through the narrow door, with the caller's
 /// capability. [`StoreClient`]'s writes come here with the graph they are scoped to.
 pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
-    // ★ The one choke point of every ledger write: a write that no projection maintainer covers
-    // clears the validity marker in the SAME update, switch on or off, so a process with the
-    // switch off cannot write past a backfilled marker. It adds no quad.
-    let cleared;
+    // ★ The one choke point of every ledger write (ledger #4995). With the switch ON, a write
+    // that names its items by IRI maintains their members in the SAME update, after its own
+    // operations ([`crate::order::maintenance`]); a write that names no item (a migration, a
+    // bulk sweep) clears the validity marker instead. With the switch OFF every write clears the
+    // marker, so a process with the switch off cannot write past a backfilled marker.
+    let extended;
     let update = match crate::order::live_ledger(graph) {
         Some(ledger) => {
-            cleared = format!(
-                "{} ;\n{}",
-                update.trim_end().trim_end_matches(';'),
+            let items = if crate::order::enabled() {
+                crate::order::named_items(update, ledger)
+            } else {
+                Vec::new()
+            };
+            let tail = if items.is_empty() {
                 crate::order::invalidation(graph, ledger)
-            );
-            cleared.as_str()
+            } else {
+                items
+                    .iter()
+                    .map(|id| crate::order::maintenance(graph, ledger, id))
+                    .collect::<Vec<_>>()
+                    .join(" ;\n")
+            };
+            extended = format!("{} ;\n{tail}", update.trim_end().trim_end_matches(';'));
+            extended.as_str()
         }
         None => update,
     };

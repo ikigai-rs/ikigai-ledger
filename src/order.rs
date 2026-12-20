@@ -39,6 +39,14 @@ pub const CHILD: &str = "https://ikigai-rs.dev/ns/ledger#orderChild";
 pub const MEMBER: &str = "https://ikigai-rs.dev/ns/ledger#orderMember";
 /// See [`CHILD`].
 pub const VALID: &str = "https://ikigai-rs.dev/ns/ledger#orderValid";
+/// An item's projection subject's predicate: one `"{leaf node IRI} {member}"` literal per set
+/// the item is in, so a writer finds the item's old members without reading first.
+pub const ORDER_AT: &str = "https://ikigai-rs.dev/ns/ledger#orderAt";
+
+const NS: &str = "https://ikigai-rs.dev/ns/ledger#";
+const DCT: &str = "http://purl.org/dc/terms/";
+/// Where each trie level ends in a key: the prefix lengths of the nodes on a key's path.
+const CUTS: [usize; 6] = [0, 4, 6, 8, 10, 12];
 
 const SEGMENTS: [usize; 4] = [4, 2, 2, 2];
 /// Key digits up to and including the minute: the leaf bucket.
@@ -96,6 +104,156 @@ pub fn node(ledger: &str, set: Set, prefix: &str) -> String {
         "urn:iki:ledger:{ledger}:order:set:{}:node:{prefix}",
         set.name()
     )
+}
+
+/// The projection subject of an item (`id` is the item IRI's last segment), under the ledger's
+/// `order:` names, which no item query sees.
+pub fn item_subject(ledger: &str, id: &str) -> String {
+    format!("urn:iki:ledger:{ledger}:order:item:{id}")
+}
+
+/// The ids of the ledger's items an update names by IRI (`<urn:iki:ledger:{ledger}:item:{id}>`,
+/// not a sub-resource such as `…:item:{id}:about`), each once.
+pub(crate) fn named_items(update: &str, ledger: &str) -> Vec<String> {
+    let head = format!("<urn:iki:ledger:{ledger}:item:");
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = update;
+    while let Some(at) = rest.find(&head) {
+        rest = &rest[at + head.len()..];
+        let end = rest.find(|c: char| c == '>' || c == ':' || c.is_whitespace() || c == '<');
+        if let Some(end) = end {
+            if rest[end..].starts_with('>') && end > 0 {
+                let id = &rest[..end];
+                if !out.iter().any(|known| known == id) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The SPARQL operations, appended to a writer's own update (so they run in its transaction,
+/// AFTER its changes), that move one item's members to the keys its state now gives (ledger
+/// #4995, decision C). No read before the write: each operation's WHERE finds what it needs in
+/// the graph as the writer's operations left it.
+///
+/// 1. Remove the item's old members (named by its projection subject's `orderAt`).
+/// 2. Prune the edges those members leave empty, leaf first, so the trie equals a backfill.
+/// 3. Remove the old `orderAt`.
+/// 4. Insert the new members, their trie edges (an edge that exists adds nothing) and
+///    `orderAt`, computed in the store from the item's number, status and times exactly as
+///    [`key`] computes them. An item with a malformed time or number gets no key.
+/// 5. Clear the marker when the item is live but got no key: the sets no longer hold every item.
+pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str) -> String {
+    let item = format!("urn:iki:ledger:{ledger}:item:{id}");
+    let subject = item_subject(ledger, id);
+    let g = |body: &str| format!("GRAPH <{graph}> {{ {body} }}");
+    let mut ops = Vec::new();
+    // 1. The old members.
+    ops.push(format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        g("?leaf <MEMBER> ?rest"),
+        g("<SUBJECT> <ORDER_AT> ?at . BIND(IRI(STRBEFORE(?at, \" \")) AS ?leaf) BIND(STRAFTER(?at, \" \") AS ?rest)")
+    ));
+    // 2. Empty edges on the old paths, deepest first.
+    for level in (1..CUTS.len()).rev() {
+        let (from, to) = (CUTS[level - 1], CUTS[level]);
+        ops.push(format!(
+            "DELETE {{ {} }} WHERE {{ {} }}",
+            g("?parent <CHILD> ?seg"),
+            g(&format!(
+                "<SUBJECT> <ORDER_AT> ?at . \
+                 BIND(STRBEFORE(?at, \" \") AS ?leafIri) \
+                 BIND(CONCAT(STRBEFORE(?leafIri, \":node:\"), \":node:\") AS ?base) \
+                 BIND(STRAFTER(?leafIri, \":node:\") AS ?p) \
+                 BIND(IRI(CONCAT(?base, SUBSTR(?p, 1, {from}))) AS ?parent) \
+                 BIND(IRI(CONCAT(?base, SUBSTR(?p, 1, {to}))) AS ?child) \
+                 BIND(SUBSTR(?p, {}, {}) AS ?seg) \
+                 ?parent <CHILD> ?seg . \
+                 FILTER NOT EXISTS {{ ?child <CHILD> ?anyChild }} \
+                 FILTER NOT EXISTS {{ ?child <MEMBER> ?anyMember }}",
+                from + 1,
+                to - from
+            ))
+        ));
+    }
+    // 3. The old orderAt.
+    ops.push(format!(
+        "DELETE WHERE {{ {} }}",
+        g("<SUBJECT> <ORDER_AT> ?at")
+    ));
+    // 4. The new members, from the state the writer left.
+    let canon = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?Z$";
+    let invert = |var: &str, len: usize| {
+        let digits: Vec<String> = (1..=len)
+            .map(|i| {
+                format!(
+                    "SUBSTR(\"9876543210\", <http://www.w3.org/2001/XMLSchema#integer>(SUBSTR({var}, {i}, 1)) + 1, 1)"
+                )
+            })
+            .collect();
+        format!("CONCAT({})", digits.join(", "))
+    };
+    let mut edges = String::new();
+    for level in 1..CUTS.len() {
+        edges.push_str(&format!("?n{} <CHILD> ?s{level} . ", level - 1));
+    }
+    let mut binds = String::new();
+    for level in 1..CUTS.len() {
+        let (from, to) = (CUTS[level - 1], CUTS[level]);
+        binds.push_str(&format!(
+            "BIND(IRI(CONCAT(?base, SUBSTR(?key, 1, {from}))) AS ?n{}) BIND(SUBSTR(?key, {}, {}) AS ?s{level}) ",
+            level - 1,
+            from + 1,
+            to - from
+        ));
+    }
+    ops.push(format!(
+        "INSERT {{ {} }} WHERE {{ {} }}",
+        g(&format!(
+            "{edges}?leaf <MEMBER> ?rest . <SUBJECT> <ORDER_AT> ?at ."
+        )),
+        g(&format!(
+            "<ITEM> a <{NS}Item> ; <{NS}number> ?number ; <{NS}status> ?status ; \
+             <{DCT}created> ?created ; <{DCT}modified> ?modified . \
+             VALUES ?set {{ \"all-modified\" \"open-modified\" \"all-created\" \"open-created\" }} \
+             FILTER(STRSTARTS(?set, \"all-\") || ?status = <{NS}open>) \
+             BIND(STR(IF(STRENDS(?set, \"-modified\"), ?modified, ?created)) AS ?t) \
+             FILTER(REGEX(?t, \"{canon}\")) \
+             BIND(CONCAT(REPLACE(SUBSTR(?t, 1, 19), \"[^0-9]\", \"\"), \
+                         SUBSTR(CONCAT(REPLACE(SUBSTR(?t, 21), \"Z\", \"\"), \"000\"), 1, 3)) AS ?d) \
+             BIND(STR(?number) AS ?ns) \
+             FILTER(REGEX(?ns, \"^[0-9]{{1,18}}$\")) \
+             BIND(SUBSTR(CONCAT(\"000000000000000000\", ?ns), STRLEN(?ns) + 1) AS ?num) \
+             BIND(IF(STRENDS(?set, \"-modified\"), {}, ?d) AS ?time) \
+             BIND(CONCAT(?time, {}, \"|\", STR(<ITEM>)) AS ?key) \
+             BIND(CONCAT(\"urn:iki:ledger:{ledger}:order:set:\", ?set, \":node:\") AS ?base) \
+             {binds}\
+             BIND(IRI(CONCAT(?base, SUBSTR(?key, 1, {LEAF}))) AS ?leaf) \
+             BIND(SUBSTR(?key, {}) AS ?rest) \
+             BIND(CONCAT(STR(?leaf), \" \", ?rest) AS ?at)",
+            invert("?d", 17),
+            invert("?num", 18),
+            LEAF + 1
+        ))
+    ));
+    // 5. A live item without a key: the sets are no longer whole.
+    ops.push(format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        g(&format!("<{}> <{VALID}> ?valid", marker(ledger))),
+        g(&format!(
+            "<{}> <{VALID}> ?valid . <ITEM> a <{NS}Item> . \
+             FILTER NOT EXISTS {{ <SUBJECT> <ORDER_AT> ?anyAt }}",
+            marker(ledger)
+        ))
+    ));
+    ops.join(" ;\n")
+        .replace("<SUBJECT>", &format!("<{subject}>"))
+        .replace("<ITEM>", &format!("<{item}>"))
+        .replace("<MEMBER>", &format!("<{MEMBER}>"))
+        .replace("<CHILD>", &format!("<{CHILD}>"))
+        .replace("<ORDER_AT>", &format!("<{ORDER_AT}>"))
 }
 
 /// The clause a writer appends to its update so the marker goes in the same transaction.
