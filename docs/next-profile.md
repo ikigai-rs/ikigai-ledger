@@ -405,17 +405,19 @@ item.
   face. At 20,000 open items, a filter admitting 200 items goes from 1.0 s to 0.14 s (plain)
   and from 2.5 s to 0.17 s (JSON).
 - **The cutoff.** The narrowed read names every admitted item in `VALUES` lists, so its cost
-  grows with the number admitted, not with the ledger. It stopped being faster between 1,000
-  and 2,000 admitted items at both 5,000 and 20,000 open items. A filtered `next` therefore
-  counts the admitted set first: at **1,000 admitted items or fewer** it takes the narrowed
-  reads, and above that the whole-ledger read, exactly as 0.27.8 does
-  (`select::NARROW_MAX_ADMITTED`, an absolute count and not a fraction of the open items,
-  because the crossover did not move with the open count). The answer is the same bytes on
-  either read, and the rule that a filtered call does not refuse a cycle outside what its
-  admitted items reach holds on both.
-- **No case is slower than before beyond noise.** The one case taken narrowed that is not
-  faster is 5,000 open with 1,000 admitted, plain face: 599 ms against 567 ms (+6%). The JSON
-  face of the same case is 2x faster.
+  grows with the number admitted, not with the ledger. At 5,000 open items it was faster at 500
+  admitted and slower on the plain face at 1,000 (599 ms against 567 ms); at 20,000 open it was
+  faster at 200 and at 1,000 admitted and slower at 2,000. A filtered `next` therefore counts
+  the admitted set first: at **500 admitted items or fewer** it takes the narrowed reads, and
+  above that the whole-ledger read, exactly as 0.27.8 does (`select::NARROW_MAX_ADMITTED`, an
+  absolute count). 500 is the largest count every measured row supports; the fixed-count rows
+  that would place each crossover within 250 items are listed under "Not done" below. The
+  answer is the same bytes on either read, and the rule that a filtered call does not refuse a
+  cycle outside what its admitted items reach holds on both.
+- **What is and is not faster.** Every measured filter at or under 500 admitted items is
+  faster than the whole-ledger read, by 3x to 30x. Above 500 a filtered call takes the
+  0.27.8 read, so it costs what 0.27.8 did within noise; that is the claim, not "never
+  slower", because the before and after passes below were not run at every size.
 - **Warm calls and answers are unchanged.** Warm calls are the same within 0.1 ms. Every
   answer has the same byte count on both reads (the profile asserts it).
 
@@ -456,6 +458,10 @@ of the open items.
 | 20000 open, 1 closed per open | 20% (4,000) | json | 2,703.3 | 5,147.3 | whole | 2,703.3 | 1.00 | 0.8 | 0.8 | 3324141 |
 | 20000 open, 1 closed per open | 33% (6,667) | plain | 3,286.7 | 7,879.4 | whole | 3,286.7 | 1.00 | 0.2 | 0.2 | 658161 |
 | 20000 open, 1 closed per open | 33% (6,667) | json | 2,796.5 | 8,826.9 | whole | 2,796.5 | 1.00 | 1.4 | 1.4 | 5487732 |
+
+This table was measured under the earlier cutoff of 1,000; under the shipped cutoff of 500,
+the two "20% (1,000)" rows at 5,000 open and the "5% (1,000)" rows at 20,000 open take the
+whole-ledger read, so their "after" is their "before".
 
 Where "Read taken" is `whole`, "after" is the "before" value: that call takes the same read
 as 0.27.8 and was not timed a second time.

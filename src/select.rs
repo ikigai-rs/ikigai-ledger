@@ -820,13 +820,20 @@ fn blocks_scope_of(
     scope
 }
 
-/// The most admitted items a filtered `next` reads by name. An absolute count, not a fraction
-/// of the open items: the narrowed read stopped being faster between 1,000 and 2,000 admitted
-/// items at both 5,000 and 20,000 open items (`docs/next-profile.md`, "The cutoff"), because
-/// its cost grows with the admitted items it names, not with the ledger. Above it, the
-/// whole-ledger read is cheaper than listing them in `VALUES` lists, and the answer is the
-/// same either way.
-const NARROW_MAX_ADMITTED: usize = 1000;
+/// The most admitted items a filtered `next` reads by name: an absolute count, because the
+/// narrowed read's cost grows with the admitted items it names in `VALUES` lists, and the
+/// whole-ledger read's with the ledger. Above it, a filtered `next` takes the whole-ledger read
+/// (0.27.8's), and the answer is the same either way.
+///
+/// ★ Why 500 (`docs/next-profile.md`, "The cutoff", rows "5000 open, 1 closed per open" and
+/// "20000 open, 1 closed per open"): at 5,000 open, 500 admitted (`10%`) is faster narrowed on
+/// both faces (plain 70.3 ms against 217.7 ms whole, JSON 76.5 against 453.7), and 1,000 admitted
+/// (`20%`) is SLOWER on the plain face (599.0 against 566.6). At 20,000 open, 200 admitted
+/// (`1%`) and 1,000 admitted (`5%`) are both faster narrowed, so 500, between them, is too. The
+/// fixed-count rows (500, 750, 1,000, 1,500, 2,000 admitted) that would place the crossover
+/// within 250 items at each size were not measured in rework 4: see "Not done" there. Until
+/// they are, 500 is the largest count every measured row supports.
+const NARROW_MAX_ADMITTED: usize = 500;
 
 /// Whether a filter admitting `admitted` items gets the narrowed reads (`true`) or the
 /// whole-ledger read (`false`) under a cutoff of `cutoff` admitted items.
