@@ -391,3 +391,372 @@ Two more changes were measured and dropped:
   starts from the open items and probes each predicate once per item, so a sparse
   predicate got slower: `about` went from 0.3 ms to 298 ms, and `blocks` from 16 ms to
   316 ms. Whether it pays depends on how dense a predicate is, so it is not a narrow fix.
+
+## Narrowed `next` (ledger #5111)
+
+A narrowed `next` (`kind=`, `labels=`, …) reads the admitted items, their open blockers, and
+whether each item upstream or downstream of an admitted one is open, rather than every open
+item.
+
+### In plain words
+
+- **A filter that admits few items is much faster than 0.27.8.** On the operator's queue
+  shape, `kind=` the rare kind went from 181.7 ms to 6.0 ms on the plain face (30x) and from
+  768.4 ms to 5.8 ms on the JSON face (132x). At 20,000 open items, a filter that admits 200
+  items went from 1.7 s to 0.20 s on the plain face and from 3.9 s to 0.25 s on the JSON face.
+  These are 0.27.8 at the merge base (B) against this branch (A), in the same pass.
+- **The cutoff.** The narrowed read names every admitted item in `VALUES` lists, so its own
+  cost grows with the number of items admitted. The fixed-count filters (`labels=n500` to
+  `n2000`) show where it stops paying. On the plain face the crossover is between 750 and
+  1,000 admitted at 5,000 open (one and four closed per open), and at or above 1,000 at
+  20,000 open. At 1,000 admitted, plain, narrowed (N) against 0.27.8 (B): +79.3 ms (+8%) at
+  5,000 × 1, +7.2 ms (+0.3%) at 5,000 × 4, −33.1 ms (−0.7%) at 20,000 × 1 (−1,060.6 ms,
+  −21%, on the 5% row, which also admits 1,000) and −458.6 ms (−3.3%) at 20,000 × 4. On the
+  JSON face the crossover is between 1,000 and 1,500 admitted, in every shape where 1,500
+  was timed. At 20,000 open with four closed per open the 1,500 and 2,000 narrowed reads
+  were not timed ("Not done"), so that shape does not place its crossover.
+  The crossover moves little with the size of the ledger, and upward. So an absolute count
+  below the smallest measured crossover is safe at every measured size, and a fraction of
+  the open items would have to differ by size (about 18% at 5,000 open, about 5% at 20,000).
+  The cutoff is therefore an absolute count: a filtered `next` that admits **500 items or
+  fewer** takes the narrowed reads, and above that it takes the whole-ledger read
+  (`select::NARROW_MAX_ADMITTED`). 500 and 750 were both faster narrowed
+  on both faces at every measured size. The cutoff stays at 500 because the rule for this
+  rework allowed raising it only if 1,000 were faster at every size, and it was not.
+- **The plain face reloads above 500 ranked items, in every read.** The profile calls with
+  `limit=0`, so the plain face runs `select::complete`. Above `COMPLETE_BY_PAGE = 500` ranked
+  items, `model::complete` (`src/model.rs:2610`, `:2635`) reloads every open item with
+  `fill_by_scan`, at a cost linear in the whole graph. The merge base has the same code. That
+  is why the plain B column jumps from 500 to 750 admitted while the JSON B column stays flat
+  (20,000 × 1: plain 1,710.6 → 4,950.5, JSON 3,831.2 → 3,861.0), and why N plain is 3.7 to 22
+  times N JSON at 750. The reload costs about (B at 750 minus B at 500, plain) 558 ms at
+  5,000 × 1, 1,754 ms at 5,000 × 4, 3,240 ms at 20,000 × 1 and 10,846 ms at 20,000 × 4. N plain
+  at 750 is 804, 2,119, 3,848 and 11,857 ms in those four shapes, against N JSON's 217, 252,
+  403 and 537 ms. B, A and N pay it alike above 500 ranked items, so N − B still compares the
+  reads, but a plain N time above 500 is mostly the reload, and the cost of the narrowed read
+  itself is better read from the JSON face. The default `limit=3` never reaches it.
+- **Above the cutoff,** a filtered `next` costs what 0.27.8 did. A ÷ B was between
+  0.97 and 1.02 for every measured filter above 500 admitted items. The
+  noise between two passes run in opposite orders was up to 5.5% for a cell over
+  100 ms (see "Noise between passes").
+- **Warm calls and answers are unchanged.** Warm calls are within 0.2 ms of 0.27.8's. Every
+  answer has the same byte count on every read, B, A and N; the profile asserts it for A and N
+  on one store, and the table shows B's.
+
+### The cutoff
+
+B is timed in its own build, on its own store. A and N share one store and one process
+(A first, then N with the cutoff forced); every store is filled the same way:
+
+- **B** is 0.27.8: the merge base `7fa1c5d`, with only `tests/next_profile.rs` copied in.
+- **A** is this branch, with the cutoff it ships (500).
+- **N** is this branch with the narrowed read forced
+  (`select::test_hooks::set_cutoff_for_tests`, under the `test-hooks` feature). It is timed
+  only for filters that admit at most 2,000 items.
+
+"Read A takes" is what the cutoff picks. All times are in milliseconds. Cold is the median of
+three calls, each after a write. Warm is one call repeated. Every call uses `limit=0`.
+`labels=s0` admits one item. `n500` to `n2000` admit that many items. `s1`, `s5`, `s10`,
+`s20` and `gpu` admit 1%, 5%, 10%, 20% and a third of the open items.
+
+| Shape | Filter (admitted) | Face | Cold B | Cold N | Read A takes | Cold A | A ÷ B | Warm B | Warm A | Answer bytes |
+|---|---|---|---:|---:|---|---:|---:|---:|---:|---:|
+| operator: 537 open, ~12,900 closed | kind=Rare | plain | 181.7 | 5.6 | narrowed | 6.0 | 0.03 | 0.1 | 0.0 | 116 |
+| operator: 537 open, ~12,900 closed | kind=Rare | json | 768.4 | 5.6 | narrowed | 5.8 | 0.01 | 0.1 | 0.0 | 180 |
+| 20000 open, 1 closed per open | one item (1) | plain | 1,656.8 | 161.8 | narrowed | 162.4 | 0.10 | 0.1 | 0.1 | 116 |
+| 20000 open, 1 closed per open | one item (1) | json | 3,790.6 | 161.3 | narrowed | 163.5 | 0.04 | 0.1 | 0.1 | 180 |
+| 20000 open, 1 closed per open | 500 items (500) | plain | 1,710.6 | 302.5 | narrowed | 300.3 | 0.18 | 0.1 | 0.1 | 49382 |
+| 20000 open, 1 closed per open | 500 items (500) | json | 3,831.2 | 328.7 | narrowed | 332.7 | 0.09 | 0.2 | 0.2 | 438529 |
+| 20000 open, 1 closed per open | 750 items (750) | plain | 4,950.5 | 3,847.7 | whole | 4,855.8 | 0.98 | 0.1 | 0.1 | 79959 |
+| 20000 open, 1 closed per open | 750 items (750) | json | 3,861.0 | 403.2 | whole | 3,843.7 | 1.00 | 0.3 | 0.3 | 630283 |
+| 20000 open, 1 closed per open | 1000 items (1000) | plain | 4,927.4 | 4,894.3 | whole | 4,914.6 | 1.00 | 0.1 | 0.2 | 97310 |
+| 20000 open, 1 closed per open | 1000 items (1000) | json | 3,874.2 | 1,499.5 | whole | 3,933.0 | 1.02 | 0.4 | 0.4 | 873539 |
+| 20000 open, 1 closed per open | 1500 items (1500) | plain | 4,956.7 | 7,130.9 | whole | 4,887.8 | 0.99 | 0.1 | 0.1 | 156901 |
+| 20000 open, 1 closed per open | 1500 items (1500) | json | 3,971.4 | 5,427.9 | whole | 3,932.5 | 0.99 | 0.5 | 0.5 | 1252705 |
+| 20000 open, 1 closed per open | 2000 items (2000) | plain | 5,026.8 | 7,117.0 | whole | 4,917.2 | 0.98 | 0.2 | 0.2 | 209080 |
+| 20000 open, 1 closed per open | 2000 items (2000) | json | 4,020.0 | 6,033.6 | whole | 3,939.4 | 0.98 | 0.6 | 0.6 | 1682858 |
+| 20000 open, 1 closed per open | 1% (200) | plain | 1,668.0 | 197.3 | narrowed | 199.4 | 0.12 | 0.1 | 0.1 | 5830 |
+| 20000 open, 1 closed per open | 1% (200) | json | 3,857.1 | 250.7 | narrowed | 250.3 | 0.06 | 0.1 | 0.1 | 187119 |
+| 20000 open, 1 closed per open | 5% (1000) | plain | 5,008.5 | 3,947.9 | whole | 4,911.5 | 0.98 | 0.1 | 0.1 | 94984 |
+| 20000 open, 1 closed per open | 5% (1000) | json | 3,956.1 | 475.9 | whole | 3,871.9 | 0.98 | 0.4 | 0.4 | 846514 |
+| 20000 open, 1 closed per open | 10% (2000) | plain | 5,069.4 | 7,057.3 | whole | 4,962.4 | 0.98 | 0.2 | 0.2 | 208054 |
+| 20000 open, 1 closed per open | 10% (2000) | json | 3,998.2 | 5,905.4 | whole | 3,902.8 | 0.98 | 0.6 | 0.6 | 1659308 |
+| 20000 open, 1 closed per open | 20% (4000) | plain | 5,119.5 | — | whole | 4,958.6 | 0.97 | 0.2 | 0.2 | 410243 |
+| 20000 open, 1 closed per open | 20% (4000) | json | 4,203.8 | — | whole | 4,138.4 | 0.98 | 1.2 | 1.1 | 3327591 |
+| 20000 open, 1 closed per open | 33% (6666) | plain | 5,083.0 | — | whole | 5,050.6 | 0.99 | 0.4 | 0.4 | 665644 |
+| 20000 open, 1 closed per open | 33% (6666) | json | 4,372.9 | — | whole | 4,373.5 | 1.00 | 2.0 | 1.9 | 5502659 |
+| 20000 open, 4 closed per open | one item (1) | plain | 2,875.8 | 247.7 | narrowed | 251.8 | 0.09 | 0.1 | 0.1 | 116 |
+| 20000 open, 4 closed per open | one item (1) | json | 11,995.4 | 251.3 | narrowed | 249.5 | 0.02 | 0.1 | 0.1 | 180 |
+| 20000 open, 4 closed per open | 500 items (500) | plain | 2,946.5 | 410.0 | narrowed | 411.3 | 0.14 | 0.1 | 0.1 | 49380 |
+| 20000 open, 4 closed per open | 500 items (500) | json | 12,081.2 | 451.7 | narrowed | 458.8 | 0.04 | 0.2 | 0.2 | 438523 |
+| 20000 open, 4 closed per open | 750 items (750) | plain | 13,792.8 | 11,857.3 | whole | 13,695.8 | 0.99 | 0.1 | 0.1 | 79959 |
+| 20000 open, 4 closed per open | 750 items (750) | json | 12,046.2 | 537.0 | whole | 11,968.9 | 0.99 | 0.3 | 0.3 | 630283 |
+| 20000 open, 4 closed per open | 1000 items (1000) | plain | 13,863.3 | 13,404.7 | whole | 13,706.9 | 0.99 | 0.1 | 0.1 | 97310 |
+| 20000 open, 4 closed per open | 1000 items (1000) | json | 12,130.3 | 2,061.3 | whole | 11,989.7 | 0.99 | 0.4 | 0.4 | 873539 |
+| 20000 open, 4 closed per open | 1500 items (1500) | plain | 14,013.0 | — | whole | 13,820.1 | 0.99 | 0.1 | 0.1 | 156901 |
+| 20000 open, 4 closed per open | 1500 items (1500) | json | 12,077.2 | — | whole | not done | — | 0.5 | — | 1252705 |
+| 20000 open, 4 closed per open | 2000 items (2000) | plain | 13,920.1 | — | whole | not done | — | 0.2 | — | 209080 |
+| 20000 open, 4 closed per open | 2000 items (2000) | json | 12,253.8 | — | whole | not done | — | 0.6 | — | 1682858 |
+| 20000 open, 4 closed per open | 1% (200) | plain | 2,868.6 | — | narrowed | not done | — | 0.1 | — | 5832 |
+| 20000 open, 4 closed per open | 1% (200) | json | 11,977.5 | — | narrowed | not done | — | 0.1 | — | 187126 |
+| 20000 open, 4 closed per open | 5% (1000) | plain | 13,983.7 | — | whole | not done | — | 0.1 | — | 94985 |
+| 20000 open, 4 closed per open | 5% (1000) | json | 12,149.5 | — | whole | not done | — | 0.4 | — | 846518 |
+| 20000 open, 4 closed per open | 10% (2000) | plain | 13,864.3 | — | whole | not done | — | 0.2 | — | 208055 |
+| 20000 open, 4 closed per open | 10% (2000) | json | 12,146.6 | — | whole | not done | — | 0.6 | — | 1659312 |
+| 20000 open, 4 closed per open | 20% (4000) | plain | 13,905.9 | — | whole | not done | — | 0.3 | — | 410244 |
+| 20000 open, 4 closed per open | 20% (4000) | json | 12,377.7 | — | whole | not done | — | 1.1 | — | 3327595 |
+| 20000 open, 4 closed per open | 33% (6666) | plain | 14,062.2 | — | whole | not done | — | 0.4 | — | 665643 |
+| 20000 open, 4 closed per open | 33% (6666) | json | 12,665.6 | — | whole | not done | — | 1.9 | — | 5502656 |
+| 5000 open, 1 closed per open | one item (1) | plain | 343.6 | 29.6 | narrowed | 24.7 | 0.07 | 0.1 | 0.0 | 116 |
+| 5000 open, 1 closed per open | one item (1) | json | 731.0 | 29.0 | narrowed | 25.5 | 0.03 | 0.1 | 0.0 | 180 |
+| 5000 open, 1 closed per open | 500 items (500) | plain | 400.6 | 137.8 | narrowed | 136.8 | 0.34 | 0.1 | 0.1 | 54333 |
+| 5000 open, 1 closed per open | 500 items (500) | json | 779.5 | 148.5 | narrowed | 140.1 | 0.18 | 0.2 | 0.2 | 424081 |
+| 5000 open, 1 closed per open | 750 items (750) | plain | 958.9 | 804.0 | whole | 937.2 | 0.98 | 0.1 | 0.1 | 81810 |
+| 5000 open, 1 closed per open | 750 items (750) | json | 786.3 | 216.8 | whole | 792.4 | 1.01 | 0.3 | 0.3 | 632957 |
+| 5000 open, 1 closed per open | 1000 items (1000) | plain | 964.6 | 1,043.9 | whole | 956.9 | 0.99 | 0.1 | 0.1 | 104724 |
+| 5000 open, 1 closed per open | 1000 items (1000) | json | 808.5 | 465.8 | whole | 803.8 | 0.99 | 0.3 | 0.3 | 834198 |
+| 5000 open, 1 closed per open | 1500 items (1500) | plain | 965.4 | 1,616.0 | whole | 960.7 | 1.00 | 0.1 | 0.1 | 158280 |
+| 5000 open, 1 closed per open | 1500 items (1500) | json | 827.2 | 1,480.0 | whole | 821.0 | 0.99 | 0.5 | 0.5 | 1253763 |
+| 5000 open, 1 closed per open | 2000 items (2000) | plain | 978.2 | 1,670.5 | whole | 984.4 | 1.01 | 0.1 | 0.1 | 208778 |
+| 5000 open, 1 closed per open | 2000 items (2000) | json | 864.7 | 1,696.8 | whole | 871.2 | 1.01 | 0.6 | 0.6 | 1669287 |
+| 5000 open, 1 closed per open | 1% (50) | plain | 345.8 | 38.5 | narrowed | 36.7 | 0.11 | 0.1 | 0.1 | 1459 |
+| 5000 open, 1 closed per open | 1% (50) | json | 741.8 | 56.8 | narrowed | 55.5 | 0.07 | 0.1 | 0.1 | 46810 |
+| 5000 open, 1 closed per open | 5% (250) | plain | 380.3 | 83.8 | narrowed | 93.6 | 0.25 | 0.1 | 0.1 | 23541 |
+| 5000 open, 1 closed per open | 5% (250) | json | 753.8 | 101.9 | narrowed | 103.2 | 0.14 | 0.1 | 0.1 | 211136 |
+| 5000 open, 1 closed per open | 10% (500) | plain | 401.6 | 130.0 | narrowed | 138.7 | 0.35 | 0.1 | 0.1 | 51528 |
+| 5000 open, 1 closed per open | 10% (500) | json | 770.4 | 149.9 | narrowed | 148.0 | 0.19 | 0.2 | 0.2 | 413685 |
+| 5000 open, 1 closed per open | 20% (1000) | plain | 963.7 | 1,051.2 | whole | 960.3 | 1.00 | 0.1 | 0.1 | 103421 |
+| 5000 open, 1 closed per open | 20% (1000) | json | 812.3 | 461.8 | whole | 817.9 | 1.01 | 0.3 | 0.3 | 833193 |
+| 5000 open, 1 closed per open | 33% (1666) | plain | 972.4 | 1,532.4 | whole | 980.1 | 1.01 | 0.1 | 0.1 | 174637 |
+| 5000 open, 1 closed per open | 33% (1666) | json | 852.2 | 1,439.4 | whole | 847.0 | 0.99 | 0.5 | 0.5 | 1391285 |
+| 5000 open, 4 closed per open | one item (1) | plain | 602.6 | 38.7 | narrowed | 39.5 | 0.07 | 0.1 | 0.0 | 116 |
+| 5000 open, 4 closed per open | one item (1) | json | 2,028.7 | 39.0 | narrowed | 37.3 | 0.02 | 0.1 | 0.0 | 180 |
+| 5000 open, 4 closed per open | 500 items (500) | plain | 661.9 | 172.3 | narrowed | 166.0 | 0.25 | 0.1 | 0.1 | 55183 |
+| 5000 open, 4 closed per open | 500 items (500) | json | 2,111.6 | 186.5 | narrowed | 192.1 | 0.09 | 0.2 | 0.2 | 426181 |
+| 5000 open, 4 closed per open | 750 items (750) | plain | 2,415.6 | 2,119.1 | whole | 2,396.3 | 0.99 | 0.1 | 0.1 | 83085 |
+| 5000 open, 4 closed per open | 750 items (750) | json | 2,150.9 | 252.2 | whole | 2,085.6 | 0.97 | 0.3 | 0.3 | 636047 |
+| 5000 open, 4 closed per open | 1000 items (1000) | plain | 2,404.2 | 2,411.4 | whole | 2,377.6 | 0.99 | 0.1 | 0.1 | 106424 |
+| 5000 open, 4 closed per open | 1000 items (1000) | json | 2,125.6 | 592.5 | whole | 2,097.8 | 0.99 | 0.3 | 0.3 | 838298 |
+| 5000 open, 4 closed per open | 1500 items (1500) | plain | 2,419.5 | 3,051.9 | whole | 2,389.7 | 0.99 | 0.1 | 0.1 | 160831 |
+| 5000 open, 4 closed per open | 1500 items (1500) | json | 2,158.8 | 2,739.8 | whole | 2,197.2 | 1.02 | 0.5 | 0.5 | 1259916 |
+| 5000 open, 4 closed per open | 2000 items (2000) | plain | 2,413.0 | 3,136.2 | whole | 2,421.7 | 1.00 | 0.2 | 0.2 | 212179 |
+| 5000 open, 4 closed per open | 2000 items (2000) | json | 2,204.3 | 3,271.3 | whole | 2,166.4 | 0.98 | 0.6 | 0.6 | 1677530 |
+| 5000 open, 4 closed per open | 1% (50) | plain | 600.9 | 54.5 | narrowed | 53.1 | 0.09 | 0.1 | 0.1 | 1507 |
+| 5000 open, 4 closed per open | 1% (50) | json | 2,043.4 | 70.1 | narrowed | 68.6 | 0.03 | 0.1 | 0.1 | 47003 |
+| 5000 open, 4 closed per open | 5% (250) | plain | 636.1 | 112.0 | narrowed | 117.8 | 0.19 | 0.1 | 0.1 | 23940 |
+| 5000 open, 4 closed per open | 5% (250) | json | 2,037.8 | 121.2 | narrowed | 123.0 | 0.06 | 0.1 | 0.1 | 212132 |
+| 5000 open, 4 closed per open | 10% (500) | plain | 663.5 | 172.1 | narrowed | 172.3 | 0.26 | 0.1 | 0.1 | 52377 |
+| 5000 open, 4 closed per open | 10% (500) | json | 2,109.9 | 181.4 | narrowed | 193.8 | 0.09 | 0.2 | 0.2 | 415681 |
+| 5000 open, 4 closed per open | 20% (1000) | plain | 2,398.3 | 2,406.4 | whole | 2,385.1 | 0.99 | 0.1 | 0.1 | 105120 |
+| 5000 open, 4 closed per open | 20% (1000) | json | 2,127.4 | 594.5 | whole | 2,133.8 | 1.00 | 0.3 | 0.3 | 837289 |
+| 5000 open, 4 closed per open | 33% (1666) | plain | 2,408.7 | 2,978.3 | whole | 2,418.1 | 1.00 | 0.1 | 0.1 | 177470 |
+| 5000 open, 4 closed per open | 33% (1666) | json | 2,176.1 | 2,797.8 | whole | 2,146.7 | 0.99 | 0.5 | 0.5 | 1398123 |
+
+### The same count under two filters
+
+At 20,000 × 1, `n1000` and `5%` both admit 1,000 items, and the table's N rows disagree: N JSON
+is 1,499.5 against 475.9 ms, and N plain 4,894.3 against 3,947.9 ms. This disagreement is not
+explained, and it is open. It does not touch the cutoff: both rows admit more than 500 items
+and take the whole read.
+
+One property of the fixture could be involved, and it is a confound whatever the cause.
+`pct` (`tests/next_profile.rs:106`) is linear in `k` mod 100, and the `n{count}` labels pick
+items by a stride from an offset of the open items' index, while the `s{share}` labels pick
+`k` mod `every`. So the share of each label's admitted items that carry a `blocks` edge
+(`pct(k, 5, 5)`) differs from the shape's 5% of all items. At 5,000 open (one and four closed
+per open): `n500` 10%, `n750` 6%, `n1000` 5%, `n1500` 5%, `n2000` 6%, `s1`, `s5` and `s10`
+0%, `s20` 5%. At 20,000 open: `n500` 20%, `n750` 6%, `n1000` 20%, `n1500` 5%, `n2000` 10%,
+`s1`, `s5` and `s10` 0%, `s20` 5%. The narrowed read reads each admitted item's blockers and
+what it unblocks, so an admitted set with more `blocks` edges plausibly reads more.
+
+The fixture was not changed, because that would mean re-timing every row it touches. At
+5,000 open the rows that place the crossover (`n750` and `n1000`) are near the shape's 5%, so
+the confound does not touch the smallest crossover, and the 20% row there (5% edges, 1,000
+admitted, plain +9%) agrees with `n1000`'s +8%. Only the 20,000-open `n1000` row (20% edges)
+is affected, and its bias is toward a lower crossover, so 500 stays safe. The cutoff does not
+rest on this: at 500 admitted every filter timed, `n{count}` or share, was faster narrowed.
+
+### Noise between passes
+
+The operator shape, 5,000 × 1 and 20,000 × 1 were timed twice. The first pass ran B, then A
+(with N). The second ran A (with N), then B. The noise for each shape is the largest relative
+difference between the two passes for the same cell (shape, filter, face and read):
+
+| Shape | Largest difference, any cell | Largest difference, cells over 100 ms |
+|---|---|---|
+| operator: 537 open, ~12,900 closed | 3.6% (kind=Rare, json, A: 5.8 and 5.6) | 1.3% (kind=Rare, plain, B: 181.7 and 179.3) |
+| 20000 open, 1 closed per open | 3.7% (one item (1), json, A: 163.5 and 157.6) | 3.7% (one item (1), json, A: 163.5 and 157.6) |
+| 5000 open, 1 closed per open | 36.8% (one item (1), json, N: 29.0 and 21.2) | 5.5% (500 items (500), json, N: 148.5 and 156.7) |
+
+Cells under 100 ms move by more in relative terms, because a few milliseconds of scheduling
+are a large share of them. Their absolute differences are under 13 ms.
+
+### How it was measured
+
+- **Machine:** x86-64 Intel i7-11800H (8 cores, 16 threads), 62 GiB of memory, Linux 7.2,
+  Rust 1.100.1, release profile (`cargo test --release`), ikigai-core 0.5.18,
+  ikigai-store 0.7.3, oxigraph 0.5.14. Both builds resolved the same `Cargo.lock`. One run at
+  a time, on a machine with no other load.
+- **B** was built from the merge base `7fa1c5d`, extracted with `git archive`, with this
+  branch's `tests/next_profile.rs` copied in and nothing else. That commit has no
+  `test-hooks` feature, so the file times only the read it ships.
+- **A and N** were built from this branch: the file runs with `test-hooks` on, through the
+  crate's self dev-dependency.
+- **Order:** the first pass ran B then A for each shape, the second (three shapes) ran A
+  then B.
+- Every "before" here is the merge base, built and timed as above.
+
+```sh
+# B (in an extracted copy of 7fa1c5d with tests/next_profile.rs copied in) and A, each:
+NEXT_PROFILE_ONLY_OPERATOR=1 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+NEXT_PROFILE_SIZES=5000 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+NEXT_PROFILE_SIZES=20000 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+NEXT_PROFILE_SIZES=5000 NEXT_PROFILE_CLOSED=4 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+NEXT_PROFILE_SIZES=20000 NEXT_PROFILE_CLOSED=4 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+# The second pass runs the same commands in the other order: this branch (A and N) first,
+# then the merge base (B), for the operator shape, 5,000 x 1 and 20,000 x 1.
+```
+
+### Not done
+
+Each line is a shape (open items × closed per open), filter, face and read that was not timed in this run's two-hour budget; the next run should time them with the commands above.
+
+- 20,000 x 4, 1500 items, plain, N
+- 20,000 x 4, 1500 items, json, A
+- 20,000 x 4, 1500 items, json, N
+- 20,000 x 4, 2000 items, plain, A
+- 20,000 x 4, 2000 items, plain, N
+- 20,000 x 4, 2000 items, json, A
+- 20,000 x 4, 2000 items, json, N
+- 20,000 x 4, 1%, plain, A
+- 20,000 x 4, 1%, plain, N
+- 20,000 x 4, 1%, json, A
+- 20,000 x 4, 1%, json, N
+- 20,000 x 4, 5%, plain, A
+- 20,000 x 4, 5%, plain, N
+- 20,000 x 4, 5%, json, A
+- 20,000 x 4, 5%, json, N
+- 20,000 x 4, 10%, plain, A
+- 20,000 x 4, 10%, plain, N
+- 20,000 x 4, 10%, json, A
+- 20,000 x 4, 10%, json, N
+- 20,000 x 4, 20%, plain, A
+- 20,000 x 4, 20%, json, A
+- 20,000 x 4, 33%, plain, A
+- 20,000 x 4, 33%, json, A
+- 50,000 x 1, one item, plain, B
+- 50,000 x 1, one item, plain, A
+- 50,000 x 1, one item, plain, N
+- 50,000 x 1, one item, json, B
+- 50,000 x 1, one item, json, A
+- 50,000 x 1, one item, json, N
+- 50,000 x 1, 500 items, plain, B
+- 50,000 x 1, 500 items, plain, A
+- 50,000 x 1, 500 items, plain, N
+- 50,000 x 1, 500 items, json, B
+- 50,000 x 1, 500 items, json, A
+- 50,000 x 1, 500 items, json, N
+- 50,000 x 1, 750 items, plain, B
+- 50,000 x 1, 750 items, plain, A
+- 50,000 x 1, 750 items, plain, N
+- 50,000 x 1, 750 items, json, B
+- 50,000 x 1, 750 items, json, A
+- 50,000 x 1, 750 items, json, N
+- 50,000 x 1, 1000 items, plain, B
+- 50,000 x 1, 1000 items, plain, A
+- 50,000 x 1, 1000 items, plain, N
+- 50,000 x 1, 1000 items, json, B
+- 50,000 x 1, 1000 items, json, A
+- 50,000 x 1, 1000 items, json, N
+- 50,000 x 1, 1500 items, plain, B
+- 50,000 x 1, 1500 items, plain, A
+- 50,000 x 1, 1500 items, plain, N
+- 50,000 x 1, 1500 items, json, B
+- 50,000 x 1, 1500 items, json, A
+- 50,000 x 1, 1500 items, json, N
+- 50,000 x 1, 2000 items, plain, B
+- 50,000 x 1, 2000 items, plain, A
+- 50,000 x 1, 2000 items, plain, N
+- 50,000 x 1, 2000 items, json, B
+- 50,000 x 1, 2000 items, json, A
+- 50,000 x 1, 2000 items, json, N
+- 50,000 x 1, 1%, plain, B
+- 50,000 x 1, 1%, plain, A
+- 50,000 x 1, 1%, plain, N
+- 50,000 x 1, 1%, json, B
+- 50,000 x 1, 1%, json, A
+- 50,000 x 1, 1%, json, N
+- 50,000 x 1, 5%, plain, B
+- 50,000 x 1, 5%, plain, A
+- 50,000 x 1, 5%, json, B
+- 50,000 x 1, 5%, json, A
+- 50,000 x 1, 10%, plain, B
+- 50,000 x 1, 10%, plain, A
+- 50,000 x 1, 10%, json, B
+- 50,000 x 1, 10%, json, A
+- 50,000 x 1, 20%, plain, B
+- 50,000 x 1, 20%, plain, A
+- 50,000 x 1, 20%, json, B
+- 50,000 x 1, 20%, json, A
+- 50,000 x 1, 33%, plain, B
+- 50,000 x 1, 33%, plain, A
+- 50,000 x 1, 33%, json, B
+- 50,000 x 1, 33%, json, A
+- 50,000 x 4, one item, plain, B
+- 50,000 x 4, one item, plain, A
+- 50,000 x 4, one item, plain, N
+- 50,000 x 4, one item, json, B
+- 50,000 x 4, one item, json, A
+- 50,000 x 4, one item, json, N
+- 50,000 x 4, 500 items, plain, B
+- 50,000 x 4, 500 items, plain, A
+- 50,000 x 4, 500 items, plain, N
+- 50,000 x 4, 500 items, json, B
+- 50,000 x 4, 500 items, json, A
+- 50,000 x 4, 500 items, json, N
+- 50,000 x 4, 750 items, plain, B
+- 50,000 x 4, 750 items, plain, A
+- 50,000 x 4, 750 items, plain, N
+- 50,000 x 4, 750 items, json, B
+- 50,000 x 4, 750 items, json, A
+- 50,000 x 4, 750 items, json, N
+- 50,000 x 4, 1000 items, plain, B
+- 50,000 x 4, 1000 items, plain, A
+- 50,000 x 4, 1000 items, plain, N
+- 50,000 x 4, 1000 items, json, B
+- 50,000 x 4, 1000 items, json, A
+- 50,000 x 4, 1000 items, json, N
+- 50,000 x 4, 1500 items, plain, B
+- 50,000 x 4, 1500 items, plain, A
+- 50,000 x 4, 1500 items, plain, N
+- 50,000 x 4, 1500 items, json, B
+- 50,000 x 4, 1500 items, json, A
+- 50,000 x 4, 1500 items, json, N
+- 50,000 x 4, 2000 items, plain, B
+- 50,000 x 4, 2000 items, plain, A
+- 50,000 x 4, 2000 items, plain, N
+- 50,000 x 4, 2000 items, json, B
+- 50,000 x 4, 2000 items, json, A
+- 50,000 x 4, 2000 items, json, N
+- 50,000 x 4, 1%, plain, B
+- 50,000 x 4, 1%, plain, A
+- 50,000 x 4, 1%, plain, N
+- 50,000 x 4, 1%, json, B
+- 50,000 x 4, 1%, json, A
+- 50,000 x 4, 1%, json, N
+- 50,000 x 4, 5%, plain, B
+- 50,000 x 4, 5%, plain, A
+- 50,000 x 4, 5%, json, B
+- 50,000 x 4, 5%, json, A
+- 50,000 x 4, 10%, plain, B
+- 50,000 x 4, 10%, plain, A
+- 50,000 x 4, 10%, json, B
+- 50,000 x 4, 10%, json, A
+- 50,000 x 4, 20%, plain, B
+- 50,000 x 4, 20%, plain, A
+- 50,000 x 4, 20%, json, B
+- 50,000 x 4, 20%, json, A
+- 50,000 x 4, 33%, plain, B
+- 50,000 x 4, 33%, plain, A
+- 50,000 x 4, 33%, json, B
+- 50,000 x 4, 33%, json, A
