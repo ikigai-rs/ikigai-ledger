@@ -405,22 +405,36 @@ item.
   768.4 ms to 5.8 ms on the JSON face (132x). At 20,000 open items, a filter that admits 200
   items went from 1.7 s to 0.20 s on the plain face and from 3.9 s to 0.25 s on the JSON face.
   These are 0.27.8 at the merge base (B) against this branch (A), in the same pass.
-- **The cutoff.** The narrowed read names every admitted item in `VALUES` lists, so its cost
-  grows with the number of items admitted, not with the ledger. The fixed-count filters
-  (`labels=n500` to `n2000`) show where it stops paying. On the plain face it crosses over
-  between 750 and 1,000 admitted items, at 5,000 and 20,000 open items with one closed item
-  per open one, and at 5,000 open with four. At 5,000 open and one closed per open, 1,000
-  admitted was 8% slower narrowed than 0.27.8. On the JSON face the crossover is between
-  1,000 and 1,500 admitted, in every shape where 1,500 was timed.
-  At 20,000 open with four closed per open, 750 and 1,000 admitted were still faster
-  narrowed on both faces (1,000, plain: 13,404.7 ms against 13,863.3). The 1,500 and 2,000
-  narrowed reads there were not timed ("Not done"), so that shape does not place its
-  crossover. The crossover did not move with the size of the
-  ledger, so the cutoff is an absolute count: a filtered `next` that admits **500 items or
+- **The cutoff.** The narrowed read names every admitted item in `VALUES` lists, so its own
+  cost grows with the number of items admitted. The fixed-count filters (`labels=n500` to
+  `n2000`) show where it stops paying. On the plain face the crossover is between 750 and
+  1,000 admitted at 5,000 open (one and four closed per open), and at or above 1,000 at
+  20,000 open. At 1,000 admitted, plain, narrowed (N) against 0.27.8 (B): +79.3 ms (+8%) at
+  5,000 × 1, +7.2 ms (+0.3%) at 5,000 × 4, −33.1 ms (−0.7%) at 20,000 × 1 (−1,060.6 ms,
+  −21%, on the 5% row, which also admits 1,000) and −458.6 ms (−3.3%) at 20,000 × 4. On the
+  JSON face the crossover is between 1,000 and 1,500 admitted, in every shape where 1,500
+  was timed. At 20,000 open with four closed per open the 1,500 and 2,000 narrowed reads
+  were not timed ("Not done"), so that shape does not place its crossover.
+  The crossover moves little with the size of the ledger, and upward. So an absolute count
+  below the smallest measured crossover is safe at every measured size, and a fraction of
+  the open items would have to differ by size (about 18% at 5,000 open, about 5% at 20,000).
+  The cutoff is therefore an absolute count: a filtered `next` that admits **500 items or
   fewer** takes the narrowed reads, and above that it takes the whole-ledger read
-  (`select::NARROW_MAX_ADMITTED`). 500 is the largest fixed count that was faster narrowed on
-  both faces at every measured size. 750 was also faster, by more than the noise, but the rule
-  for this rework allowed raising the cutoff only if 1,000 were faster at every size.
+  (`select::NARROW_MAX_ADMITTED`). 500 is the largest fixed count that was faster narrowed
+  on both faces at every measured size. 750 was also faster, by more than the noise, but the
+  rule for this rework allowed raising the cutoff only if 1,000 were faster at every size.
+- **The plain face reloads above 500 ranked items, in every read.** The profile calls with
+  `limit=0`, so the plain face runs `select::complete`. Above `COMPLETE_BY_PAGE = 500` ranked
+  items, `model::complete` (`src/model.rs:2610`, `:2635`) reloads every open item with
+  `fill_by_scan`, at a cost linear in the whole graph. The merge base has the same code. That
+  is why the plain B column jumps from 500 to 750 admitted while the JSON B column stays flat
+  (20,000 × 1: plain 1,710.6 → 4,950.5, JSON 3,831.2 → 3,861.0), and why N plain is 3.7 to 22
+  times N JSON at 750. The reload costs about (B at 750 minus B at 500, plain) 558 ms at
+  5,000 × 1, 1,754 ms at 5,000 × 4, 3,240 ms at 20,000 × 1 and 10,846 ms at 20,000 × 4. N plain
+  at 750 is 804, 2,119, 3,848 and 11,857 ms in those four shapes, against N JSON's 217, 252,
+  403 and 537 ms. B, A and N pay it alike above 500 ranked items, so N − B still compares the
+  reads, but a plain N time above 500 is mostly the reload, and the cost of the narrowed read
+  itself is better read from the JSON face. The default `limit=3` never reaches it.
 - **Above the cutoff,** a filtered `next` costs what 0.27.8 did. A ÷ B was between
   0.97 and 1.02 for every measured filter above 500 admitted items. The
   noise between two passes run in opposite orders was up to 5.5% for a cell over
@@ -431,7 +445,8 @@ item.
 
 ### The cutoff
 
-Each read is timed on its own store, filled the same way:
+B is timed in its own build, on its own store. A and N share one store and one process
+(A first, then N with the cutoff forced); every store is filled the same way:
 
 - **B** is 0.27.8: the merge base `7fa1c5d`, with only `tests/next_profile.rs` copied in.
 - **A** is this branch, with the cutoff it ships (500).
@@ -537,6 +552,44 @@ three calls, each after a write. Warm is one call repeated. Every call uses `lim
 | 5000 open, 4 closed per open | 33% (1666) | plain | 2,408.7 | 2,978.3 | whole | 2,418.1 | 1.00 | 0.1 | 0.1 | 177470 |
 | 5000 open, 4 closed per open | 33% (1666) | json | 2,176.1 | 2,797.8 | whole | 2,146.7 | 0.99 | 0.5 | 0.5 | 1398123 |
 
+### The same count under two filters
+
+At 20,000 × 1, `n1000` and `5%` both admit 1,000 items, and the table's N rows disagree: N JSON
+1,499.5 against 475.9 ms, N plain 4,894.3 against 3,947.9. Both rows were re-timed in one pass
+per build (B, then A with N; then A with N, then B), with `NEXT_PROFILE_ONLY_FILTERS`. This
+re-timing ran on a different machine from the table (Apple M5 Pro, 18 cores, 64 GiB, macOS
+27.2.1, Rust 1.100.1, same release profile), so compare the rows within it, not with the table:
+
+| Filter | Face | B, pass 1 / 2 | A (whole), 1 / 2 | N, pass 1 / 2 |
+|---|---|---:|---:|---:|
+| `n1000` | plain | 3,065.7 / 3,058.8 | 3,065.7 / 2,972.8 | 2,958.0 / 2,885.9 |
+| `5%` | plain | 3,022.4 / 3,030.5 | 3,048.1 / 3,004.2 | 2,454.3 / 2,404.8 |
+| `n1000` | json | 2,419.4 / 2,403.8 | 2,430.8 / 2,413.3 | 804.8 / 811.0 |
+| `5%` | json | 2,406.6 / 2,480.3 | 2,458.8 / 2,394.2 | 285.7 / 282.0 |
+
+The disagreement is real and repeatable, so the table's numbers stand and are not replaced:
+N JSON is 2.8 times higher for `n1000` than for `5%` in both passes (3.2 times in the table),
+N plain is 20% higher. Ruled out:
+
+- **Noise.** The same cell differs by at most 3.0% between passes (A, `n1000`, plain: 3,065.7
+  and 2,972.8); the gap between the filters is 20% to 180%.
+- **Order and process.** It shows in both orders, and B, A and the forced whole read take the
+  same time for both filters (within 4%), so it is in the narrowed read only.
+- **Answer size.** The answers are 97,310 and 94,984 bytes.
+
+What is left is a property of the admitted set. It is not isolated here, but the fixture has a
+confound that would do it. `pct` (`tests/next_profile.rs:106`) is linear in `k` mod 100, and
+the `n{count}` labels pick items by a stride from an offset of the open items' index, while
+the `s{share}` labels pick `k` mod `every`. So the share of admitted items that carry a
+`blocks` edge is 20% for `n500` and `n1000` at 20,000 open, 10% for `n2000`, and 0% for `s1`,
+`s5` and `s10`, against the shape's 5% of all items. The narrowed read reads each admitted
+item's blockers and what it unblocks, so an admitted set with more `blocks` edges reads more.
+The fixture was not changed, because that would mean re-timing every row it touches. The
+cutoff does not rest on this: it is set at 500, where every filter timed, `n{count}` or share,
+was faster narrowed, and the rows that place the crossover are the `n{count}` ones, the ones
+with the larger share of `blocks` edges, so the confound can only make the crossover look
+lower than a 5%-edge queue's.
+
 ### Noise between passes
 
 The operator shape, 5,000 × 1 and 20,000 × 1 were timed twice. The first pass ran B, then A
@@ -565,16 +618,21 @@ are a large share of them. Their absolute differences are under 13 ms.
   crate's self dev-dependency.
 - **Order:** the first pass ran B then A for each shape, the second (three shapes) ran A
   then B.
-- This replaces the earlier table in this section. That table's "before" was this build with
-  the cutoff forced to zero, not 0.27.8, and it was measured on another machine. The forced
-  whole read is not the cost of 0.27.8: at 5,000 open, one item, it took 24.6 ms where
-  0.27.8 took 343.6 ms. So every "before" here is the merge base.
+- This replaces the earlier table in this section, whose "before" was this build with the
+  cutoff forced to zero and which was measured on another machine. Every "before" here is the
+  merge base, built and timed as above.
 
 ```sh
 # B (in an extracted copy of 7fa1c5d with tests/next_profile.rs copied in) and A, each:
 NEXT_PROFILE_ONLY_OPERATOR=1 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
 NEXT_PROFILE_SIZES=5000 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+NEXT_PROFILE_SIZES=20000 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+NEXT_PROFILE_SIZES=5000 NEXT_PROFILE_CLOSED=4 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
 NEXT_PROFILE_SIZES=20000 NEXT_PROFILE_CLOSED=4 cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
+# The second pass runs the same commands in the other order: this branch (A and N) first,
+# then the merge base (B), for the operator shape, 5,000 x 1 and 20,000 x 1.
+# Re-timing single rows, in one pass (B and A/N alike):
+NEXT_PROFILE_SIZES=20000 NEXT_PROFILE_ONLY_FILTERS='1000 items,5% (' cargo test --release --test next_profile next_narrowed -- --ignored --nocapture --test-threads=1
 ```
 
 ### Not done

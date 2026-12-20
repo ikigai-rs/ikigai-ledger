@@ -1173,7 +1173,19 @@ fn next_narrowed() {
     }
     println!("| shape | filter (admits) | face | read | cold ms (median of 3) | warm ms | answer bytes |");
     println!("|---|---|---|---|---:|---:|---:|");
+    // `NEXT_PROFILE_ONLY_FILTERS=n1000,5%` times only the filters whose names contain one of
+    // the comma-separated words (a re-timing of single rows, in one pass).
+    let only: Option<Vec<String>> = std::env::var("NEXT_PROFILE_ONLY_FILTERS")
+        .ok()
+        .map(|v| v.split(',').map(str::to_string).collect());
     for (name, shape, filters) in cases {
+        let filters: Vec<_> = filters
+            .into_iter()
+            .filter(|(f, _, _)| {
+                only.as_ref()
+                    .is_none_or(|o| o.iter().any(|w| f.contains(w.as_str())))
+            })
+            .collect();
         let (store, path) = populated("narrowed", &shape);
         let b = bench(&store, true);
         for (filter, admits, args) in filters {

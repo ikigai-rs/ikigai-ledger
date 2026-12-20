@@ -834,10 +834,17 @@ fn blocks_scope_of(
 /// - 750 admitted is still faster narrowed (5,000 open: plain 804.0 against 958.9; 20,000:
 ///   3,847.7 against 4,950.5), but by less than at 500.
 /// - 1,000 admitted is SLOWER narrowed on the plain face at 5,000 open (1,043.9 against 964.6,
-///   +8%) and level at 20,000 (4,894.3 against 4,927.4); 1,500 is slower on both faces at both
-///   sizes. So the plain face crosses over between 750 and 1,000 admitted at both 5,000 and
-///   20,000 open: the crossover does not move with the ledger's size, which is why the cutoff
-///   is an absolute count, not a fraction of the open items.
+///   +8%), level at 5,000 × 4 (+0.3%) and at 20,000 (−0.7%, −3.3% with four closed per open;
+///   −21% on the 5% row); 1,500 is slower on both faces at both 5,000-open sizes. So the plain
+///   crossover is between 750 and 1,000 admitted at 5,000 open and at or above 1,000 at 20,000
+///   open: it moves little, and upward, with the ledger's size. An absolute count below the
+///   smallest measured crossover is therefore safe at every measured size, and a fraction of
+///   the open items would have to differ by size (about 18% at 5,000, about 5% at 20,000).
+///   That is why the cutoff is an absolute count.
+///
+/// The plain face above 500 ranked items also reloads every open item (`model::complete`,
+/// `COMPLETE_BY_PAGE`), in the merge base and here alike, so plain times at 750 admitted and
+/// above carry a cost linear in the ledger that the JSON face does not (`docs/next-profile.md`).
 ///
 /// The same holds with four closed items per open one (rows "5000 open, 4 closed per open"):
 /// 500 admitted is faster narrowed (plain 172.3 against 661.9, JSON 186.5 against 2,111.6),
