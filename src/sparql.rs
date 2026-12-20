@@ -373,7 +373,7 @@ pub(crate) async fn select_in(inv: &Invocation<'_>, graph: &str, query: &str) ->
 pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
     // ★ The one choke point of every ledger write (ledger #4995). With the switch ON, a write
     // that names its items by IRI maintains their members in the SAME update, after its own
-    // operations ([`crate::order::maintenance`]); a write that names no item (a migration, a
+    // operations (`crate::order::maintenance`); a write that names no item (a migration, a
     // bulk sweep) clears the validity marker instead. With the switch OFF every write clears the
     // marker, so a process with the switch off cannot write past a backfilled marker.
     let extended;
