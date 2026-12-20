@@ -31,6 +31,20 @@ impl Clock for Hand {
     }
 }
 
+/// ★ The hooks this binary sets (`test_hooks::set_cutoff_for_tests`,
+/// `model::set_values_budget_for_tests`) are process-wide, and tests run in parallel in one
+/// binary. A test that sets one holds this for writing; every other test holds it for reading,
+/// so no answer here is read under a hook another test set.
+static HOOKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn reading() -> std::sync::RwLockReadGuard<'static, ()> {
+    HOOKS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn setting() -> std::sync::RwLockWriteGuard<'static, ()> {
+    HOOKS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 fn frozen_kernel() -> (Kernel, Arc<AtomicU64>) {
     let now = Arc::new(AtomicU64::new(T0));
     let ledger = ikigai_ledger::space_with(
@@ -324,6 +338,7 @@ fn answers(kernel: &Kernel) -> Vec<(String, String)> {
 
 #[test]
 fn every_face_answers_as_it_did_before_the_filter_was_pushed_down() {
+    let _hooks = reading();
     let kernel = corpus(false);
     let got = answers(&kernel);
     if std::env::var("ORACLE_WRITE").is_ok() {
@@ -350,14 +365,15 @@ fn every_face_answers_as_it_did_before_the_filter_was_pushed_down() {
 }
 
 /// ★ The whole-ledger read a large filter gets (ledger #5111) answers the same bytes: run the
-/// oracle with a cutoff of zero, so every filtered call takes it. (Either read gives the same
-/// answer, so other tests running beside this one are not disturbed.)
+/// oracle with a cutoff of zero, so every filtered call takes it. It holds [`HOOKS`] for
+/// writing, so the main oracle never runs under the cutoff it sets.
 #[test]
 fn the_whole_ledger_read_gives_the_same_answers() {
+    let _hooks = setting();
     let kernel = corpus(false);
-    ikigai_ledger::select::set_cutoff_for_tests(Some(0));
+    ikigai_ledger::select::test_hooks::set_cutoff_for_tests(Some(0));
     let got = answers(&kernel);
-    ikigai_ledger::select::set_cutoff_for_tests(None);
+    ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
     let want: Vec<&str> = FIXTURE.lines().collect();
     assert_eq!(want.len(), got.len());
     for ((key, value), line) in got.iter().zip(want) {
@@ -369,6 +385,7 @@ fn the_whole_ledger_read_gives_the_same_answers() {
 /// narrowed answer, so it no longer refuses; an unnarrowed `next` still does.
 #[test]
 fn a_cycle_no_admitted_item_reaches_does_not_refuse() {
+    let _hooks = reading();
     let kernel = corpus(true);
     let cap = worker();
     let ask = |args: &[(&str, &str)]| {
@@ -419,6 +436,7 @@ fn link(kernel: &Kernel, from: &str, to: &str, kind: &str) {
 /// merely connected to them (an ancestor's other child, whose own blocker is cyclic) is not.
 #[test]
 fn a_cycle_connected_but_not_upstream_or_downstream_does_not_refuse() {
+    let _hooks = reading();
     let (kernel, _) = frozen_kernel();
     let a = "urn:example:ledger:A";
     let b = "urn:example:ledger:B";
@@ -445,6 +463,7 @@ fn a_cycle_connected_but_not_upstream_or_downstream_does_not_refuse() {
 /// A cycle downstream of an admitted item refuses, as it did: leverage counts what it unblocks.
 #[test]
 fn a_cycle_downstream_of_an_admitted_item_refuses() {
+    let _hooks = reading();
     let (kernel, _) = frozen_kernel();
     append(&kernel, "admitted", &[("kind", "urn:example:ledger:A")]);
     append(&kernel, "x", &[("kind", "urn:example:ledger:B")]);
@@ -462,6 +481,7 @@ fn a_cycle_downstream_of_an_admitted_item_refuses() {
 /// one that admits only items outside it.
 #[test]
 fn a_ready_condition_cycle_refuses_only_where_an_admitted_item_waits() {
+    let _hooks = reading();
     let (kernel, _) = frozen_kernel();
     let (a, b, c) = (
         "urn:example:ledger:A",
@@ -495,6 +515,7 @@ fn a_ready_condition_cycle_refuses_only_where_an_admitted_item_waits() {
 /// excludes, must still be the one a single list gives.
 #[test]
 fn a_read_cut_into_several_lists_answers_as_one_list_does() {
+    let _hooks = setting();
     let (kernel, _) = frozen_kernel();
     let a = "urn:example:ledger:A";
     let b = "urn:example:ledger:B";

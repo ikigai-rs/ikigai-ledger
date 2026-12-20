@@ -41,6 +41,7 @@
 //! nothing downstream should read a ranking as one.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "test-hooks")]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ikigai_core::{Error, Result};
@@ -411,10 +412,12 @@ async fn ready_inner(
     // what deciding them needs (ledger #5111): [`narrowed_pool`].
     let pool = match &admitted {
         Some(admitted) if reads_narrowed_under(admitted.len(), cutoff()) => {
+            #[cfg(feature = "test-hooks")]
             NARROWED_READS.fetch_add(1, Ordering::Relaxed);
             narrowed_pool(client, admitted, full, &holds).await?
         }
         wide => {
+            #[cfg(feature = "test-hooks")]
             if wide.is_some() {
                 WHOLE_READS.fetch_add(1, Ordering::Relaxed);
             }
@@ -827,12 +830,18 @@ const NARROW_MAX_ADMITTED: usize = 1000;
 
 /// Whether a filter admitting `admitted` items gets the narrowed reads (`true`) or the
 /// whole-ledger read (`false`) under a cutoff of `cutoff` admitted items.
-#[doc(hidden)]
-pub fn reads_narrowed_under(admitted: usize, cutoff: usize) -> bool {
+fn reads_narrowed_under(admitted: usize, cutoff: usize) -> bool {
     admitted <= cutoff
 }
 
+/// The cutoff in force: [`NARROW_MAX_ADMITTED`].
+#[cfg(not(feature = "test-hooks"))]
+fn cutoff() -> usize {
+    NARROW_MAX_ADMITTED
+}
+
 /// The cutoff in force: [`NARROW_MAX_ADMITTED`], or what a test or the profile set.
+#[cfg(feature = "test-hooks")]
 fn cutoff() -> usize {
     match CUTOFF_FOR_TESTS.load(Ordering::Relaxed) {
         usize::MAX => NARROW_MAX_ADMITTED,
@@ -840,32 +849,44 @@ fn cutoff() -> usize {
     }
 }
 
-static CUTOFF_FOR_TESTS: AtomicUsize = AtomicUsize::new(usize::MAX);
-static NARROWED_READS: AtomicUsize = AtomicUsize::new(0);
-static WHOLE_READS: AtomicUsize = AtomicUsize::new(0);
+/// ⚠ Test hooks, compiled only under the non-default `test-hooks` feature (this crate's own
+/// tests enable it through a self dev-dependency). Each sets or reads a process-wide static, so
+/// in a host one call would change every ledger; a default build has none of them and counts
+/// nothing.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use super::{AtomicUsize, Ordering};
 
-/// Use `cutoff` admitted items instead of [`NARROW_MAX_ADMITTED`] (`None` restores it). Tests
-/// and the profile only: both reads give the same answer.
-#[doc(hidden)]
-pub fn set_cutoff_for_tests(cutoff: Option<usize>) {
-    CUTOFF_FOR_TESTS.store(cutoff.unwrap_or(usize::MAX), Ordering::Relaxed);
-}
+    pub(super) static CUTOFF_FOR_TESTS: AtomicUsize = AtomicUsize::new(usize::MAX);
+    pub(super) static NARROWED_READS: AtomicUsize = AtomicUsize::new(0);
+    pub(super) static WHOLE_READS: AtomicUsize = AtomicUsize::new(0);
 
-/// The cutoff in force.
-#[doc(hidden)]
-pub fn narrow_cutoff() -> usize {
-    cutoff()
-}
+    /// Whether a filter admitting `admitted` items gets the narrowed reads under `cutoff`.
+    pub fn reads_narrowed_under(admitted: usize, cutoff: usize) -> bool {
+        super::reads_narrowed_under(admitted, cutoff)
+    }
 
-/// How many filtered calls took the narrowed reads and how many the whole-ledger read, since
-/// the process began. Tests only.
-#[doc(hidden)]
-pub fn filtered_reads_for_tests() -> (usize, usize) {
-    (
-        NARROWED_READS.load(Ordering::Relaxed),
-        WHOLE_READS.load(Ordering::Relaxed),
-    )
+    /// Use `cutoff` admitted items instead of the shipped cutoff (`None` restores it).
+    pub fn set_cutoff_for_tests(cutoff: Option<usize>) {
+        CUTOFF_FOR_TESTS.store(cutoff.unwrap_or(usize::MAX), Ordering::Relaxed);
+    }
+
+    /// The cutoff in force.
+    pub fn narrow_cutoff() -> usize {
+        super::cutoff()
+    }
+
+    /// How many filtered calls took the narrowed reads and how many the whole-ledger read,
+    /// since the process began.
+    pub fn filtered_reads_for_tests() -> (usize, usize) {
+        (
+            NARROWED_READS.load(Ordering::Relaxed),
+            WHOLE_READS.load(Ordering::Relaxed),
+        )
+    }
 }
+#[cfg(feature = "test-hooks")]
+use test_hooks::{CUTOFF_FOR_TESTS, NARROWED_READS, WHOLE_READS};
 
 /// The numbers of the items on `cycle` that were not read, so the refusal names them as the
 /// whole-ledger one does.

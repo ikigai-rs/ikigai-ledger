@@ -119,8 +119,17 @@ getrandom = { version = "0.3.4", features = ["wasm_js"] }
 # the refusals run in every build. CI runs it through `features: "http-client"` (§9c).
 [features]
 http-client = ["ikigai-store/http-client"]
+# ⚠ TEST HOOKS, never for a host (ledger #5111): `select::test_hooks` (force or read the
+# narrowed-read cutoff, count which read a filtered `next` took) and
+# `model::set_values_budget_for_tests`. Each sets a process-wide static, so one call would change
+# every ledger in a host. Off by default; this crate's own tests turn it on through the self
+# dev-dependency below, and `tests/next_profile.rs` forces the narrowed read only under it.
+test-hooks = []
 
 [dev-dependencies]
+# This crate itself, with `test-hooks` on, so its own tests reach the hooks while a default build
+# (and `cargo doc`, and every consumer) has none. No version: stripped on publish.
+ikigai-ledger = { path = ".", features = ["test-hooks"] }
 futures = "0.3"
 # The control in `tests/service_egress.rs` only: a raw `SparqlEvaluator` the store did NOT
 # build, to show the `http-client` build really does fetch. The same oxigraph the store

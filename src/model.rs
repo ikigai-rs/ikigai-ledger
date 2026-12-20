@@ -2731,16 +2731,25 @@ async fn fill_by_scan(
 const VALUES_BUDGET: usize = 256 * 1024;
 
 /// A smaller budget, for a test that must cross a list boundary without filing thousands of
-/// items; 0 is "the budget above".
+/// items; 0 is "the budget above". Only under the non-default `test-hooks` feature: it is
+/// process-wide, so in a host it would cut every ledger's reads.
+#[cfg(feature = "test-hooks")]
 static VALUES_BUDGET_FOR_TESTS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Cut `VALUES` lists at `bytes` instead of [`VALUES_BUDGET`] (0 restores it). Tests only.
-#[doc(hidden)]
+/// Cut `VALUES` lists at `bytes` instead of [`VALUES_BUDGET`] (0 restores it). Tests only,
+/// under the `test-hooks` feature.
+#[cfg(feature = "test-hooks")]
 pub fn set_values_budget_for_tests(bytes: usize) {
     VALUES_BUDGET_FOR_TESTS.store(bytes, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(not(feature = "test-hooks"))]
+fn values_budget() -> usize {
+    VALUES_BUDGET
+}
+
+#[cfg(feature = "test-hooks")]
 fn values_budget() -> usize {
     match VALUES_BUDGET_FOR_TESTS.load(std::sync::atomic::Ordering::Relaxed) {
         0 => VALUES_BUDGET,

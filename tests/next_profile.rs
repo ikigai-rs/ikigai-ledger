@@ -114,11 +114,24 @@ fn offered(k: usize, p: usize, salt: u64) -> bool {
     ((k as u64 ^ (salt << 40)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33) % 100 < p as u64
 }
 
-/// Labels that admit a known share of the open items (`labels=s1` and so on), and one item.
-fn spread_labels(k: usize, open: bool) -> String {
+/// Fixed counts of admitted items (`labels=n500` admits 500 open items, spread evenly), to
+/// locate where the narrowed read stops being faster.
+const COUNTS: [usize; 5] = [500, 750, 1000, 1500, 2000];
+
+/// Labels that admit a known share of the open items (`labels=s1` and so on), a fixed count
+/// of them (`labels=n500` and so on), and one item. `i` is the open item's index among `open`.
+fn spread_labels(k: usize, open: bool, i: usize, n: usize) -> String {
     let mut out = String::new();
     if !open {
         return out;
+    }
+    for count in COUNTS {
+        if count <= n {
+            let stride = n / count;
+            if i.is_multiple_of(stride) && i / stride < count {
+                out.push_str(&format!("; <{NS}label> \"n{count}\""));
+            }
+        }
     }
     for (label, every) in [("s1", 100), ("s5", 20), ("s10", 10), ("s20", 5)] {
         if k.is_multiple_of(every) {
@@ -144,7 +157,12 @@ fn one(shape: &Shape, k: usize, open: bool, seq: &mut usize, out: &mut String) {
         if open { "open" } else { "closed" },
         k % 4,
         ["gpu", "cpu", "io"][k % 3],
-        spread_labels(k, open)
+        spread_labels(
+            k,
+            open,
+            k.saturating_sub(shape.open * shape.closed_per_open + 1),
+            shape.open
+        )
     ));
     if shape.rare {
         let kind = if open && k == RARE_ITEM {
@@ -1073,12 +1091,19 @@ fn next_under_writes() {
     }
 }
 
-/// Narrowed `next` (ledger #5111): the same filtered call under each read, forced in turn, over
-/// filters admitting one item, about 1%, 5%, 10%, 20% and a third of the open items, to find
-/// where the narrowed read stops being faster (`select::NARROW_MAX_ADMITTED`). Plain and JSON
-/// faces, cold (median of 3 after a write) and warm. `NEXT_PROFILE_SIZES` and
-/// `NEXT_PROFILE_CLOSED` (default 1) choose the ledgers; `NEXT_PROFILE_OPERATOR=1` adds the
-/// operator's queue: 537 open items of which one is the rare kind, about 12,900 closed.
+/// Narrowed `next` (ledger #5111), cold (median of 3 after a write) and warm, plain and JSON,
+/// `limit=0`, over filters admitting one item, fixed counts (500 to 2,000 items) and shares
+/// (1% to a third) of the open items.
+///
+/// Every filter is timed under the `shipped` read: whatever this build does (at 0.27.8, the
+/// whole-ledger read; here, the cutoff). Under the `test-hooks` feature (this crate's own tests
+/// have it; 0.27.8 has no such feature, so this same file compiles and runs there) a filter
+/// admitting at most `NEXT_PROFILE_FORCE_MAX` items (default 2,000) is also timed with each
+/// read forced, `whole` and `narrowed`, and the two must answer alike.
+///
+/// `NEXT_PROFILE_SIZES` and `NEXT_PROFILE_CLOSED` (default 1) choose the ledgers;
+/// `NEXT_PROFILE_OPERATOR=1` adds the operator's queue: 537 open items of which one is the
+/// rare kind, about 12,900 closed; `NEXT_PROFILE_ONLY_OPERATOR=1` runs only that.
 #[test]
 #[ignore]
 fn next_narrowed() {
@@ -1086,17 +1111,15 @@ fn next_narrowed() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(1);
-    let filters: [(&str, &[(&str, &str)]); 6] = [
-        ("one item", &[("labels", "s0"), ("limit", "0")]),
-        ("1%", &[("labels", "s1"), ("limit", "0")]),
-        ("5%", &[("labels", "s5"), ("limit", "0")]),
-        ("10%", &[("labels", "s10"), ("limit", "0")]),
-        ("20%", &[("labels", "s20"), ("limit", "0")]),
-        ("33%", &[("labels", "gpu"), ("limit", "0")]),
-    ];
-    type Case<'a> = (String, Shape, Vec<(&'a str, &'a [(&'a str, &'a str)])>);
+    let force_max: usize = std::env::var("NEXT_PROFILE_FORCE_MAX")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2000);
+    type Case = (String, Shape, Vec<(String, usize, Vec<(String, String)>)>);
     let mut cases: Vec<Case> = Vec::new();
-    if std::env::var("NEXT_PROFILE_OPERATOR").is_ok() {
+    if std::env::var("NEXT_PROFILE_OPERATOR").is_ok()
+        || std::env::var("NEXT_PROFILE_ONLY_OPERATOR").is_ok()
+    {
         cases.push((
             "operator: 537 open, ~12,900 closed".into(),
             Shape {
@@ -1105,40 +1128,73 @@ fn next_narrowed() {
                 ..Shape::queue(537)
             },
             vec![(
-                "kind=Rare",
-                &[("kind", "urn:example:ledger:Rare"), ("limit", "0")][..],
+                "kind=Rare".into(),
+                1,
+                vec![
+                    ("kind".into(), "urn:example:ledger:Rare".into()),
+                    ("limit".into(), "0".into()),
+                ],
             )],
         ));
     }
-    for n in sizes("NEXT_PROFILE_SIZES", &[5000, 20000]) {
-        cases.push((
-            format!("{n} open, {closed} closed per open"),
-            Shape {
-                closed_per_open: closed,
-                ..Shape::queue(n)
-            },
-            filters.to_vec(),
-        ));
+    if std::env::var("NEXT_PROFILE_ONLY_OPERATOR").is_err() {
+        for n in sizes("NEXT_PROFILE_SIZES", &[5000, 20000]) {
+            let mut filters = vec![("one item".to_string(), 1, "s0".to_string())];
+            for count in COUNTS.into_iter().filter(|c| *c <= n) {
+                filters.push((format!("{count} items"), count, format!("n{count}")));
+            }
+            for (share, every, label) in [
+                ("1%", 100, "s1"),
+                ("5%", 20, "s5"),
+                ("10%", 10, "s10"),
+                ("20%", 5, "s20"),
+                ("33%", 3, "gpu"),
+            ] {
+                filters.push((share.to_string(), n / every, label.to_string()));
+            }
+            cases.push((
+                format!("{n} open, {closed} closed per open"),
+                Shape {
+                    closed_per_open: closed,
+                    ..Shape::queue(n)
+                },
+                filters
+                    .into_iter()
+                    .map(|(name, admits, label)| {
+                        (
+                            format!("{name} ({admits})"),
+                            admits,
+                            vec![("labels".into(), label), ("limit".into(), "0".into())],
+                        )
+                    })
+                    .collect(),
+            ));
+        }
     }
-    println!("| shape | filter | face | read | cold ms (median of 3) | warm ms | answer bytes |");
+    println!("| shape | filter (admits) | face | read | cold ms (median of 3) | warm ms | answer bytes |");
     println!("|---|---|---|---|---:|---:|---:|");
     for (name, shape, filters) in cases {
         let (store, path) = populated("narrowed", &shape);
         let b = bench(&store, true);
-        for (filter, args) in filters {
+        for (filter, _admits, args) in filters {
             for (face, extra) in [
                 ("plain", &[][..]),
                 ("json", &[("as", "application/json")][..]),
             ] {
-                let mut all = args.to_vec();
+                let mut all: Vec<(&str, &str)> =
+                    args.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                 all.extend_from_slice(extra);
+                #[allow(unused_mut)]
+                let mut reads: Vec<(&str, Option<usize>)> = vec![("shipped", None)];
+                #[cfg(feature = "test-hooks")]
+                if _admits <= force_max {
+                    reads.push(("whole", Some(0)));
+                    reads.push(("narrowed", Some(usize::MAX - 1)));
+                }
                 let mut sizes = Vec::new();
-                for (read, force) in [("whole", false), ("narrowed", true)] {
-                    ikigai_ledger::select::set_cutoff_for_tests(Some(if force {
-                        usize::MAX - 1
-                    } else {
-                        0
-                    }));
+                for (read, _cutoff) in reads {
+                    #[cfg(feature = "test-hooks")]
+                    ikigai_ledger::select::test_hooks::set_cutoff_for_tests(_cutoff);
                     let (cold, warm, bytes) = cold_warm(&b, &all, 3);
                     sizes.push(bytes);
                     println!(
@@ -1147,10 +1203,15 @@ fn next_narrowed() {
                         ms(warm)
                     );
                 }
-                assert_eq!(sizes[0], sizes[1], "the two reads answer alike");
+                assert!(
+                    sizes.windows(2).all(|w| w[0] == w[1]),
+                    "the reads answer alike"
+                );
             }
         }
-        ikigai_ledger::select::set_cutoff_for_tests(None);
+        #[cfg(feature = "test-hooks")]
+        ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
+        let _ = force_max;
         drop(b);
         drop(store);
         std::fs::remove_dir_all(path).unwrap();
