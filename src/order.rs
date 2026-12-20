@@ -9,10 +9,11 @@
 //! ⚠ **Off by default, and only ever exact.** The fast path answers a page only when the host
 //! turned the switch on ([`crate::SpaceConfig::ordered_listing`]) AND the ledger carries the
 //! validity marker the key backfill (ledger #4996, not shipped here) writes after it keyed
-//! every item. With the switch on, EVERY write through this crate's store client clears the
-//! marker in the same update (no writer maintains the sets yet), so the fast path stays off
-//! until a backfill runs again. A raw `urn:iki:store:update` bypasses the crate and cannot be
-//! covered: the doctor-side check belongs to the backfill item.
+//! every item. With the switch on, a write through this crate's store client that names its
+//! items by IRI maintains their members in the same update ([`maintenance`]); one that names
+//! no item (purge, migrations, bulk sweeps) clears the marker. With the switch off every write
+//! clears it. A raw `urn:iki:store:update` bypasses the crate and cannot be covered: the
+//! doctor-side check belongs to the backfill item.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 

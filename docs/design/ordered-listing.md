@@ -135,14 +135,50 @@ the fast path stays off until the backfill item lands.
 ## Writers
 
 Every ledger write goes through `sparql::update_in` (the `StoreClient::update` family and the
-resend path); with the switch on it appends `DELETE WHERE { <marker> orderValid ?o }` to the
-update, so the marker goes in the same transaction. `every_writer_clears_the_marker` runs, from a
-valid projection, append, comment, close, claim, release, label add and remove and delete, and asserts
-the marker is gone and the listing falls back. Not exercised one by one here: import (dated replay),
-item edit, defer and resume, the revisit and session migrations, purge, lapse. They share the door,
-which the code (not a test per endpoint) establishes; none maintains the sets. Not covered, and not
-coverable here: a raw `urn:iki:store:update`, which any root holder can write, and a host that
-writes the store with an older release. The backfill item owns the doctor check for those.
+resend path). With the switch ON, a write that names items of the live ledger by IRI
+(`<urn:iki:ledger:{ledger}:item:{id}>`) gets, after its own operations and in the same update,
+`order::maintenance` for each: one SPARQL update that
+
+1. deletes the item's old members, found through its projection subject
+   `urn:iki:ledger:{ledger}:order:item:{id}` (one `ledger:orderAt "{leaf node IRI} {member}"`
+   per set the item is in; no item query sees `order:` subjects, and nothing goes on the item);
+2. prunes the trie edges those members leave empty, leaf first, so the trie stays equal to a
+   backfill (a walk also skips an empty leaf: `a_walk_over_empty_leaves_is_correct`);
+3. deletes the old `orderAt`;
+4. inserts the new members, their edges and `orderAt`, with the key computed in the store from
+   the number, status and times the writer's own operations just left, exactly as `order::key`
+   computes it (no read before the write, so no race with a concurrent writer);
+5. clears the marker if the item is live but has no key (a malformed time or number).
+
+A write that names no live item clears the marker, as every write does with the switch off.
+
+| Writer | With the switch on | Test |
+|---|---|---|
+| append (and import, which writes through it) | maintains | `append_maintains_the_sets` |
+| edit | maintains | `edit_maintains_the_sets` |
+| comment | maintains | `comment_maintains_the_sets` |
+| close, reopen | maintains | `close_and_reopen_maintain_the_sets` |
+| claim, release | maintains | `claim_and_release_maintain_the_sets` |
+| lapse | maintains | `lapse_maintains_the_sets` |
+| label add, remove | maintains | `label_add_and_remove_maintain_the_sets` |
+| defer, resume | maintains | `defer_and_resume_maintain_the_sets` |
+| delete | maintains | `delete_maintains_the_sets` |
+| purge | clears the marker | `a_write_naming_no_item_clears_the_marker_and_cursors_are_refused` |
+| revisit and session migrations, bulk sweeps | maintain the items they name; clear when they name none | rule only, no test of their own |
+
+Each `*_maintains_*` test compares every quad under `urn:iki:ledger:default:order:` (the marker
+aside) after the write with a fresh backfill, and walks the four sets by cursor against today's
+query. `concurrent_writers_on_one_item_leave_the_sets_equal_to_a_backfill` runs comment, close
+and reopen on one item from four threads. Not covered, and not coverable here: a raw
+`urn:iki:store:update`, which any root holder can write, and a host that writes the store with an
+older release. The backfill item owns the doctor check for those.
+
+What a walk sees when a writer moves an item: the walk is answered (the cursor is a key, not a
+row, so it need not still exist). No row comes twice where its key did not change; a moved item is
+seen at its new place if that place is after the cursor, and missed if it is before
+(`a_walk_over_a_real_writer_is_answered`, `an_item_moved_ahead_of_the_cursor_is_seen_once_at_its_new_place`).
+Extra quads per edit: none net for an item that stays in the same sets (two members and two
+`orderAt` replaced, plus at most five edges on a new path, minus pruned ones).
 
 ## Measurements
 
