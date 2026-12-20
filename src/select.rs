@@ -838,8 +838,10 @@ fn blocks_scope_of(
 ///   sizes. So the plain face crosses over between 750 and 1,000 admitted at both 5,000 and
 ///   20,000 open: the crossover does not move with the ledger's size, which is why the cutoff
 ///   is an absolute count, not a fraction of the open items.
-/// The rework rule was to raise it only if 1,000 were faster at every size; it is not, and 750
-/// leaves less margin than the noise between passes allows, so the cutoff stays at 500.
+/// The noise between two passes in opposite orders was at most 5.5% for any cell over 100 ms,
+/// so the +8% at 1,000 is real. 750 is faster beyond that noise at both sizes, but the rule
+/// for raising the cutoff was that 1,000 be faster at every size, and it is not; so it stays at
+/// 500, the largest fixed count measured faster on both faces at every size.
 const NARROW_MAX_ADMITTED: usize = 500;
 
 /// Whether a filter admitting `admitted` items gets the narrowed reads (`true`) or the
