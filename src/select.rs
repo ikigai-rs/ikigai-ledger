@@ -839,6 +839,13 @@ fn blocks_scope_of(
 ///   20,000 open: the crossover does not move with the ledger's size, which is why the cutoff
 ///   is an absolute count, not a fraction of the open items.
 ///
+/// The same holds with four closed items per open one (rows "5000 open, 4 closed per open"):
+/// 500 admitted is faster narrowed (plain 172.3 against 661.9, JSON 186.5 against 2,111.6),
+/// 750 still faster (plain 2,119.1 against 2,415.6), 1,000 level on the plain face (2,411.4
+/// against 2,404.2) and 1,500 slower on both faces. At "20000 open, 4 closed per open", 500
+/// is faster narrowed (plain 410.0 against 2,946.5, JSON 451.7 against 12,081.2) and so are 750
+/// and 1,000; its 1,500 and 2,000 narrowed reads were not timed.
+///
 /// The noise between two passes in opposite orders was at most 5.5% for any cell over 100 ms,
 /// so the +8% at 1,000 is real. 750 is faster beyond that noise at both sizes, but the rule
 /// for raising the cutoff was that 1,000 be faster at every size, and it is not; so it stays at
