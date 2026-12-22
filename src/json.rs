@@ -820,7 +820,7 @@ pub struct Answer {
     pub schema: u32,
     /// The ledger's name.
     pub ledger: String,
-    /// What happened: `filed`, `existing`, `commented`, `closed`, `updated`, `reopened`, `deleted`, `linked` or `unlinked`.
+    /// What happened: `filed`, `existing`, `commented`, `closed`, `updated`, `reopened`, `unchanged`, `deleted`, `linked` or `unlinked`.
     pub outcome: String,
     /// The item it happened to.
     pub item: ItemRef,
