@@ -286,6 +286,8 @@ pub struct Item {
     pub number: i64,
     /// The first line of what was filed.
     pub title: String,
+    /// The derived digest of the six replaceable fields, absent for ambiguous data.
+    pub digest: Option<String>,
     /// Everything after the first blank line of what was filed.
     pub body: String,
     /// Open or closed.
@@ -643,6 +645,9 @@ impl Item {
             typed(&self.number.to_string(), v::ext::XSD_INTEGER),
         );
         push(v::ext::TITLE, plain(&self.title));
+        if let Some(digest) = &self.digest {
+            push(v::DIGEST, plain(digest));
+        }
         if !self.body.is_empty() {
             push(v::BODY, plain(&self.body));
         }
@@ -3722,6 +3727,35 @@ pub(crate) fn sort_items_newest_first(items: &mut [Item]) {
     });
 }
 
+/// The order and lexical values are shared with the in-update SPARQL check.
+/// Use the bindings before conversion to numbers, booleans or short names.
+pub(crate) const DIGEST_FIELDS: [(&str, &str); 6] = [
+    ("title", v::ext::TITLE),
+    ("body", v::BODY),
+    ("priority", v::PRIORITY),
+    ("revision", v::REVISION),
+    ("status", v::STATUS),
+    ("reason", v::CLOSED_REASON),
+];
+pub(crate) const DIGEST_VERSION: &str = "ledger-digest/1";
+
+fn item_digest(rows: &[&Row]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(DIGEST_VERSION);
+    for (field, _) in DIGEST_FIELDS {
+        let binding = rows.first()?.get(field);
+        if rows.iter().skip(1).any(|r| r.get(field) != binding) {
+            return None;
+        }
+        let value = binding.map_or("", |b| b.value.as_str());
+        hash.update(value.chars().count().to_string());
+        hash.update(b":");
+        hash.update(value);
+    }
+    Some(format!("sha256:{:x}", hash.finalize()))
+}
+
 /// One subject's rows → an [`Item`], or `None` when the reader cannot list it: no readable
 /// number, or no readable timestamp at all — exactly what [`defects`] reports.
 fn item_from_rows(rows: &[&Row]) -> Option<Item> {
@@ -3787,6 +3821,7 @@ fn item_from_rows(rows: &[&Row]) -> Option<Item> {
         kind: row.get("kind").map(|b| b.value.clone()),
         number: row.get("number")?.as_i64()?,
         title: row.get("title")?.value.clone(),
+        digest: item_digest(rows),
         body: row.get("body").map(|b| b.value.clone()).unwrap_or_default(),
         open: row.get("status")?.value == v::OPEN,
         closed_reason: row
@@ -3934,6 +3969,7 @@ mod tests {
             kind: None,
             number: 12,
             title: "Fix the thing".to_string(),
+            digest: None,
             body: "It is broken.".to_string(),
             open: true,
             closed_reason: None,

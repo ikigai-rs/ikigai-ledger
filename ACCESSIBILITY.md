@@ -10,7 +10,7 @@ and how to report a barrier. It is not a conformance claim. Adapted from the
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-ledger/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-ledger/security/advisories/new) |
-| Last reviewed | 2026-12-18 |
+| Last reviewed | 2026-12-21 |
 
 ## What it emits that people read
 
@@ -108,6 +108,18 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   the item itself did not change`. A keyed append whose key is taken answers
   `#1 <iri> existing open`, and `#1 <iri> existing open differs` when that item was filed with
   another title, body or labels (ledger #4058): the word says it, not a sign.
+  With `as=application/json`, item edit, item Delete and reopen return a JSON `Answer`.
+  Its `outcome` is `updated` for an edit, `deleted` for a deletion, `reopened` for a
+  successful reopen or `unchanged` when the item was already open.
+- **Guarded writes** (`src/endpoints/guard.rs`, ledger #5187). If `if_digest=` no longer
+  matches, the edit, close, reopen or Delete answers `Conflict` in one sentence. It names
+  the item and action, gives the expected and held digests in full, and says who last
+  changed the item and when, if known. It says nothing was written and asks the reader
+  to read the item again and retry with its new digest if the change is still wanted.
+  If a field has multiple values, the item has no single digest. The refusal asks the
+  reader to correct those values before retrying. With `as=application/json`, the
+  refusal is a JSON object with `message`, `expected` and `held`. When the item has
+  no single digest, `held` is `null`.
 - **Stalled items and lapses** (`src/endpoints/lapse.rs`, ledger #3709): `stalled` answers a
   first line with the ledger and a count (`default: 2 stalled item(s), the oldest lapse first`),
   or the sentence `default: no stalled items: no open item is held on a lease that has run out`,
@@ -279,6 +291,7 @@ source review or run assistive technology. The result format follows the
 | Revisit stuck refusal | Pass | `cargo test --test revisit_condition a_revisit_condition_triggers_when_it_holds_and_never_resumes_the_item` (Cargo 1.100.1): pins the refusal and checks the revisit met answer. |
 | State and class in words (ledger #4830) | Pass | Manual source review of `src/endpoints/condition.rs` and the inventory renderer in `src/endpoints.rs`, 2026-12-09. No new state is signaled by color, punctuation, or indentation alone. |
 | A party in another ledger read through its mirror (ledger #5136) | Pass | `cargo test --test cross_ledger_condition --test close_condition` (Cargo 1.100.1), 2026-12-18: the older-mirror sentence is pinned on the condition's plain face, the close refusal, `next` and the doctor (`a_party_behind_an_older_mirror_needs_a_person`, `an_older_mirror_reads_as_missing_until_a_refresh_after_the_close`, `the_ready_condition_follows_a_party_in_another_ledger_through_its_mirror`); it names the party, its ledger, why it is missing and the remedy, in words. A mirrored party's open, not-done and missing-evidence lines reuse the existing sentences. Checks wording; no usability evaluation. |
+| Guard refusals | Pass | `cargo test --test guarded_edits` (Cargo and rustc 1.100.1), 2026-12-21. `mismatches_leave_every_graph_unchanged_and_report_both_values` pins the whole sentence and JSON fields for all four actions. `two_titles_have_no_digest_and_cannot_be_guarded` checks for “multiple values” and a null item digest. |
 | Browser presentation, zoom, reflow, contrast and themes | Blocked | No browser evaluation run. This library emits text, JSON and Turtle rather than a page; evaluation requires a host's rendered interface. No browser or version to report. |
 | Manual keyboard | Blocked | No person performed a keyboard pass in a host or terminal for this review. Library tests do not establish keyboard usability. |
 | Automated accessibility checker | Blocked | No axe or other accessibility checker run; no rendered host interface was evaluated. Rust tests are not an accessibility checker. |
@@ -293,6 +306,9 @@ source review or run assistive technology. The result format follows the
 Identified by source review on 2026-10-31 and rechecked on 2026-11-15.
 Assistive technology effects below are potential barriers, not observed results:
 
+- **Guard refusals** include two 71-character digests. Hearing both in full may make
+  it hard to follow the retry instruction. By design, the plain item detail omits the
+  digest. Read it from JSON `item.digest` or Turtle `ledger:digest` before retrying.
 - **Other parenthesized plurals** remain, including listing totals (`3 item(s)`), comment
   counts (`1 comment(s)`) and doctor totals (`1 problem(s)`); punctuation may interrupt
   reading aloud. The empty-selection count now uses a real singular or plural.

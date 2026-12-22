@@ -99,6 +99,9 @@ pub(crate) enum Begin {
 pub(crate) struct Token {
     scope: ReplayScope,
     fingerprint: RequestId,
+    /// A failed item precondition must not create or retire a receipt.
+    guarded: bool,
+    expired: bool,
     /// `urn:iki:ledger:{ledger}:replay:{digest}`.
     node: String,
     /// The item the record belongs to, once the endpoint knows it.
@@ -204,7 +207,11 @@ async fn begin_with(
             .in_flight(Some(IN_FLIGHT_DELAY)))));
     };
     let fingerprint = inv.request.fingerprint_without(ARG);
-    let token = Token {
+    let guarded =
+        matches!(endpoint, "close" | "reopen") && inv.request.args.contains_key("if_digest");
+    let mut token = Token {
+        guarded,
+        expired: false,
         scope,
         fingerprint,
         node,
@@ -214,6 +221,10 @@ async fn begin_with(
     match token.stored(client).await? {
         Some(record) if record.is_live(Time::from_millis(now), tokens.window) => {
             Ok(Begin::Answered(token.answer(&record)))
+        }
+        Some(_) if guarded => {
+            token.expired = true;
+            Ok(Begin::Run(Some(token)))
         }
         Some(_) if !replace_at_commit => {
             client.update(&token.removal(client)).await?;
@@ -353,6 +364,9 @@ impl Token {
         result: &Result<Representation>,
         now: u64,
     ) {
+        if self.guarded && result.is_err() {
+            return;
+        }
         let at = Time::from_millis(now);
         let record = match result {
             Ok(answer) => Replay::success(self.scope.clone(), self.fingerprint, answer, at),
@@ -370,7 +384,7 @@ impl Token {
                 && stored.repr_type == record.repr_type
                 && stored.bytes == record.bytes
         });
-        if same {
+        if same && !self.expired {
             return;
         }
         let update = batch(&[

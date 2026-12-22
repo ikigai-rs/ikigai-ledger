@@ -43,7 +43,10 @@ impl Node {
 /// The events of `item`, in ONE query, in commit order (ledger #4199): by `ledger:itemRevision`,
 /// after any legacy events without one, which keep the old order, oldest first and events of
 /// one millisecond in the order their ids were minted.
-async fn read(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<json::HistoryEvent>> {
+pub(super) async fn read(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+) -> Result<Vec<json::HistoryEvent>> {
     let rows = client
         .select(&format!(
             "SELECT ?event ?class ?p ?o WHERE {{ {} }}",

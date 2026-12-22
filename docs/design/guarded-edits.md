@@ -1,7 +1,18 @@
 # Design: a precondition on item edits and closes, checked inside the write
 
-Design spike for ledger #5183. **Proposed, pending Brian's acceptance.** This note changes no
-code. Building the guard is a separate item. Line numbers are from `main` at `54b795a`
+## Decisions (Brian, 2026-12-21)
+
+1. Derive `digest` as tagged SHA-256 over the six length-framed fields in
+   `ledger-digest/1`. Emit it as JSON `item.digest` and Turtle `ledger:digest` without storing it.
+2. Cover status and close verdict alongside title, body, priority and filed-against revision.
+3. Accept optional `if_digest=` on item edit, close, reopen and item Delete only.
+   Check it once in the first operation of the update and guard the rest with one marker.
+4. Keep plain item output byte for byte unchanged.
+5. Refuse undeclared arguments on those four actions. Allow the action's own declared
+   inputs plus `content-type`, `received`, `client` and `principal`.
+6. Accept `epoch=` on item edit in the same release and check it in the same marker.
+
+The original design spike for ledger #5183 follows. Line numbers are from `main` at `54b795a`
 (0.27.9), the commit the report was checked against.
 
 ## Recommendation, in one paragraph
@@ -484,7 +495,7 @@ The build has to handle these:
 - **A later change to the covered fields** (adding `kind`, say) bumps the form to
   `ledger-digest/2`. Outstanding digests conflict once and fail safe. Note it in the CHANGELOG.
 
-## Decisions for Brian
+## Original recommendations
 
 1. **The value.** Recommended: the derived `digest` over title, body, priority, revision,
    status and close reason. The alternatives are rejected above: `modified` and `itemRevision`

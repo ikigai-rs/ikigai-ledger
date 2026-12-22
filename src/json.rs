@@ -323,6 +323,9 @@ pub struct Item {
     pub kind: Option<String>,
     /// The first line of what was filed.
     pub title: String,
+    /// Send as `if_digest` on edit, close, reopen or Delete. Null for ambiguous fields.
+    #[serde(default)]
+    pub digest: Option<String>,
     /// The rest; `""` when there is none.
     pub body: String,
     /// `open` or `closed`.
@@ -817,7 +820,7 @@ pub struct Answer {
     pub schema: u32,
     /// The ledger's name.
     pub ledger: String,
-    /// What happened: `filed`, `existing`, `commented`, `closed`, `linked` or `unlinked`.
+    /// What happened: `filed`, `existing`, `commented`, `closed`, `updated`, `reopened`, `unchanged`, `deleted`, `linked` or `unlinked`.
     pub outcome: String,
     /// The item it happened to.
     pub item: ItemRef,
@@ -1389,6 +1392,7 @@ pub(crate) fn item(
         iri: item.iri.clone(),
         kind: item.kind.clone(),
         title: item.title.clone(),
+        digest: item.digest.clone(),
         body: if shape.body {
             String::new()
         } else {

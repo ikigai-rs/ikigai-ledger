@@ -244,6 +244,8 @@ term! {
     NUMBER => "number";
     /// `ledger:body`
     BODY => "body";
+    /// Derived ledger-digest/1 of an item's replaceable fields, emitted only on read.
+    DIGEST => "digest";
     /// `ledger:status`
     STATUS => "status";
     /// `ledger:closedReason`

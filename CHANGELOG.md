@@ -1,6 +1,30 @@
 # Changelog
 
-## Unreleased (0.27.9)
+## Unreleased (0.28.0)
+
+### Added
+
+- Item edit, close, reopen and item Delete accept `if_digest=` (ledger #5187). Read the
+  digest from JSON `item.digest` (schema 1) or Turtle `ledger:digest`. It covers title,
+  body, priority, filed-against revision, status and close verdict. A mismatch returns
+  Conflict and leaves the item unchanged. Item edit also accepts `epoch=`. Plain item
+  output is unchanged. Redeploy the 0.28.0 vocabulary at `/ns/ledger`.
+- Item edit, item Delete and reopen now accept `as=application/json` and return a JSON
+  `Answer`. The outcome is `updated` for an edit, `deleted` for a deletion, and
+  `reopened` or `unchanged` for a reopen.
+- **Upgrade every host serving the ledger before relying on guarded writes.** An older
+  host ignores `if_digest=` and writes unguarded. Clients must check the action's
+  `Meta` for `if_digest` first. A new reading host cannot vouch for a different writer.
+  Digests are computed on read, including for older items. No migration is needed.
+
+### Changed
+
+- Item edit, close, reopen and item Delete now refuse undeclared arguments with
+  InvalidArgument. Each accepts its own declared inputs and the transport arguments
+  `content-type`, `received`, `client` and `principal`. Check scripts for stray
+  arguments before upgrading.
+
+## 0.27.9
 
 - A close or ready condition reads a party in another ledger through its mirror (ledger #5136, step 3 of `docs/design/close-condition.md`). **Disclosure: a reader of this ledger sees a linked party's close reason and evidence IRIs.** Admitting the cross-ledger link admits them, as it already admitted whether the party is open; nothing else of the other item (title, body, comments, labels) is mirrored. The mirror gains `ledger:mirrorFormat 2`, `ledger:subjectClosedReason` and `ledger:subjectEvidence` (the standing close's evidence), written by the same compare-and-set mirror write; `ledger:mirrorVersion` keeps its meaning (the subject's event count) and its race guarantee. The missing query counts such a party done when the mirrored close is `done` with evidence of each required kind; otherwise it is `open`, `closed, not done` or `evidence missing`, as a party here. The condition's faces show the mirrored reason and evidence IRIs (`by` in JSON). A `related` edge into another ledger has no mirror and still counts as missing.
 - A close that finds the item already closed (a verdict edit or an evidence join) now records an edit event of the new `ledger:editKind` `close`, carrying `ledger:closedReason` and the evidence IRIs it sent, so the mirror's `mirrorVersion` moves and the later of two racing re-closes always wins its mirror write, with the compare-and-set unchanged. The history shows it as `close wontfix, evidence …` (JSON kind `close`, with `reason` and `evidence`). Redeploy `/ns/ledger` when releasing.

@@ -99,7 +99,12 @@ fn fnv(text: &str) -> u64 {
 /// Item and condition IRIs end in a random suffix, new in each run: name them by their kind
 /// alone.
 fn steady(text: &str) -> String {
-    let mut text = text.to_string();
+    // Keep the 0.27.8 oracle. Remove only the additive, well-formed
+    // digest member pinned separately in faces.rs (ledger #5187).
+    static DIGEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#","digest":"sha256:[0-9a-f]{64}""#).unwrap()
+    });
+    let mut text = DIGEST.replace_all(text, "").into_owned();
     for marker in [":item:", ":condition:ready:"] {
         let mut out = String::new();
         let mut rest = text.as_str();

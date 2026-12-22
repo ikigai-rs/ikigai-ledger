@@ -40,6 +40,7 @@ fn fixture() -> Kernel {
 fn default_and_all_match_main() {
     let kernel = fixture();
     // Captured from origin/main (before ledger #5039) with this fixture and fixed clock.
+    // Only the additive JSON and Turtle digest fields were added for ledger #5187.
     for (face, expected) in [
         ("text/plain", include_str!("fixtures/next-main-plain")),
         ("application/json", include_str!("fixtures/next-main-json")),

@@ -625,6 +625,23 @@ in its sequence. A number qualified with a *different* ledger's name is refused 
 than looked up: `acme#12` and `#12` are different items, and silently resolving the wrong
 one is the worst available answer.
 
+## Guard an item write
+
+Read the item's JSON `item.digest` or Turtle `ledger:digest`. Send that whole value as
+`if_digest=` with an item edit, close, reopen or item Delete. The store checks it inside
+the write. Without it, an edit can replace a change made since your read.
+
+The digest covers title, body, priority, filed-against revision, status and close verdict.
+Comments, claims and labels leave it unchanged. A claim holder can also send `epoch=` on
+edit or close. If the digest differs, read the item again and reconcile your changes before
+retrying. With `as=application/json` the Conflict payload is JSON with `message`, `expected`
+and `held`. A null digest means a covered field has multiple values that need repair.
+
+**Check the action's Meta for `if_digest` first and upgrade every host serving this ledger
+before relying on the guard.** Older hosts silently ignore the argument. No migration is
+needed. These four actions now refuse arguments outside their declared inputs and the
+transport names `content-type`, `received`, `client` and `principal`.
+
 ## Keys: file once, under your own name
 
 `append key=<k>` files an item under **the caller's own name for it** — a hook's finding id,
