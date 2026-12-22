@@ -405,6 +405,7 @@ mod condition;
 mod counts;
 mod evidence;
 mod flight;
+mod guard;
 mod history;
 mod import;
 mod lapse;
@@ -1676,6 +1677,22 @@ fn handback_update(
     }
 }
 
+fn comment_triples(comment: &str, item: &str, text: &str, who: &Attribution, now: u64) -> String {
+    let mut triples = format!(
+        "<{comment}> <{type_}> <{class}> ; <{on}> <{item}> ; <{body}> {text} ; <{created}> {when} .",
+        type_ = v::ext::TYPE,
+        class = v::COMMENT_CLASS,
+        on = v::ON_ITEM,
+        body = v::BODY,
+        text = literal(text),
+        created = v::ext::CREATED,
+        when = datetime(who.created_or(now)),
+    );
+    triples.push_str(&who.triples(comment, now));
+    triples.push_str(&who.date_sources(comment));
+    triples
+}
+
 /// What a comment carries beyond the common write.
 #[derive(Default)]
 pub(crate) struct CommentExtra<'a> {
@@ -1722,18 +1739,7 @@ async fn write_keyed_comment(
         Some(iri) => iri.to_string(),
         None => client.ledger().comment(&mint_id(now)?),
     };
-    let mut triples = format!(
-        "<{comment}> <{type_}> <{class}> ; <{on}> <{item}> ; <{body}> {text} ; <{created}> {when} .",
-        type_ = v::ext::TYPE,
-        class = v::COMMENT_CLASS,
-        on = v::ON_ITEM,
-        body = v::BODY,
-        text = literal(text),
-        created = v::ext::CREATED,
-        when = datetime(who.created_or(now)),
-    );
-    triples.push_str(&who.triples(&comment, now));
-    triples.push_str(&who.date_sources(&comment));
+    let mut triples = comment_triples(&comment, item, text, who, now);
     // ★ A request token's record rides in the comment's own triples (ledger #4059), so every
     // guard that keeps the comment out keeps the record out too, and neither lands alone.
     if let Some(record) = extra.replay {
@@ -3214,8 +3220,19 @@ impl Endpoint for ItemEndpoint {
                 )
             }
             Verb::Sink => {
+                guard::declared(inv, self.describe())?;
+                let guard = guard::Guard::read(inv)?;
+                let epoch = parse_epoch(inv)?;
                 let now = now_ms(inv)?;
                 let item = require_item(&client, id).await?;
+                let event = event_iri(&item.iri, "edit", now)?;
+                let marker = format!("{event}:held");
+                let gate = if guard.active() || epoch.is_some() {
+                    condition::Gate::Checked
+                } else {
+                    condition::Gate::Free
+                };
+                let held = gate.guard(&item.iri, &marker);
                 let mut updates = Vec::new();
                 let mut fields = Vec::new();
                 // ★ **An EMPTY `content` is no content** (ledger #398). The engine's `sink`
@@ -3229,28 +3246,46 @@ impl Endpoint for ItemEndpoint {
                 if let Some(content) = given.filter(|c| !c.trim().is_empty()) {
                     let (title, body) = split_content(content)?;
                     let (title, body) = (literal(&title), literal(&body));
-                    updates.push(replace_one(&client, &item.iri, v::ext::TITLE, &title));
+                    updates.push(replace_one_when(
+                        &client,
+                        &item.iri,
+                        v::ext::TITLE,
+                        &title,
+                        &held,
+                    ));
                     fields.push(edited_field(&item.iri, "title", v::ext::TITLE, &title));
-                    updates.push(replace_one(&client, &item.iri, v::BODY, &body));
+                    updates.push(replace_one_when(&client, &item.iri, v::BODY, &body, &held));
                     fields.push(edited_field(&item.iri, "body", v::BODY, &body));
                 }
                 if let Some(priority) = inv.optional_str("priority")? {
                     let priority = integer(parse_priority(priority)?);
-                    updates.push(replace_one(&client, &item.iri, v::PRIORITY, &priority));
+                    updates.push(replace_one_when(
+                        &client,
+                        &item.iri,
+                        v::PRIORITY,
+                        &priority,
+                        &held,
+                    ));
                     fields.push(edited_field(&item.iri, "priority", v::PRIORITY, &priority));
                 }
                 if let Some(revision) = inv.optional_str("revision")? {
                     let revision = literal(revision);
-                    updates.push(replace_one(&client, &item.iri, v::REVISION, &revision));
+                    updates.push(replace_one_when(
+                        &client,
+                        &item.iri,
+                        v::REVISION,
+                        &revision,
+                        &held,
+                    ));
                     fields.push(edited_field(&item.iri, "revision", v::REVISION, &revision));
                 }
                 if let Some(about) = inv.optional_str("about")? {
                     for target in about.split_whitespace() {
                         let target = sparql::iri(target, "about")?;
-                        updates.push(insert_on_live(
-                            &client,
-                            &[&item.iri],
-                            &format!("<{}> <{}> {target} .", item.iri, v::ABOUT),
+                        updates.push(format!(
+                            "INSERT {{ {} }} WHERE {{ {} }}",
+                            client.in_graph(&format!("<{}> <{}> {target} .", item.iri, v::ABOUT)),
+                            client.in_graph(&format!("{} {held}", live(&item.iri)))
                         ));
                         fields.push(edited_field(&item.iri, "about", v::ABOUT, &target));
                     }
@@ -3273,23 +3308,41 @@ impl Endpoint for ItemEndpoint {
                     now,
                 )
                 .await?;
-                updates.push(touch_dated(&client, &item.iri, now, claimed, ""));
+                let check = format!(
+                    "{} {}",
+                    fence_clause(&item.iri, epoch),
+                    guard.clause(&item.iri)
+                );
                 updates.insert(
                     0,
-                    edit_event_naming(
+                    edit_operations(
                         &client,
                         &item.iri,
-                        &[&item.iri],
-                        "edit",
-                        &who,
-                        now,
+                        &event,
+                        &format!("{} {held}", live(&item.iri)),
+                        &edit_event_triples(&event, &item.iri, "edit", &who, now),
                         &fields,
-                    )?,
+                    ),
                 );
+                updates.insert(0, gate.open_op(&client, &item.iri, &marker, &check));
+                updates.push(touch_dated(&client, &item.iri, now, claimed, &held));
+                updates.push(gate.close_op(&client, &item.iri, &marker));
                 guarded_update(&client, &[&item.iri], &batch(&updates)).await?;
-                Ok(plain(format!("updated {} {}\n", item.short(), item.iri)))
+                if gate.checked() && !guard::recorded(&client, &event).await? {
+                    return Err(guard
+                        .miss(&client, &item.iri, "edited", epoch, None)
+                        .await?);
+                }
+                guard.answer(
+                    &client,
+                    &item,
+                    "updated",
+                    format!("updated {} {}\n", item.short(), item.iri),
+                )
             }
             Verb::Delete => {
+                guard::declared(inv, self.describe())?;
+                let guard = guard::Guard::read(inv)?;
                 session::require_session_graph(
                     inv,
                     true,
@@ -3307,7 +3360,8 @@ impl Endpoint for ItemEndpoint {
                     now,
                 )
                 .await?;
-                let Some(removed) = delete_item(&client, &item, &reason, &who, now, false).await?
+                let Some(removed) =
+                    delete_item(&client, &item, &reason, &who, now, Some(&guard)).await?
                 else {
                     return Err(Error::NotFound(format!(
                         "no ledger item at `{}`: another delete removed it while this one was \
@@ -3315,15 +3369,20 @@ impl Endpoint for ItemEndpoint {
                         item.iri
                     )));
                 };
-                Ok(plain(format!(
-                    "deleted {} {}\n  {} quad(s) moved to <{}> and recoverable\n  tombstone: \
+                guard.answer(
+                    &client,
+                    &item,
+                    "deleted",
+                    format!(
+                        "deleted {} {}\n  {} quad(s) moved to <{}> and recoverable\n  tombstone: \
                      {}\n",
-                    item.short(),
-                    item.iri,
-                    removed.quads,
-                    client.ledger().deleted_graph(),
-                    removed.tombstone
-                )))
+                        item.short(),
+                        item.iri,
+                        removed.quads,
+                        client.ledger().deleted_graph(),
+                        removed.tombstone
+                    ),
+                )
             }
             other => Err(unsupported("ledger-item", other)),
         }
@@ -3409,6 +3468,10 @@ impl Endpoint for ItemEndpoint {
                             .optional(),
                     )
                     .input(created_arg("an edit"))
+                    .input(epoch_arg("the edit is written"))
+                    .input(guard::argument())
+                    .input(as_arg(&WRITE_FACES))
+                    .output(JSON)
                     .output(PLAIN),
                 CAP_WRITE,
             ))
@@ -3438,6 +3501,9 @@ impl Endpoint for ItemEndpoint {
                             .class(v::ext::XSD_STRING)
                             .optional(),
                     )
+                    .input(guard::argument())
+                    .input(as_arg(&WRITE_FACES))
+                    .output(JSON)
                     .output(PLAIN),
                 CAP_DELETE,
             ))
@@ -4038,8 +4104,13 @@ async fn delete_item(
     reason: &str,
     who: &Attribution,
     now: u64,
-    destroy: bool,
+    recoverable: Option<&guard::Guard>,
 ) -> Result<Option<Removed>> {
+    let destroy = recoverable.is_none();
+    let guarded = recoverable.filter(|g| g.active());
+    if let Some(g) = guarded.filter(|g| !g.matches(item)) {
+        return Err(g.miss(client, &item.iri, "deleted", None, None).await?);
+    }
     let id = item.iri.rsplit(':').next().unwrap_or("unknown").to_string();
     let tombstone = client.ledger().tombstone(&id);
     // What an earlier attempt archived, so a retry can take back what it no longer removes.
@@ -4069,6 +4140,14 @@ async fn delete_item(
         // belongs in the WHERE clause only. Putting it in both is a parse error at the store,
         // which is at least loud.
         let mut archive = None;
+        let marker = format!("{}:held", event_iri(&item.iri, "delete", now)?);
+        let gate = if guarded.is_some() {
+            condition::Gate::Checked
+        } else {
+            condition::Gate::Free
+        };
+        let held = gate.guard(&item.iri, &marker);
+        let mut first = String::new();
         let removal = if destroy {
             // Everything an earlier recoverable delete quarantined. Read first, so the answer
             // can say how much it destroyed — and so the graveyard's READ grant, which the
@@ -4115,17 +4194,31 @@ async fn delete_item(
             // and only while the item is live and NOTHING else matches the selector. A write
             // that landed after the read (a comment, an edit) makes this match nothing, the
             // item stays live, and the delete reads again below.
+            // Check the snapshot before inserting the marker, which itself
+            // would otherwise appear to be a new item property.
+            let snapshot = format!(
+                "{} {} {} FILTER NOT EXISTS {{ {{ {} }} MINUS {{ VALUES (?s ?p ?o) {{ {} }} }} }}",
+                live(&item.iri),
+                across::no_mirrored_links(&item.iri),
+                selector.no_unnamed_dependent(),
+                selector.pattern(),
+                rows_as_values(&rows)?
+            );
+            let when = if let Some(g) = guarded {
+                first = gate.open_op(
+                    client,
+                    &item.iri,
+                    &marker,
+                    &format!("{snapshot} {}", g.clause(&item.iri)),
+                );
+                &held
+            } else {
+                &snapshot
+            };
             let removal = format!(
                 "DELETE {{ {} }} WHERE {{ {} }}",
                 client.in_graph(&data),
-                client.in_graph(&format!(
-                    "{} {} {} FILTER NOT EXISTS {{ {{ {} }} MINUS {{ VALUES (?s ?p ?o) {{ {} }} }} }}",
-                    live(&item.iri),
-                    across::no_mirrored_links(&item.iri),
-                    selector.no_unnamed_dependent(),
-                    selector.pattern(),
-                    rows_as_values(&rows)?
-                ))
+                client.in_graph(when)
             );
             archive = Some(data);
             removal
@@ -4197,10 +4290,12 @@ async fn delete_item(
         // makes it fragile enough to say out loud.
         client
             .update(&batch(&[
+                first,
                 removal,
                 format!(
-                    "INSERT {{ {} }} WHERE {{ FILTER NOT EXISTS {{ {} }} FILTER NOT EXISTS {{ {} }} }}",
+                    "INSERT {{ {} }} WHERE {{ {} FILTER NOT EXISTS {{ {} }} FILTER NOT EXISTS {{ {} }} }}",
                     client.in_graph(&triples),
+                    if held.is_empty() {String::new()} else {client.in_graph(&held)},
                     client.in_graph(&format!(
                         "<{tombstone}> <{}> <{}>",
                         v::ext::TYPE,
@@ -4208,6 +4303,7 @@ async fn delete_item(
                     )),
                     client.in_graph(&live(&item.iri)),
                 ),
+                gate.close_op(client,&item.iri,&marker),
             ]))
             .await?;
         // An item still live after its commit lost the commit to a write, and is read again:
@@ -4219,6 +4315,20 @@ async fn delete_item(
                 .await?
         {
             break (rows, digest, archived_total, archive);
+        }
+        if let Some(g) = guarded {
+            let fresh = require_item(client, &item.iri).await?;
+            if !g.matches(&fresh) {
+                if let Some(data) = &archive {
+                    client
+                        .update_deleted(&format!(
+                            "DELETE DATA {{ {} }}",
+                            client.in_deleted_graph(data)
+                        ))
+                        .await?;
+                }
+                return Err(g.miss(client, &item.iri, "deleted", None, None).await?);
+            }
         }
         if attempt == DELETE_ATTEMPTS {
             return Err(Error::Conflict(format!(
@@ -5626,6 +5736,7 @@ impl Endpoint for CloseEndpoint {
             return Err(unsupported("ledger-close", inv.request.verb));
         }
         let client = StoreClient::new(inv, ledger_for(inv, Need::Close)?);
+        guard::declared(inv, self.describe())?;
         under_token!(inv, &client, "close", &self.tokens, |token| self
             .close(inv, &client, token)
             .await)
@@ -5649,7 +5760,8 @@ impl CloseEndpoint {
     ) -> Result<Representation> {
         // Refuse an unreadable note before changing the item.
         inv.optional_str("content")?;
-        let want = wanted_face(inv, &WRITE_FACES)?;
+        let guard = guard::Guard::read(inv)?;
+        let want = if guard.json { JSON } else { PLAIN };
         let epoch = parse_epoch(inv)?;
         let now = now_ms(inv)?;
         let item = require_item(client, inv.inline_str("item")?).await?;
@@ -5676,14 +5788,19 @@ impl CloseEndpoint {
         let causes = evidence::causes(inv, client, &item).await?;
         evidence::refuse_without_a_close_event(client, &item, &evidence, "evidence").await?;
         evidence::refuse_without_a_close_event(client, &item, &causes, "causedBy").await?;
-        // A holder's fenced close (ledger #3205) closes only under the claim it names.
-        check_fence(&item, epoch)?;
         // ★ THE ITEM'S CLOSE CONDITION (ledger #4825), for `done` on an open item: refused here,
         // with nothing written, when it does not hold and no override is sent; when it holds,
         // its missing query rides in every operation of the update below, so a party reopened
         // or an acknowledgment withdrawn between this read and the write leaves nothing written.
         let override_reason = inv.optional_str("override")?;
-        let gate = condition::gate(client, &item, name, override_reason, &self.kinds).await?;
+        let gate = match condition::gate(client, &item, name, override_reason, &self.kinds).await {
+            Err(Error::Conflict(_)) if guard.active() || epoch.is_some() => {
+                return Err(guard
+                    .miss(client, &item.iri, "closed", epoch, Some(&self.kinds))
+                    .await?)
+            }
+            other => other?,
+        };
         // The configured write shapes (ledger #3724), on the close's would-be status event.
         crate::shapes::check(
             inv,
@@ -5740,10 +5857,8 @@ impl CloseEndpoint {
         // it found. Each writes an IRI minted here, and reading those back is how this
         // request learns what it did.
         //
-        // ★ A FENCED close (ledger #3205) carries its fence in every operation, and the claim
-        // it names is retracted LAST, `claimedBy` after every other field: each operation
-        // finds the claim the fence names until the close is otherwise complete, so the batch
-        // lands whole or not at all.
+        // A fenced close (ledger #3205) checks the claim in the first operation
+        // when there is a marker, otherwise in each operation up to the release.
         let who = attribution::resolve(inv, client, self.participants.as_deref(), Dates::None, now)
             .await?;
         // ★ An import principal may date the close at its source (ledger #2819), as it may
@@ -5782,12 +5897,30 @@ impl CloseEndpoint {
             let event_iri = events.mint(now)?;
             let marker = format!("{event_iri}:condition-held");
             let (check, linked) = gate.check(client, &item.iri, &self.kinds).await?;
-            let fence = format!(
-                "{} {} {}",
-                fence_clause(&item.iri, epoch),
-                events.unchanged(),
-                gate.guard(&item.iri, &marker)
-            );
+            let marker_gate = if gate.checked() || guard.active() {
+                condition::Gate::Checked
+            } else {
+                condition::Gate::Free
+            };
+            let stable = format!("{} {}", fence_clause(&item.iri, epoch), events.unchanged());
+            let (first, fence) = if marker_gate.checked() {
+                let status = if guard.active() {
+                    format!(
+                        "<{}> <{}> <{}> .",
+                        item.iri,
+                        v::STATUS,
+                        if item.open { v::OPEN } else { v::CLOSED }
+                    )
+                } else {
+                    String::new()
+                };
+                (
+                    format!("{status} {stable} {check} {}", guard.clause(&item.iri)),
+                    marker_gate.guard(&item.iri, &marker),
+                )
+            } else {
+                (String::new(), stable)
+            };
             let still_open = format!(
                 "FILTER NOT EXISTS {{ <{}> <{}> <{}> }} {fence}",
                 item.iri,
@@ -5808,7 +5941,7 @@ impl CloseEndpoint {
             let record = client.ledger().comment(&mint_id(now)?);
             let mut ops = vec![
                 // The close condition, checked once, first (ledger #4825).
-                gate.open_op(client, &item.iri, &marker, &check),
+                marker_gate.open_op(client, &item.iri, &marker, &first),
                 // ★ A close that finds the item already closed edits its verdict and writes no
                 // status event, so the count the cross-ledger mirror is versioned by would not
                 // move, and two such closes could land their mirror writes in either order
@@ -5904,7 +6037,7 @@ impl CloseEndpoint {
                     .chain([&v::CLAIMED_BY])
                     .map(|field| retract_when(client, &item.iri, field, &fence)),
             );
-            ops.push(gate.close_op(client, &item.iri, &marker));
+            ops.push(marker_gate.close_op(client, &item.iri, &marker));
             // The check's names are prefixed, so the update declares them once, ahead.
             let update = if !gate.checked() {
                 batch(&ops)
@@ -5932,12 +6065,21 @@ impl CloseEndpoint {
                 }
                 other => other?,
             }
-            let here = client
-                .ask(&format!(
-                    "ASK {{ {} }}",
-                    client.in_graph(&format!("<{event_iri}> <{}> ?any", v::ext::TYPE))
-                ))
-                .await?;
+            let here = guard::recorded(client, &event_iri).await?;
+            if (guard.active() || epoch.is_some()) && !here {
+                if found_closed && guard::recorded(client, &edit_event_iri).await? {
+                    break false;
+                }
+                return Err(guard
+                    .miss(
+                        client,
+                        &item.iri,
+                        "closed",
+                        epoch,
+                        gate.checked().then_some(&self.kinds),
+                    )
+                    .await?);
+            }
             records.push(record);
             // ★ A close the condition's guard refused wrote nothing and left the item open:
             // refused from a fresh read, or made again when the condition holds now.
@@ -5967,13 +6109,6 @@ impl CloseEndpoint {
                 return Err(status_kept_changing(&item, "close"));
             }
         };
-        // A fenced close records its own close or nothing at all: none means its claim
-        // changed between the read and the write, and the fence refused every operation.
-        if let Some(epoch) = epoch {
-            if !closed_here {
-                return Err(fence_refusal_now(client, &item, epoch).await);
-            }
-        }
         // ★ AND NO PLACE OUTLIVES THE CLOSE (the hub re-review of PR 157). The item stays open
         // until the close's update lands, so a join that read it open could add a place after
         // the places were read above. Once the close stands, nothing more can join (a join's
@@ -6083,6 +6218,7 @@ impl CloseEndpoint {
                     "the closing note",
                 )
                 .input(ledger_arg("close"))
+                    .input(guard::argument())
                     .summary(
                         "Set the status to closed, record why, and release any claim. Needs \
                          `urn:cap:ledger:close:{ledger}` or `urn:cap:ledger:write:{ledger}`.",
@@ -6170,6 +6306,7 @@ impl Endpoint for ReopenEndpoint {
             return Err(unsupported("ledger-reopen", inv.request.verb));
         }
         let client = StoreClient::new(inv, ledger_for(inv, Need::Close)?);
+        guard::declared(inv, self.describe())?;
         under_token!(inv, &client, "reopen", &self.tokens, |token| self
             .reopen(inv, &client, token)
             .await)
@@ -6201,6 +6338,7 @@ impl ReopenEndpoint {
         let mut who =
             attribution::resolve(inv, client, self.participants.as_deref(), Dates::Event, now)
                 .await?;
+        let guard = guard::Guard::read(inv)?;
         // A reopen an import principal dated at its source (ledger #2939), as a close may be:
         // the status event and a note carry the date, and `modified` moves only forward.
         let claimed = attribution::resolve_claimed(
@@ -6222,6 +6360,35 @@ impl ReopenEndpoint {
         // under the store's write lock exactly one update finds it closed. Reading back the
         // event IRI minted here is how this request learns whether it was that one.
         across::require_mirror_grants(inv, client, &item).await?;
+        let note = inv
+            .optional_str("content")?
+            .map(str::trim)
+            .filter(|note| !note.is_empty());
+        // An already-open reopen has no status event to witness success.
+        // Its only possible write, the note, must itself require the marker.
+        let open_note = if guard.active() && item.open {
+            if let Some(text) = note {
+                let iri = client.ledger().comment(&mint_id(now)?);
+                let mut triples = comment_triples(&iri, &item.iri, text, &who, now);
+                if let Some(token) = token {
+                    let answer = guard.answer(
+                        client,
+                        &item,
+                        "unchanged",
+                        format!(
+                            "{} was already open, so the reopen only added the note\n",
+                            item.short()
+                        ),
+                    )?;
+                    triples.push_str(&token.triples(&answer, now));
+                }
+                Some((iri, triples))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // ★ Its status events are listed, and the batch made again when one lands since the
         // read, as for close (ledger #3256, [`counts::StatusEvents`]).
         let mut attempt = 0;
@@ -6230,12 +6397,35 @@ impl ReopenEndpoint {
             let mut events = counts::StatusEvents::read(client, &item.iri).await?;
             let preserved = events.mint(now)?;
             let event_iri = events.mint(now)?;
+            let gate = if guard.active() {
+                condition::Gate::Checked
+            } else {
+                condition::Gate::Free
+            };
+            let marker = format!("{event_iri}:held");
+            let check = if guard.active() {
+                format!(
+                    "<{}> <{}> <{}> . {} {}",
+                    item.iri,
+                    v::STATUS,
+                    if item.open { v::OPEN } else { v::CLOSED },
+                    events.unchanged(),
+                    guard.clause(&item.iri)
+                )
+            } else {
+                String::new()
+            };
+            let stable = if guard.active() {
+                gate.guard(&item.iri, &marker)
+            } else {
+                events.unchanged()
+            };
             let still_closed = format!(
                 "<{}> <{}> <{}> . {}",
                 item.iri,
                 v::STATUS,
                 v::CLOSED,
-                events.unchanged()
+                stable
             );
             let event = counts::status_event_when(
                 client,
@@ -6252,13 +6442,8 @@ impl ReopenEndpoint {
                 client,
                 &[&item.iri],
                 &batch(&[
-                    counts::preserve_close(
-                        client,
-                        &item.iri,
-                        &preserved,
-                        &events,
-                        &events.unchanged(),
-                    ),
+                    gate.open_op(client, &item.iri, &marker, &check),
+                    counts::preserve_close(client, &item.iri, &preserved, &events, &stable),
                     event,
                     retract_when(client, &item.iri, v::CLOSED_REASON, &still_closed),
                     retract_when(client, &item.iri, v::CLOSED_AT, &still_closed),
@@ -6281,15 +6466,38 @@ impl ReopenEndpoint {
                         &format!("<{}>", v::OPEN),
                         &still_closed,
                     ),
+                    if let Some((iri, triples)) = &open_note {
+                        batch(&[
+                            format!(
+                                "INSERT {{ {} }} WHERE {{ {} }}",
+                                client.in_graph(triples),
+                                client.in_graph(&stable)
+                            ),
+                            touch_dated(client, &item.iri, now, claimed, &stable),
+                            revise(client, &item.iri, iri),
+                        ])
+                    } else {
+                        String::new()
+                    },
+                    gate.close_op(client, &item.iri, &marker),
                 ]),
             )
             .await?;
-            let here = client
-                .ask(&format!(
-                    "ASK {{ {} }}",
-                    client.in_graph(&format!("<{event_iri}> <{}> ?any", v::ext::TYPE))
-                ))
-                .await?;
+            let here = guard::recorded(client, &event_iri).await?;
+            if guard.active() && !here {
+                let accepted = if let Some((iri, _)) = &open_note {
+                    comment_written(client, iri).await?
+                } else {
+                    // Nothing to write on an already-open item without a note.
+                    item.open && guard.matches(&require_item(client, &item.iri).await?)
+                };
+                if !accepted {
+                    return Err(guard
+                        .miss(client, &item.iri, "reopened", None, None)
+                        .await?);
+                }
+                break false;
+            }
             if here || !events.changed(client).await? {
                 break here;
             }
@@ -6298,10 +6506,6 @@ impl ReopenEndpoint {
             }
         };
         let unreached = across::sync(inv, client, &item.iri, None, true, now).await?;
-        let note = inv
-            .optional_str("content")?
-            .map(str::trim)
-            .filter(|note| !note.is_empty());
         let noted = note.is_some();
         let mut said = match (reopened_here, noted) {
             (true, _) => format!("reopened {}\n", item.short()),
@@ -6317,14 +6521,19 @@ impl ReopenEndpoint {
         said.push_str(&across::unreached(&item, &unreached));
         // ★ The answer is known before the note is written (ledger #4059), so a request
         // token's record of it rides in the note's own update.
-        match note {
+        let outcome = if reopened_here {
+            "reopened"
+        } else {
+            "unchanged"
+        };
+        match note.filter(|_| open_note.is_none()) {
             Some(note) => {
                 write_note(client, &item.iri, note, &who, now, token, |_| {
-                    Ok(plain(said))
+                    guard.answer(client, &item, outcome, said)
                 })
                 .await
             }
-            None => Ok(plain(said)),
+            None => guard.answer(client, &item, outcome, said),
         }
     }
 
@@ -6343,6 +6552,7 @@ impl ReopenEndpoint {
                     "the note",
                 )
                 .input(ledger_arg("reopen"))
+                    .input(guard::argument())
                     .summary("Set the status back to open.")
                     .input(item_arg("The item to reopen."))
                     .input(
@@ -6360,6 +6570,8 @@ impl ReopenEndpoint {
                             .optional(),
                     )
                     .input(created_arg("a reopen"))
+                    .input(as_arg(&WRITE_FACES))
+                    .output(JSON)
                     .output(PLAIN),
                 CAP_ANY,
             ))
@@ -6690,12 +6902,30 @@ fn edit_event_naming(
 ) -> Result<String> {
     let event = event_iri(item, "edit", now)?;
     let guard: String = ends.iter().map(|end| live(end)).collect();
-    let mut operations = vec![insert_on_live(
+    Ok(edit_operations(
         client,
-        ends,
+        item,
+        &event,
+        &guard,
         &edit_event_triples(&event, item, kind, who, now),
+        objects,
+    ))
+}
+
+fn edit_operations(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    event: &str,
+    guard: &str,
+    triples: &str,
+    objects: &[EditObject],
+) -> String {
+    let mut operations = vec![format!(
+        "INSERT {{ {} }} WHERE {{ {} }}",
+        client.in_graph(triples),
+        client.in_graph(guard)
     )];
-    operations.push(revise(client, item, &event));
+    operations.push(revise(client, item, event));
     operations.extend(objects.iter().map(|object| {
         format!(
             "INSERT {{ {} }} WHERE {{ {} }}",
@@ -6706,7 +6936,7 @@ fn edit_event_naming(
             client.in_graph(&format!("{guard} {}", object.changes))
         )
     }));
-    Ok(batch(&operations))
+    batch(&operations)
 }
 
 /// The triples of an [`edit_event`], for an update that carries its own guard (a lifecycle
@@ -9272,7 +9502,7 @@ impl Endpoint for PurgeEndpoint {
         // ★ A delete that committed while this purge was in flight (ledger #764): the
         // tombstone is that delete's, and what it archived is purged as for any item deleted
         // earlier, so the answer is the one a purge sent a moment later would have had.
-        let Some(removed) = delete_item(client, &item, reason, author, now, true).await? else {
+        let Some(removed) = delete_item(client, &item, reason, author, now, None).await? else {
             return deleted_earlier(format!("no ledger item at `{}`", item.iri)).await;
         };
         text_index::compact(client).await?;

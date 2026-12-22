@@ -255,8 +255,8 @@ fn an_append_receipt_replays_after_restart_and_item_purge() {
         ok(
             &kernel,
             Verb::Delete,
-            "urn:iki:ledger:item:1",
-            &[("purge", "true")],
+            "urn:iki:ledger:purge",
+            &[("content", "1")],
         );
         first
     };

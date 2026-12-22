@@ -39,6 +39,10 @@ const NS: &str = "https://ikigai-rs.dev/ns/ledger#";
 struct Schedule {
     /// A request to run first, once, when the next live-graph update arrives.
     armed: Mutex<Option<Request>>,
+    /// The first writer's receipt and optional reads before the second writer resumes.
+    receipt: Mutex<Option<Vec<u8>>>,
+    inspect: Mutex<Vec<Request>>,
+    observed: Mutex<Vec<Vec<u8>>>,
     /// How many live-graph updates still to hold at the gate.
     gated: Mutex<usize>,
     /// How many have arrived at it.
@@ -83,7 +87,17 @@ impl Endpoint for BeforeLiveUpdate {
             let first = self.schedule.armed.lock().unwrap().take();
             if let Some(first) = first {
                 let kernel = self.kernel.get().expect("the kernel is set");
-                kernel.issue(first, &Capability::root()).await?;
+                let answer = kernel.issue(first, &Capability::root()).await?;
+                *self.schedule.receipt.lock().unwrap() = Some(answer.bytes.to_vec());
+                let reads = std::mem::take(&mut *self.schedule.inspect.lock().unwrap());
+                for read in reads {
+                    let face = kernel.issue(read, &Capability::root()).await?;
+                    self.schedule
+                        .observed
+                        .lock()
+                        .unwrap()
+                        .push(face.bytes.to_vec());
+                }
             }
             let held = {
                 let mut gated = self.schedule.gated.lock().unwrap();
@@ -634,3 +648,6 @@ fn a_close_landing_inside_a_reopen_of_a_reopened_item_numbers_each_event_once() 
         ["1 closed", "2 open", "3 closed", "4 open"]
     );
 }
+
+#[path = "close_race/guarded.rs"]
+mod guarded;
