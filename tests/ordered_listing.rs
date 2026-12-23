@@ -1122,3 +1122,36 @@ fn a_full_minute_leaf_is_still_copied_whole_by_a_write() {
         "{message}: the write no longer copies the whole leaf: flip this test and close point 3a"
     );
 }
+
+/// Rework 5, point 9: a forged cursor is refused with InvalidArgument, never sliced. The first
+/// is the hex of `v1|default|open-modified|a` and ten `é`: before the check, the page walk cut
+/// its key inside a multi-byte character and panicked.
+#[test]
+fn a_forged_cursor_is_refused() {
+    let kernel = fixture(4);
+    assert!(backfill(&kernel));
+    let hex = |raw: &str| -> String { raw.bytes().map(|b| format!("{b:02x}")).collect() };
+    let digits = "1".repeat(35);
+    for raw in [
+        format!("v1|default|open-modified|a{}", "é".repeat(10)),
+        "v1|default|open-modified|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        format!(
+            "v1|default|open-modified|{}|urn:iki:ledger:default:item:x",
+            "1".repeat(34)
+        ),
+        format!("v1|default|open-modified|{digits}|urn:iki:ledger:other:item:x"),
+        format!("v1|default|open-modified|{digits}|urn:iki:ledger:default:item:x>y"),
+        format!("v1|default|open-modified|{digits}"),
+    ] {
+        let answer = try_verb(
+            &kernel,
+            Verb::Source,
+            "urn:iki:ledger:items",
+            &[("as", "application/json"), ("cursor", &hex(&raw))],
+        );
+        assert!(
+            matches!(answer, Err(Error::InvalidArgument { ref name, .. }) if name == "cursor"),
+            "{raw}: {answer:?}"
+        );
+    }
+}

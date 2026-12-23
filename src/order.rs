@@ -482,6 +482,29 @@ pub fn encode_cursor(ledger: &str, set: Set, key: &str) -> String {
     raw.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The digits of a key before its `|`: 17 of time (to the millisecond) and 18 of number.
+const KEY_DIGITS: usize = 35;
+
+/// Whether `key` has the shape [`key`] gives in `ledger`: exactly [`KEY_DIGITS`] ASCII digits,
+/// `|`, and an item IRI of this ledger whose id holds no character an IRI or the trie's
+/// literals cannot carry. Checked before any slicing, so a forged cursor (one ending inside a
+/// multi-byte character, say) is refused, never sliced.
+fn cursor_key_is_well_formed(key: &str, ledger: &str) -> bool {
+    let Some((digits, iri)) = key.split_once('|') else {
+        return false;
+    };
+    let head = format!("urn:iki:ledger:{ledger}:item:");
+    let Some(id) = iri.strip_prefix(&head) else {
+        return false;
+    };
+    digits.len() == KEY_DIGITS
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
 /// Read a cursor back, refusing one from another listing shape or one that is not a cursor.
 pub fn decode_cursor(text: &str, ledger: &str, set: Set) -> Result<String> {
     let bad = |detail: &str| Error::InvalidArgument {
@@ -499,7 +522,7 @@ pub fn decode_cursor(text: &str, ledger: &str, set: Set) -> Result<String> {
     let mut parts = raw.splitn(4, '|');
     let (v, l, s, k) = (parts.next(), parts.next(), parts.next(), parts.next());
     match (v, l, s.and_then(Set::parse), k) {
-        (Some("v1"), Some(l), Some(s), Some(k)) if k.len() > LEAF => {
+        (Some("v1"), Some(l), Some(s), Some(k)) => {
             if l != ledger || s != set {
                 Err(bad(&format!(
                     "this cursor pages another listing (ledger {l}, {}); it cannot continue \
@@ -507,6 +530,8 @@ pub fn decode_cursor(text: &str, ledger: &str, set: Set) -> Result<String> {
                     s.name(),
                     set.name()
                 )))
+            } else if !cursor_key_is_well_formed(k, ledger) {
+                Err(bad("not a cursor this listing issued"))
             } else {
                 Ok(k.to_string())
             }
