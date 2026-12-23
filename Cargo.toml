@@ -148,6 +148,9 @@ ikigai-conformance = "0.16.0"
 # and `store-dump` (ledger #2111). 0.4.0 shares core 0.3.0, with the fixes above; 0.5.0 adds
 # `store-graph-written` and per-graph freshness (ledger #2916); 0.6.0 shares core 0.4.0.
 ikigai-store = { version = "0.7.1", features = ["persistent", "text-index"] }
+# The store's own SPARQL algebra (the same `spargebra` it parses with), so a unit test can
+# measure the ordered listing's maintenance with `ikigai_store::budget::measure_update`.
+spargebra = "0.4.9"
 # `TurtleRenderer` for the `Meta` face. ⚠ Without a JSON meta renderer the engine's pipe
 # routing cannot be observed at all (it fails open onto an input named `in`), so the
 # conformance kernel is built with `Kernel::with_meta_renderer`, never `Kernel::new`.

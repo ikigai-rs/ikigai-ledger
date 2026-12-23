@@ -1185,3 +1185,22 @@ fn a_comment_quoting_a_malformed_item_iri_lands_and_keeps_the_marker() {
         "the comment did not land: {item}"
     );
 }
+
+/// Rework 5, point 5: a `blocks` link between two open, keyed items names both, lands, and
+/// leaves the sets equal to a backfill. ⚠ Ignored: it FAILS today. The store refuses the
+/// whole update at 1,043 algebra nodes (two open items' maintenance, 952, plus the link's own
+/// 91) against 1,024, so the measured cap is one item and the remedy is the hub's choice
+/// (the PR's `## Choices for the hub`).
+#[test]
+#[ignore = "the store's algebra bound refuses it; a choice for the hub (rework 5 point 5)"]
+fn a_link_between_two_open_items_lands_and_maintains_the_sets() {
+    maintained(&fixture(6), "link", |k| {
+        try_verb(
+            k,
+            Verb::Sink,
+            "urn:iki:ledger:link",
+            &[("item", "1"), ("content", "2"), ("type", "blocks")],
+        )
+        .expect("the link lands");
+    });
+}

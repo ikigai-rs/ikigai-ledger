@@ -661,6 +661,65 @@ pub mod test_hooks {
 #[cfg(test)]
 mod tests {
 
+    /// The old places of item `id` in `sets`, as the place read returns them.
+    fn places(id: &str, sets: &[Set]) -> Vec<String> {
+        sets.iter()
+            .map(|set| {
+                format!(
+                    "{} {}|urn:iki:ledger:default:item:{id}",
+                    node("default", *set, "202612220931"),
+                    "7".repeat(35)
+                )
+            })
+            .collect()
+    }
+
+    /// The store's algebra nodes, operations and text bytes for `ops`.
+    fn cost(ops: &str) -> (usize, usize, usize) {
+        let update = spargebra::SparqlParser::new()
+            .parse_update(ops)
+            .expect("the maintenance parses");
+        let nodes = ikigai_store::budget::measure_update(&update).nodes();
+        (nodes, update.operations.len(), ops.len())
+    }
+
+    /// Rework 5, point 5: one item's maintenance measured with the store's own counter against
+    /// [`ikigai_store::budget::MAX_ALGEBRA_NODES`].
+    #[test]
+    fn the_maintenance_fits_the_stores_algebra_bound() {
+        let g = "urn:iki:ledger:graph:default";
+        let all = [
+            Set::AllModified,
+            Set::OpenModified,
+            Set::AllCreated,
+            Set::OpenCreated,
+        ];
+        let open = maintenance(g, "default", "1", &places("1", &all));
+        let closed = maintenance(
+            g,
+            "default",
+            "1",
+            &places("1", &[Set::AllModified, Set::AllCreated]),
+        );
+        let new = maintenance(g, "default", "1", &[]);
+        for (name, ops) in [("open", &open), ("closed", &closed), ("new", &new)] {
+            let (nodes, operations, bytes) = cost(ops);
+            eprintln!("maintenance, {name} item: {nodes} algebra nodes, {operations} operations, {bytes} bytes");
+        }
+        // The figures the design note and the PR state (rework 5 point 5). Two open items
+        // take 952 of the 1,024 nodes, which leaves a writer 72: a link's own operations take
+        // 91 (`a_link_between_two_open_items_lands_and_maintains_the_sets`), so the cap that
+        // fits every writer is ONE item, under 2. The remedy is the hub's choice.
+        assert_eq!(cost(&open).0, 476);
+        assert_eq!(cost(&closed).0, 364);
+        assert_eq!(cost(&new).0, 245);
+        let two = format!(
+            "{open} ;\n{}",
+            maintenance(g, "default", "2", &places("2", &all))
+        );
+        assert!(cost(&two).0 + 91 > ikigai_store::budget::MAX_ALGEBRA_NODES);
+    }
+
     /// Rework 5, point 3b: a ledger named `node` holds `:node:` twice in its node IRIs; the
     /// place still parses, its edges are its own, and a foreign or malformed leaf does not.
     #[test]
