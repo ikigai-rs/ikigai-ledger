@@ -383,8 +383,8 @@ pub(crate) async fn update_in(
 ) -> Result<()> {
     // ★ The one choke point of every ledger write (ledger #4995). With the switch ON, a write
     // whose writer passes its item IRIs maintains their members in the SAME update, after its own
-    // operations (`crate::order::maintenance`); a write that names no item (a migration, a
-    // bulk sweep) clears the validity marker instead. With the switch OFF every write clears the
+    // operations (`crate::order::maintenance`); a write that names no item, or more than
+    // `crate::order::MAINTAINED_ITEMS`, clears the validity marker instead. With the switch OFF every write clears the
     // marker, so a process with the switch off cannot write past a backfilled marker.
     let extended;
     let update = match crate::order::live_ledger(graph) {
@@ -405,6 +405,12 @@ pub(crate) async fn update_in(
             {
                 let mut seen = std::collections::HashSet::new();
                 items.retain(|id| seen.insert(id.clone()));
+            }
+            // ★ The store counts the algebra of the whole update against its bound: a write
+            // naming more items than one update can maintain (a sweep, a migration) clears the
+            // marker instead, and lands (`crate::order::MAINTAINED_ITEMS` says why the number).
+            if items.len() > crate::order::MAINTAINED_ITEMS {
+                items.clear();
             }
             // ★ Read each named item's current place just before the write (rework 4), so the
             // maintenance can name its old entries as constants and the store's scoped door
@@ -434,6 +440,8 @@ pub(crate) async fn update_in(
         }
         None => update,
     };
+    #[cfg(feature = "test-hooks")]
+    crate::order::test_hooks::record(update);
     let target = ikigai_core::Iri::parse(STORE_GRAPH_UPDATE).expect("a constant IRI");
     inv.issue(
         Request::new(Verb::Sink, target)

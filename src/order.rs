@@ -213,20 +213,6 @@ impl Place {
     fn leaf(&self) -> String {
         format!("{}{}", self.base, self.digits)
     }
-
-    /// The trie edges on this entry's path, deepest first: (parent node, segment, child node).
-    fn edges(&self) -> Vec<(String, String, String)> {
-        let mut out = Vec::new();
-        for level in (1..CUTS.len()).rev() {
-            let (from, to) = (CUTS[level - 1], CUTS[level]);
-            out.push((
-                format!("{}{}", self.base, &self.digits[..from]),
-                self.digits[from..to].to_string(),
-                format!("{}{}", self.base, &self.digits[..to]),
-            ));
-        }
-        out
-    }
 }
 
 /// The SPARQL operations, appended to a writer's own update (so they run in its transaction,
@@ -235,179 +221,227 @@ impl Place {
 /// values.
 ///
 /// ★ **Every old entry is a CONSTANT.** The store's scoped door copies, for each pattern of an
-/// update, the quads that agree with that pattern's constants; a pattern such as
-/// `?leaf <orderMember> ?rest` would copy every member of every set, and past
-/// `max_scoped_copy_quads` the store refuses the write. Named by leaf, member string and node,
-/// the old entries copy only this item's place and its leaves' and nodes' own quads.
+/// update, the quads that agree with that pattern's constants (or with the IRIs a `VALUES`
+/// block in the pattern's own group lists for its subject); a pattern such as
+/// `?leaf <orderMember> ?rest` with nothing listing `?leaf` would copy every member of every
+/// set, and past `max_scoped_copy_quads` the store refuses the write. Named by leaf, member
+/// string and node, the old entries copy only this item's place and its leaves' and nodes'
+/// own quads.
 ///
 /// ★ **The guard.** The place was read before the write, outside its transaction. The first
 /// operation checks, inside it, that the item's `orderAt` values are still exactly `old`, and
-/// raises a flag on the item's projection subject only then; every maintenance operation
-/// requires the flag. If another write moved the item in between, nothing is maintained and
-/// the marker is cleared instead (the slow, correct path: the next listing takes the SPARQL
-/// query until a backfill). The store applies updates one at a time under its single write
-/// lock, so this needs a second writer to land between this writer's read and its update;
-/// rare, and safe when it happens.
+/// only then removes them and raises a flag on the item's projection subject; every later
+/// maintenance operation requires the flag. If another write moved the item in between,
+/// nothing is maintained and the marker is cleared instead (the slow, correct path: the next
+/// listing takes the SPARQL query until a backfill). The store applies updates one at a time
+/// under its single write lock, so this needs a second writer to land between this writer's
+/// read and its update; rare, and safe when it happens.
 ///
-/// 0. Raise the flag when the place is unchanged.
-/// 1. Remove the old members.
-/// 2. Prune the edges those members leave empty, leaf first, so the trie equals a backfill.
-/// 3. Remove the old `orderAt`.
-/// 4. Insert the new members, their trie edges (an edge that exists adds nothing) and
+/// ★ **Written for the store's algebra bound** (rework 5, third session). The store counts the
+/// algebra of a whole update against 1,024 nodes, and only a `DELETE`/`INSERT … WHERE` counts:
+/// `DELETE DATA`, `INSERT DATA` and the rows of a `VALUES` table cost nothing. So each step is
+/// one operation over a `VALUES` table, never a pattern per set or per edge, and the inverted
+/// digits of a descending key are one subtraction, never a lookup per digit.
+/// [`MAINTAINED_ITEMS`] items fit one update beside the largest writer's own operations.
+///
+/// 1. Guard: when the place is unchanged, remove the old members and the old `orderAt`, and
+///    raise the flag.
+/// 2. Prune the trie edges those members leave empty, in one operation: an edge goes when
+///    nothing is left below it but the removed path (no other child on any node of the path
+///    below the edge, and no member left in the path's leaf), so the trie equals a backfill.
+/// 3. Insert the new members, their trie edges (an edge that exists adds nothing) and
 ///    `orderAt`, computed in the store from the item's number, status and times exactly as
 ///    [`key`] computes them. An item with a malformed time or number gets no key.
-/// 5. Clear the marker when the item is live but got no key: the sets no longer hold every item.
-/// 6. Clear the marker when the flag is down (the place changed), and lower the flag.
+/// 4. Clear the marker when the flag is down (the place changed, or was not this crate's), or
+///    when the item is live but got no key: the sets are no longer known to be whole.
+/// 5. Lower the flag (`DELETE DATA`).
 pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> String {
     let item = format!("urn:iki:ledger:{ledger}:item:{id}");
     let subject = item_subject(ledger, id);
     let g = |body: &str| format!("GRAPH <{graph}> {{ {body} }}");
+    let flag = format!("<{subject}> <{ORDER_GUARD}> true");
     let places: Option<Vec<Place>> = old.iter().map(|at| Place::parse(ledger, at)).collect();
     let mut ops = Vec::new();
-    let flag = "<SUBJECT> <GUARD> true";
-    // 0. The guard: exactly the place read, no more and no less. An entry this crate did not
-    // write (unparsable) never matches, so the flag stays down and the marker is cleared.
+    // An entry this crate did not write (unparsable) never matches: the flag stays down, and
+    // step 4 clears the marker.
     if let Some(places) = &places {
+        // 1. The guard: exactly the place read, no more and no less.
         let present: String = places
             .iter()
-            .map(|p| format!("<SUBJECT> <ORDER_AT> {} . ", literal(&p.at)))
+            .map(|p| format!("<{subject}> <{ORDER_AT}> {} . ", literal(&p.at)))
             .collect();
         let listed: Vec<String> = places.iter().map(|p| literal(&p.at)).collect();
         let extra = if listed.is_empty() {
-            "FILTER NOT EXISTS { <SUBJECT> <ORDER_AT> ?other }".to_string()
+            format!("FILTER NOT EXISTS {{ <{subject}> <{ORDER_AT}> ?other }}")
         } else {
             format!(
-                "FILTER NOT EXISTS {{ <SUBJECT> <ORDER_AT> ?other FILTER(?other NOT IN ({})) }}",
+                "FILTER NOT EXISTS {{ <{subject}> <{ORDER_AT}> ?other FILTER(?other NOT IN ({})) }}",
                 listed.join(", ")
             )
         };
-        ops.push(format!(
-            "INSERT {{ {} }} WHERE {{ {} }}",
-            g(flag),
-            g(&format!("{present}{extra}"))
-        ));
-        if !places.is_empty() {
-            // 1. The old members.
-            let members: String = places
-                .iter()
-                .map(|p| format!("<{}> <MEMBER> {} . ", p.leaf(), literal(&p.rest)))
-                .collect();
-            ops.push(format!(
-                "DELETE {{ {} }} WHERE {{ {} }}",
-                g(&members),
-                g(flag)
-            ));
-            // 2. Empty edges on the old paths, deepest first.
-            for place in places {
-                for (parent, seg, child) in place.edges() {
-                    ops.push(format!(
-                        "DELETE {{ {} }} WHERE {{ {} }}",
-                        g(&format!("<{parent}> <CHILD> {}", literal(&seg))),
-                        g(&format!(
-                            "{flag} . <{parent}> <CHILD> {} . \
-                                 FILTER NOT EXISTS {{ <{child}> <CHILD> ?anyChild }} \
-                                 FILTER NOT EXISTS {{ <{child}> <MEMBER> ?anyMember }}",
-                            literal(&seg)
-                        ))
-                    ));
-                }
-            }
-            // 3. The old orderAt.
-            let ats: String = places
-                .iter()
-                .map(|p| format!("<SUBJECT> <ORDER_AT> {} . ", literal(&p.at)))
-                .collect();
-            ops.push(format!("DELETE {{ {} }} WHERE {{ {} }}", g(&ats), g(flag)));
-        }
-    }
-    // 4. The new members, from the state the writer left.
-    let canon = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?Z$";
-    let invert = |var: &str, len: usize| {
-        let digits: Vec<String> = (1..=len)
-            .map(|i| {
+        let removed: String = places
+            .iter()
+            .map(|p| {
                 format!(
-                    "SUBSTR(\"9876543210\", <http://www.w3.org/2001/XMLSchema#integer>(SUBSTR({var}, {i}, 1)) + 1, 1)"
+                    "<{}> <{MEMBER}> {} . <{subject}> <{ORDER_AT}> {} . ",
+                    p.leaf(),
+                    literal(&p.rest),
+                    literal(&p.at)
                 )
             })
             .collect();
-        format!("CONCAT({})", digits.join(", "))
-    };
-    let mut edges = String::new();
-    for level in 1..CUTS.len() {
-        edges.push_str(&format!("?n{} <CHILD> ?s{level} . ", level - 1));
-    }
-    let mut binds = String::new();
-    for level in 1..CUTS.len() {
-        let (from, to) = (CUTS[level - 1], CUTS[level]);
-        binds.push_str(&format!(
-            "BIND(IRI(CONCAT(?base, SUBSTR(?key, 1, {from}))) AS ?n{}) BIND(SUBSTR(?key, {}, {}) AS ?s{level}) ",
-            level - 1,
-            from + 1,
-            to - from
+        let delete = if removed.is_empty() {
+            String::new()
+        } else {
+            format!("DELETE {{ {} }} ", g(&removed))
+        };
+        ops.push(format!(
+            "{delete}INSERT {{ {} }} WHERE {{ {} }}",
+            g(&flag),
+            g(&format!("{present}{extra}"))
         ));
+        // 2. The empty edges on the old paths, in one operation.
+        if !places.is_empty() {
+            ops.push(prune(&g, &flag, places));
+        }
     }
+    ops.push(insert(&g, &flag, ledger, &item, &subject));
+    // 4. The marker.
+    let marker = marker(ledger);
     ops.push(format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        g(&format!("<{marker}> <{VALID}> ?valid")),
+        g(&format!(
+            "<{marker}> <{VALID}> ?valid FILTER(NOT EXISTS {{ {flag} }} || \
+             (EXISTS {{ <{item}> a <{NS}Item> }} && NOT EXISTS {{ <{subject}> <{ORDER_AT}> ?anyAt }}))"
+        ))
+    ));
+    // 5. Lower the flag: data, so it costs no algebra.
+    ops.push(format!("DELETE DATA {{ {} }}", g(&flag)));
+    ops.join(" ;\n")
+}
+
+/// Step 2 of [`maintenance`]: one operation that removes every edge of the old paths that
+/// leads to nothing but the removed members. Edge `(parent, segment)` to `child` goes when no
+/// node from `child` down to the path's leaf has a child other than the path's own next
+/// segment, and the leaf holds no member: then everything below it was the removed path. One
+/// `WHERE`, evaluated before any of its deletions, so no cascade of operations is needed.
+///
+/// Each `VALUES` table lists node IRIs in the same group as the pattern it narrows, inside
+/// the `EXISTS` too, so the scoped door copies each listed node's own edges and members only.
+fn prune(g: &impl Fn(&str) -> String, flag: &str, places: &[Place]) -> String {
+    let mut edges = String::new();
+    let mut below = String::new();
+    let mut leaves = String::new();
+    for place in places {
+        let nodes: Vec<String> = CUTS
+            .iter()
+            .map(|cut| format!("<{}{}>", place.base, &place.digits[..*cut]))
+            .collect();
+        let seg = |level: usize| literal(&place.digits[CUTS[level - 1]..CUTS[level]]);
+        let leaf = &nodes[CUTS.len() - 1];
+        for level in 1..CUTS.len() {
+            let child = &nodes[level];
+            edges.push_str(&format!("({} {} {child}) ", nodes[level - 1], seg(level)));
+            for (k, below_node) in nodes.iter().enumerate().take(CUTS.len() - 1).skip(level) {
+                below.push_str(&format!("({child} {below_node} {}) ", seg(k + 1)));
+            }
+            leaves.push_str(&format!("({child} {leaf}) "));
+        }
+    }
+    let rest = if below.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "FILTER NOT EXISTS {{ VALUES (?under ?n ?keep) {{ {below}}} ?n <{CHILD}> ?x \
+             FILTER(?under = ?c && ?x != ?keep) }} "
+        )
+    };
+    format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        g(&format!("?p <{CHILD}> ?s")),
+        g(&format!(
+            "{flag} . VALUES (?p ?s ?c) {{ {edges}}} ?p <{CHILD}> ?s . {rest}\
+             FILTER NOT EXISTS {{ VALUES (?under ?leaf) {{ {leaves}}} ?leaf <{MEMBER}> ?m \
+             FILTER(?under = ?c) }}"
+        ))
+    )
+}
+
+/// Step 3 of [`maintenance`]: the new members, from the state the writer left, in one
+/// operation over a `VALUES` table of the four sets and one of the five trie levels.
+///
+/// The inverted digits of a descending key (`9 - d` per digit) are `99…9 - n` as one integer,
+/// zero-padded back to its width: 17 digits of time and 18 of number both fit `xsd:integer`
+/// (64 bits), so one subtraction replaces a lookup per digit.
+fn insert(
+    g: &impl Fn(&str) -> String,
+    flag: &str,
+    ledger: &str,
+    item: &str,
+    subject: &str,
+) -> String {
+    let canon = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?Z$";
+    let xsd_integer = "<http://www.w3.org/2001/XMLSchema#integer>";
+    let pad = |var: &str, width: usize| {
+        format!(
+            "SUBSTR(CONCAT(\"{}\", {var}), STRLEN({var}) + 1)",
+            "0".repeat(width)
+        )
+    };
+    let levels: String = (1..CUTS.len())
+        .map(|level| format!("({} {}) ", CUTS[level - 1], CUTS[level] - CUTS[level - 1]))
+        .collect();
+    format!(
         "INSERT {{ {} }} WHERE {{ {} }}",
         g(&format!(
-            "{edges}?leaf <MEMBER> ?rest . <SUBJECT> <ORDER_AT> ?at ."
+            "?n <{CHILD}> ?seg . ?leaf <{MEMBER}> ?rest . <{subject}> <{ORDER_AT}> ?at ."
         )),
         g(&format!(
-            "<SUBJECT> <GUARD> true . \
-             <ITEM> a <{NS}Item> ; <{NS}number> ?number ; <{NS}status> ?status ; \
+            "{flag} . \
+             <{item}> a <{NS}Item> ; <{NS}number> ?number ; <{NS}status> ?status ; \
              <{DCT}created> ?created ; <{DCT}modified> ?modified . \
-             VALUES ?set {{ \"all-modified\" \"open-modified\" \"all-created\" \"open-created\" }} \
-             FILTER(STRSTARTS(?set, \"all-\") || ?status = <{NS}open>) \
-             BIND(STR(IF(STRENDS(?set, \"-modified\"), ?modified, ?created)) AS ?t) \
+             VALUES (?set ?descending ?all) {{ (\"all-modified\" true true) \
+             (\"open-modified\" true false) (\"all-created\" false true) \
+             (\"open-created\" false false) }} \
+             FILTER(?all || ?status = <{NS}open>) \
+             BIND(STR(IF(?descending, ?modified, ?created)) AS ?t) \
              FILTER(REGEX(?t, \"{canon}\")) \
              BIND(CONCAT(REPLACE(SUBSTR(?t, 1, 19), \"[^0-9]\", \"\"), \
                          SUBSTR(CONCAT(REPLACE(SUBSTR(?t, 21), \"Z\", \"\"), \"000\"), 1, 3)) AS ?d) \
              BIND(STR(?number) AS ?ns) \
              FILTER(REGEX(?ns, \"^[0-9]{{1,18}}$\")) \
-             BIND(SUBSTR(CONCAT(\"000000000000000000\", ?ns), STRLEN(?ns) + 1) AS ?num) \
-             BIND(IF(STRENDS(?set, \"-modified\"), {}, ?d) AS ?time) \
-             BIND(CONCAT(?time, {}, \"|\", STR(<ITEM>)) AS ?key) \
+             BIND(STR({max_time} - {xsd_integer}(?d)) AS ?di) \
+             BIND(STR({max_number} - {xsd_integer}(?ns)) AS ?ni) \
+             BIND(CONCAT(IF(?descending, {}, ?d), {}, \"|\", STR(<{item}>)) AS ?key) \
              BIND(CONCAT(\"urn:iki:ledger:{ledger}:order:set:\", ?set, \":node:\") AS ?base) \
-             {binds}\
              BIND(IRI(CONCAT(?base, SUBSTR(?key, 1, {LEAF}))) AS ?leaf) \
              BIND(SUBSTR(?key, {}) AS ?rest) \
-             BIND(CONCAT(STR(?leaf), \" \", ?rest) AS ?at)",
-            invert("?d", 17),
-            invert("?num", 18),
-            LEAF + 1
+             BIND(CONCAT(STR(?leaf), \" \", ?rest) AS ?at) \
+             VALUES (?from ?width) {{ {levels}}} \
+             BIND(IRI(CONCAT(?base, SUBSTR(?key, 1, ?from))) AS ?n) \
+             BIND(SUBSTR(?key, ?from + 1, ?width) AS ?seg)",
+            pad("?di", 17),
+            pad("?ni", 18),
+            LEAF + 1,
+            max_time = "9".repeat(17),
+            max_number = "9".repeat(18),
         ))
-    ));
-    // 5. A live item without a key: the sets are no longer whole.
-    ops.push(format!(
-        "DELETE {{ {} }} WHERE {{ {} }}",
-        g(&format!("<{}> <{VALID}> ?valid", marker(ledger))),
-        g(&format!(
-            "<{}> <{VALID}> ?valid . <ITEM> a <{NS}Item> . \
-             FILTER NOT EXISTS {{ <SUBJECT> <ORDER_AT> ?anyAt }}",
-            marker(ledger)
-        ))
-    ));
-    // 6. The place changed between the read and the write (or was not this crate's): the sets
-    // are no longer known to be whole. Then lower the flag.
-    ops.push(format!(
-        "DELETE {{ {} }} WHERE {{ {} }}",
-        g(&format!("<{}> <{VALID}> ?valid", marker(ledger))),
-        g(&format!(
-            "<{}> <{VALID}> ?valid . FILTER NOT EXISTS {{ {flag} }}",
-            marker(ledger)
-        ))
-    ));
-    ops.push(format!(
-        "DELETE WHERE {{ {} }}",
-        g("<SUBJECT> <GUARD> ?flag")
-    ));
-    ops.join(" ;\n")
-        .replace("<SUBJECT>", &format!("<{subject}>"))
-        .replace("<ITEM>", &format!("<{item}>"))
-        .replace("<MEMBER>", &format!("<{MEMBER}>"))
-        .replace("<CHILD>", &format!("<{CHILD}>"))
-        .replace("<ORDER_AT>", &format!("<{ORDER_AT}>"))
-        .replace("<GUARD>", &format!("<{ORDER_GUARD}>"))
+    )
 }
+
+/// How many items one update may maintain; a write naming more clears the marker instead, and
+/// lands (rework 5, third session).
+///
+/// ★ **Why 3.** The store refuses an update past 1,024 algebra nodes
+/// (`ikigai_store::budget::MAX_ALGEBRA_NODES`). Measured with the store's own counter, one
+/// item's maintenance is at most 119 nodes (an open, keyed item), and the largest whole update
+/// of a common writer is a close's, 665 nodes with its one item maintained. Three items keep
+/// that writer at 903, leaving more than 100 spare; four would take it to 1,022. The link
+/// names two items (329 nodes). The wait sweep (up to 128 items) and the closedAt migration
+/// (up to 400) name more, and clear the marker. Pinned by
+/// `tests/ordered_listing.rs`, `the_writers_whole_updates_fit_the_stores_algebra_bound`.
+pub const MAINTAINED_ITEMS: usize = 3;
 
 /// The clause a writer appends to its update so the marker goes in the same transaction.
 pub(crate) fn invalidation(graph: &str, ledger: &str) -> String {
@@ -644,6 +678,38 @@ pub mod test_hooks {
         *BETWEEN.lock().unwrap() = Some((needle.to_string(), Box::new(hook)));
     }
 
+    thread_local! {
+        static RECORDED: std::cell::RefCell<Option<Vec<String>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Record, on this thread, the whole text of every update a writer sends through
+    /// `urn:iki:store:graph-update` from now on (its own operations and the maintenance or
+    /// invalidation appended to them), until [`recorded`] takes them: so a test measures the
+    /// update the store really parses.
+    pub fn record_updates() {
+        RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// The updates recorded since [`record_updates`], and stop recording.
+    pub fn recorded() -> Vec<String> {
+        RECORDED.with(|r| r.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(crate) fn record(update: &str) {
+        RECORDED.with(|r| {
+            if let Some(list) = r.borrow_mut().as_mut() {
+                list.push(update.to_string());
+            }
+        });
+    }
+
+    /// One item's maintenance as a writer appends it (`crate::order::maintenance`), so a
+    /// test can measure it against the store's algebra bound.
+    pub fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> String {
+        super::maintenance(graph, ledger, id, old)
+    }
+
     pub(crate) fn fire(update: &str) {
         let hook = {
             let mut slot = BETWEEN.lock().unwrap();
@@ -706,18 +772,33 @@ mod tests {
             let (nodes, operations, bytes) = cost(ops);
             eprintln!("maintenance, {name} item: {nodes} algebra nodes, {operations} operations, {bytes} bytes");
         }
-        // The figures the design note and the PR state (rework 5 point 5). Two open items
-        // take 952 of the 1,024 nodes, which leaves a writer 72: a link's own operations take
-        // 91 (`a_link_between_two_open_items_lands_and_maintains_the_sets`), so the cap that
-        // fits every writer is ONE item, under 2. The remedy is the hub's choice.
-        assert_eq!(cost(&open).0, 476);
-        assert_eq!(cost(&closed).0, 364);
-        assert_eq!(cost(&new).0, 245);
-        let two = format!(
-            "{open} ;\n{}",
-            maintenance(g, "default", "2", &places("2", &all))
-        );
-        assert!(cost(&two).0 + 91 > ikigai_store::budget::MAX_ALGEBRA_NODES);
+        // The bulk writers: the wait sweep names up to 128 items (open, waited on) and the
+        // closedAt migration up to 400 (closed), each item's maintenance in one update.
+        let many = |n: usize, sets: &[Set]| -> String {
+            (0..n)
+                .map(|i| maintenance(g, "default", &i.to_string(), &places(&i.to_string(), sets)))
+                .collect::<Vec<_>>()
+                .join(" ;\n")
+        };
+        for (name, n, sets) in [
+            ("wait sweep, 128 open items", 128, &all[..]),
+            (
+                "closedAt migration, 400 closed items",
+                400,
+                &[Set::AllModified, Set::AllCreated][..],
+            ),
+        ] {
+            let (nodes, operations, bytes) = cost(&many(n, sets));
+            eprintln!("maintenance, {name}: {nodes} algebra nodes, {operations} operations, {bytes} bytes");
+        }
+        // The figures the design note and the PR state (rework 5, third session; at 95bbb1c
+        // they were 476, 364 and 245 nodes in 27, 17 and 5 operations). Pinned so a change
+        // that grows the maintenance is seen here, beside `MAINTAINED_ITEMS`, which they decide.
+        assert_eq!(cost(&open), (119, 5, cost(&open).2));
+        assert_eq!(cost(&closed), (117, 5, cost(&closed).2));
+        assert_eq!(cost(&new), (87, 4, cost(&new).2));
+        // No item's maintenance costs more than an open one's: the cap's arithmetic rests on it.
+        assert!(cost(&closed).0 <= cost(&open).0 && cost(&new).0 <= cost(&open).0);
     }
 
     /// Rework 5, point 3b: a ledger named `node` holds `:node:` twice in its node IRIs; the
@@ -727,17 +808,22 @@ mod tests {
         let leaf = node("node", Set::OpenModified, "202609150000");
         let place = Place::parse("node", &format!("{leaf} 123|x")).expect("parses");
         assert_eq!(place.leaf(), leaf);
-        let edges = place.edges();
-        assert_eq!(
-            edges[0],
-            (
-                node("node", Set::OpenModified, "2026091500"),
-                "00".to_string(),
-                leaf.clone()
-            )
+        // The prune names the path's own nodes and segments, under this ledger's prefix.
+        let ops = maintenance(
+            "urn:iki:ledger:graph:node",
+            "node",
+            "a",
+            &[format!("{leaf} 123|x")],
         );
-        assert_eq!(edges[4].0, node("node", Set::OpenModified, ""));
-        assert_eq!(edges[4].1, "2026");
+        assert!(ops.contains(&format!(
+            "(<{}> \"00\" <{leaf}>)",
+            node("node", Set::OpenModified, "2026091500")
+        )));
+        assert!(ops.contains(&format!(
+            "(<{}> \"2026\" <{}>)",
+            node("node", Set::OpenModified, ""),
+            node("node", Set::OpenModified, "2026")
+        )));
         // Another ledger's leaf, a short or non-digit key, or no member: refused.
         assert!(Place::parse("default", &format!("{leaf} 123|x")).is_none());
         let short = node("node", Set::OpenModified, "20260915000");

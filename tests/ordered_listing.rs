@@ -1187,12 +1187,9 @@ fn a_comment_quoting_a_malformed_item_iri_lands_and_keeps_the_marker() {
 }
 
 /// Rework 5, point 5: a `blocks` link between two open, keyed items names both, lands, and
-/// leaves the sets equal to a backfill. ⚠ Ignored: it FAILS today. The store refuses the
-/// whole update at 1,043 algebra nodes (two open items' maintenance, 952, plus the link's own
-/// 91) against 1,024, so the measured cap is one item and the remedy is the hub's choice
-/// (the PR's `## Choices for the hub`).
+/// leaves the sets equal to a backfill. At 95bbb1c the store refused its whole update (1,043
+/// algebra nodes against 1,024); with the maintenance rewritten it is 329.
 #[test]
-#[ignore = "the store's algebra bound refuses it; a choice for the hub (rework 5 point 5)"]
 fn a_link_between_two_open_items_lands_and_maintains_the_sets() {
     maintained(&fixture(6), "link", |k| {
         try_verb(
@@ -1203,4 +1200,178 @@ fn a_link_between_two_open_items_lands_and_maintains_the_sets() {
         )
         .expect("the link lands");
     });
+}
+
+/// `n` open items, then each closed the way a release before `closedAt` closed it (status
+/// only, through the store's own door, which the ledger's maintenance does not see), then a
+/// backfill: the closedAt migration's input, with the marker present.
+fn legacy_closed(n: usize) -> Kernel {
+    let kernel = kernel_on();
+    for i in 1..=n {
+        let iri = append_iri(&kernel, &format!("Legacy {i}"), &[]);
+        let status = format!("<{NS}status>");
+        let update = format!(
+            "DELETE {{ GRAPH <{G}> {{ <{iri}> {status} ?old }} }} \
+             INSERT {{ GRAPH <{G}> {{ <{iri}> {status} <{NS}closed> }} }} \
+             WHERE {{ GRAPH <{G}> {{ <{iri}> {status} ?old }} }}"
+        );
+        sink(
+            &kernel,
+            "urn:iki:store:graph-update",
+            &[("graph", G), ("content", &update)],
+        );
+    }
+    assert!(backfill(&kernel));
+    kernel
+}
+
+/// Rework 5, point 5: the closedAt migration names every item of its chunk. At the cap
+/// (`order::MAINTAINED_ITEMS`) it maintains them in its one update and the marker stays.
+#[test]
+fn the_closed_at_migration_at_the_cap_maintains_the_sets() {
+    let kernel = legacy_closed(order::MAINTAINED_ITEMS);
+    maintained(&kernel, "closedAt migration at the cap", |k| {
+        let answer = sink(
+            k,
+            "urn:iki:ledger:backfill-closed-at",
+            &[("content", "all")],
+        );
+        assert_eq!(
+            answer,
+            format!("backfilled {} items\n", order::MAINTAINED_ITEMS)
+        );
+    });
+}
+
+/// Rework 5, point 5: one item over the cap, the migration lands (every item dated) and clears
+/// the marker instead of maintaining, so cursors are refused and the listing falls back to
+/// today's query. At 95bbb1c its chunk of 400 closed items would have carried 145,600 algebra
+/// nodes of maintenance, and the store refused it.
+#[test]
+fn the_closed_at_migration_over_the_cap_lands_and_clears_the_marker() {
+    let n = order::MAINTAINED_ITEMS + 1;
+    let kernel = legacy_closed(n);
+    let answer = sink(
+        &kernel,
+        "urn:iki:ledger:backfill-closed-at",
+        &[("content", "all")],
+    );
+    assert_eq!(answer, format!("backfilled {n} items\n"));
+    assert!(
+        !marker_present(&kernel),
+        "over the cap the marker is cleared"
+    );
+    let page = doc(&kernel, &[("status", "all")]);
+    assert_eq!(ids(&page).len(), n);
+    assert!(page.get("cursor").is_none_or(|c| c.is_null()));
+}
+
+/// The store's algebra nodes, operations and text bytes of one update's text.
+fn update_cost(text: &str) -> (usize, usize, usize) {
+    let update = spargebra::SparqlParser::new()
+        .parse_update(text)
+        .expect("the writer's update parses");
+    (
+        ikigai_store::budget::measure_update(&update).nodes(),
+        update.operations.len(),
+        text.len(),
+    )
+}
+
+/// The largest update `write` sends through the store's scoped door, whole: the writer's own
+/// operations and the maintenance appended to them. Recorded before the store parses it, so a
+/// write the store refuses is measured too.
+fn largest_update(kernel: &Kernel, write: impl Fn(&Kernel)) -> (usize, usize, usize) {
+    order::test_hooks::record_updates();
+    write(kernel);
+    order::test_hooks::recorded()
+        .iter()
+        .map(|u| update_cost(u))
+        .max()
+        .expect("the write sent an update")
+}
+
+/// Rework 5, third session, point A: each common writer's whole update, measured with the
+/// store's own counter (`ikigai_store::budget::measure_update`) against its 1,024 algebra
+/// nodes, and the cap it decides. The figures are the PR's table; `--nocapture` prints them.
+/// At 95bbb1c they were 317, 566, 1,022 and 1,043 nodes: the link was refused, and a close sat
+/// two nodes under the bound.
+#[test]
+fn the_writers_whole_updates_fit_the_stores_algebra_bound() {
+    const SPARE: usize = 100;
+    let bound = ikigai_store::budget::MAX_ALGEBRA_NODES;
+    let kernel = fixture(6);
+    assert!(backfill(&kernel));
+    // (writer, items it names, its largest whole update)
+    let table = [
+        (
+            "append (a new item)",
+            1,
+            largest_update(&kernel, |k| {
+                append(k, "New", &[]);
+            }),
+        ),
+        (
+            "comment on an open keyed item",
+            1,
+            largest_update(&kernel, |k| {
+                sink(
+                    k,
+                    "urn:iki:ledger:comment",
+                    &[("item", "1"), ("content", "c"), ("author", "a")],
+                );
+            }),
+        ),
+        (
+            "close of an open keyed item",
+            1,
+            largest_update(&kernel, |k| {
+                sink(k, "urn:iki:ledger:close", &[("item", "2")]);
+            }),
+        ),
+        (
+            "blocks link between two open keyed items",
+            2,
+            largest_update(&kernel, |k| {
+                sink(
+                    k,
+                    "urn:iki:ledger:link",
+                    &[("item", "4"), ("content", "5"), ("type", "blocks")],
+                );
+            }),
+        ),
+    ];
+    for (name, _, (nodes, operations, bytes)) in &table {
+        eprintln!("{name}: {nodes} algebra nodes, {operations} operations, {bytes} bytes");
+    }
+    // The dearest item's maintenance: an open, keyed one, in all four sets.
+    let at: Vec<String> = [
+        Set::AllModified,
+        Set::OpenModified,
+        Set::AllCreated,
+        Set::OpenCreated,
+    ]
+    .iter()
+    .map(|set| {
+        format!(
+            "{} {}|urn:iki:ledger:default:item:9",
+            order::node("default", *set, "202612220931"),
+            "7".repeat(35)
+        )
+    })
+    .collect();
+    let (per_item, _, _) = update_cost(&order::test_hooks::maintenance(G, "default", "9", &at));
+    eprintln!("one open keyed item's maintenance: {per_item} algebra nodes");
+    // Every writer, its own operations kept, naming up to the cap: at least SPARE nodes left.
+    // One more item would take the dearest writer past that: the cap is the largest that fits.
+    let with = |items: usize| {
+        table
+            .iter()
+            .map(|(_, named, (nodes, _, _))| nodes + items.saturating_sub(*named) * per_item)
+            .max()
+            .unwrap()
+    };
+    let cap = order::MAINTAINED_ITEMS;
+    assert!(with(cap) + SPARE <= bound, "{} at the cap", with(cap));
+    assert!(with(cap + 1) + SPARE > bound, "{} one over", with(cap + 1));
 }
