@@ -14,8 +14,9 @@ Shipped (`src/order.rs`, `src/endpoints.rs`, `src/sparql.rs`, tests `tests/order
 and `tests/ordered_listing_off.rs`, neither ignored):
 
 - The key, the trie, the cursor and the page walk, as library code (`ikigai_ledger::order`).
-- `SpaceConfig::ordered_listing(bool)`, **off by default** and process-wide (the last
-  `space_with` decides). Named in the README.
+- `SpaceConfig::ordered_listing(bool)`, **off by default** and process-wide: the last
+  space that SETS it decides, and a space that never sets it leaves it as it is (so a second
+  default `space_with` does not turn it off). Named in the README.
 - `cursor=` on `urn:iki:ledger:items` and its named-ledger form, and a JSON `cursor` on a page
   with more rows. Plain face: a footer `N of TOTAL item(s) — pass cursor=… for the next page`, and
   `N item(s), the last page`. Turtle: accepts `cursor=`, carries none. A cursor names the set and

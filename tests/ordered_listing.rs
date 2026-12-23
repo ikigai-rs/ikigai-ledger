@@ -652,19 +652,20 @@ fn the_cursor_walk_under_the_narrow_grant_equals_todays_order() {
 /// The 0.26.3 fixture opens and serves the same with the switch on and no marker.
 #[test]
 fn the_0_26_3_fixture_serves_the_same_with_the_switch_on() {
+    // Compared against expected text, not a second kernel: the switch is process-wide and
+    // `kernel_on()` sets it, so a `kernel()` here would run with it on too (rework 6 point 5).
+    // `ordered_listing_off.rs` checks the same file with the switch off.
     let on = kernel_on();
-    let off = kernel();
-    for k in [&on, &off] {
-        ok(
-            k,
-            Verb::Sink,
-            "urn:iki:store:load",
-            &[
-                ("content", include_str!("fixtures/ledger-0.26.3.nq")),
-                ("format", "application/n-quads"),
-            ],
-        );
-    }
+    ok(
+        &on,
+        Verb::Sink,
+        "urn:iki:store:load",
+        &[
+            ("content", include_str!("fixtures/ledger-0.26.3.nq")),
+            ("format", "application/n-quads"),
+        ],
+    );
+    let mut got = String::new();
     for args in [
         vec![],
         vec![("limit", "1")],
@@ -672,12 +673,11 @@ fn the_0_26_3_fixture_serves_the_same_with_the_switch_on() {
         vec![("sort", "created")],
         vec![("as", "application/json")],
     ] {
-        assert_eq!(
-            source(&on, "urn:iki:ledger:items", &args),
-            source(&off, "urn:iki:ledger:items", &args),
-            "{args:?}"
-        );
+        got.push_str(&format!("## {args:?}\n"));
+        got.push_str(&source(&on, "urn:iki:ledger:items", &args));
+        got.push('\n');
     }
+    assert_eq!(got, include_str!("fixtures/ledger-0.26.3.items.txt"));
     assert!(!marker_present(&on));
 }
 

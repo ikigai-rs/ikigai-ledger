@@ -62,7 +62,7 @@ fn a_write_with_the_switch_off_clears_a_backfilled_marker() {
     append(&kernel, "Another", &[]);
     assert!(!has(&kernel));
     // With the marker gone, a host that turns the switch on later (ordered_listing.rs
-    // `a_rare_writer_clears_the_marker_and_cursors_are_refused`) takes today's path.
+    // `a_write_that_clears_the_marker_makes_cursors_refused`) takes today's path.
 }
 
 /// Rework 6, point 3: with the switch off a write to a live ledger graph is not a no-op for the
@@ -109,4 +109,40 @@ fn a_write_with_the_switch_off_adds_only_the_markers_clear() {
         "the clause and its separator"
     );
     assert_eq!(clear.len(), 143);
+}
+
+/// The listings the 0.26.3 fixture serves, in `tests/fixtures/ledger-0.26.3.items.txt`: one
+/// section per argument set, `## {args:?}` then the answer. `ordered_listing.rs` compares its
+/// switch-on kernel against the same file (rework 6 point 5).
+fn fixture_listings(kernel: &ikigai_core::Kernel) -> String {
+    let mut out = String::new();
+    for args in [
+        vec![],
+        vec![("limit", "1")],
+        vec![("status", "all")],
+        vec![("sort", "created")],
+        vec![("as", "application/json")],
+    ] {
+        out.push_str(&format!("## {args:?}\n"));
+        out.push_str(&source(kernel, "urn:iki:ledger:items", &args));
+        out.push('\n');
+    }
+    out
+}
+
+/// Rework 6, point 5: with the switch off, the 0.26.3 fixture serves exactly the expected text.
+#[test]
+fn the_0_26_3_fixture_serves_the_expected_text_with_the_switch_off() {
+    let kernel = kernel();
+    ok(
+        &kernel,
+        ikigai_core::Verb::Sink,
+        "urn:iki:store:load",
+        &[
+            ("content", include_str!("fixtures/ledger-0.26.3.nq")),
+            ("format", "application/n-quads"),
+        ],
+    );
+    let got = fixture_listings(&kernel);
+    assert_eq!(got, include_str!("fixtures/ledger-0.26.3.items.txt"));
 }

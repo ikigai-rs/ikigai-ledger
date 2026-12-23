@@ -1,0 +1,27 @@
+## []
+   #2  open    no priority set  Held item  claimed:lane-c
+   #1  open    no priority set  Release mutex
+
+2 item(s)
+
+## [("limit", "1")]
+   #2  open    no priority set  Held item  claimed:lane-c
+
+1–1 of 2 item(s) — pass offset=1 for the next page, or a larger limit=
+
+## [("status", "all")]
+   #3  closed  no priority set  Closed item  (done)
+   #2  open    no priority set  Held item  claimed:lane-c
+   #1  open    no priority set  Release mutex
+
+3 item(s)
+
+## [("sort", "created")]
+   #1  open    no priority set  Release mutex
+   #2  open    no priority set  Held item  claimed:lane-c
+
+2 item(s)
+
+## [("as", "application/json")]
+{"schema":1,"ledger":"default","count":2,"total":2,"offset":0,"items":[{"number":2,"display":"#2","iri":"urn:iki:ledger:default:item:01m2h5tqer19ergghjjdzdw","kind":null,"title":"Held item","digest":"sha256:af68600bea3ce75977eba073cba0f8b3d6b6fe139b6245a4475baf6cfb7b7043","body":"","status":"open","closed_reason":null,"priority":null,"deferred":false,"labels":[],"about":[],"key":null,"author":null,"revision":null,"claim":{"holder":"lane-c","purpose":null,"kind":"machine","expires":null,"lease":null,"principal":null,"epoch":1},"created":"2026-09-15T00:00:23.000Z","modified":"2026-09-15T00:03:59.000Z","links":[],"children":[],"comments":[],"defects":[],"state":"filed","awaiting":null,"raised":null,"omitted":[]},{"number":1,"display":"#1","iri":"urn:iki:ledger:default:item:01m2h5t1z819ergghjjdzdv","kind":null,"title":"Release mutex","digest":"sha256:6a0eaf57898c33552070a1e536cba439e34ed8dd03e9c6ea0314de3b1074b5f3","body":"","status":"open","closed_reason":null,"priority":null,"deferred":false,"labels":[],"about":[],"key":null,"author":null,"revision":null,"claim":null,"created":"2026-09-15T00:00:01.000Z","modified":"2026-09-15T00:03:21.000Z","links":[],"children":[],"comments":[{"id":"urn:iki:ledger:default:comment:01m2h5z9y819ergghjjdze1","author":null,"time":"2026-09-15T00:02:53.000Z","text":"shipping v1","kind":"comment","item_revision":4}],"defects":[],"state":"filed","awaiting":null,"raised":null,"omitted":[]}],"unreadable":[]}
+

@@ -43,7 +43,8 @@ pub const MEMBER: &str = "https://ikigai-rs.dev/ns/ledger#orderMember";
 /// See [`CHILD`].
 pub const VALID: &str = "https://ikigai-rs.dev/ns/ledger#orderValid";
 /// An item's projection subject's predicate: one `"{leaf node IRI} {member}"` literal per set
-/// the item is in, so a writer finds the item's old members without reading first.
+/// the item is in. A writer reads these just before its update (the place read) and names the
+/// old members they give as constants, guarded on the same values inside the update.
 pub const ORDER_AT: &str = "https://ikigai-rs.dev/ns/ledger#orderAt";
 
 const NS: &str = "https://ikigai-rs.dev/ns/ledger#";
