@@ -246,61 +246,58 @@ pub fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> Strin
     let flag = "<SUBJECT> <GUARD> true";
     // 0. The guard: exactly the place read, no more and no less. An entry this crate did not
     // write (unparsable) never matches, so the flag stays down and the marker is cleared.
-    match &places {
-        Some(places) => {
-            let present: String = places
+    if let Some(places) = &places {
+        let present: String = places
+            .iter()
+            .map(|p| format!("<SUBJECT> <ORDER_AT> {} . ", literal(&p.at)))
+            .collect();
+        let listed: Vec<String> = places.iter().map(|p| literal(&p.at)).collect();
+        let extra = if listed.is_empty() {
+            "FILTER NOT EXISTS { <SUBJECT> <ORDER_AT> ?other }".to_string()
+        } else {
+            format!(
+                "FILTER NOT EXISTS {{ <SUBJECT> <ORDER_AT> ?other FILTER(?other NOT IN ({})) }}",
+                listed.join(", ")
+            )
+        };
+        ops.push(format!(
+            "INSERT {{ {} }} WHERE {{ {} }}",
+            g(flag),
+            g(&format!("{present}{extra}"))
+        ));
+        if !places.is_empty() {
+            // 1. The old members.
+            let members: String = places
+                .iter()
+                .map(|p| format!("<{}> <MEMBER> {} . ", p.leaf, literal(&p.rest)))
+                .collect();
+            ops.push(format!(
+                "DELETE {{ {} }} WHERE {{ {} }}",
+                g(&members),
+                g(flag)
+            ));
+            // 2. Empty edges on the old paths, deepest first.
+            for place in places {
+                for (parent, seg, child) in place.edges() {
+                    ops.push(format!(
+                        "DELETE {{ {} }} WHERE {{ {} }}",
+                        g(&format!("<{parent}> <CHILD> {}", literal(&seg))),
+                        g(&format!(
+                            "{flag} . <{parent}> <CHILD> {} . \
+                                 FILTER NOT EXISTS {{ <{child}> <CHILD> ?anyChild }} \
+                                 FILTER NOT EXISTS {{ <{child}> <MEMBER> ?anyMember }}",
+                            literal(&seg)
+                        ))
+                    ));
+                }
+            }
+            // 3. The old orderAt.
+            let ats: String = places
                 .iter()
                 .map(|p| format!("<SUBJECT> <ORDER_AT> {} . ", literal(&p.at)))
                 .collect();
-            let listed: Vec<String> = places.iter().map(|p| literal(&p.at)).collect();
-            let extra = if listed.is_empty() {
-                "FILTER NOT EXISTS { <SUBJECT> <ORDER_AT> ?other }".to_string()
-            } else {
-                format!(
-                    "FILTER NOT EXISTS {{ <SUBJECT> <ORDER_AT> ?other FILTER(?other NOT IN ({})) }}",
-                    listed.join(", ")
-                )
-            };
-            ops.push(format!(
-                "INSERT {{ {} }} WHERE {{ {} }}",
-                g(flag),
-                g(&format!("{present}{extra}"))
-            ));
-            if !places.is_empty() {
-                // 1. The old members.
-                let members: String = places
-                    .iter()
-                    .map(|p| format!("<{}> <MEMBER> {} . ", p.leaf, literal(&p.rest)))
-                    .collect();
-                ops.push(format!(
-                    "DELETE {{ {} }} WHERE {{ {} }}",
-                    g(&members),
-                    g(flag)
-                ));
-                // 2. Empty edges on the old paths, deepest first.
-                for place in places {
-                    for (parent, seg, child) in place.edges() {
-                        ops.push(format!(
-                            "DELETE {{ {} }} WHERE {{ {} }}",
-                            g(&format!("<{parent}> <CHILD> {}", literal(&seg))),
-                            g(&format!(
-                                "{flag} . <{parent}> <CHILD> {} . \
-                                 FILTER NOT EXISTS {{ <{child}> <CHILD> ?anyChild }} \
-                                 FILTER NOT EXISTS {{ <{child}> <MEMBER> ?anyMember }}",
-                                literal(&seg)
-                            ))
-                        ));
-                    }
-                }
-                // 3. The old orderAt.
-                let ats: String = places
-                    .iter()
-                    .map(|p| format!("<SUBJECT> <ORDER_AT> {} . ", literal(&p.at)))
-                    .collect();
-                ops.push(format!("DELETE {{ {} }} WHERE {{ {} }}", g(&ats), g(flag)));
-            }
+            ops.push(format!("DELETE {{ {} }} WHERE {{ {} }}", g(&ats), g(flag)));
         }
-        None => {}
     }
     // 4. The new members, from the state the writer left.
     let canon = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?Z$";
