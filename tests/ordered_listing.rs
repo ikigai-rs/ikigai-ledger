@@ -848,7 +848,7 @@ fn delete_maintains_the_sets() {
 
 /// Two writers on one item at once leave the sets equal to a backfill.
 #[test]
-fn concurrent_writers_on_one_item_leave_the_sets_equal_to_a_backfill() {
+fn concurrent_writers_on_one_item_all_land_and_leave_the_sets_consistent() {
     let kernel = Arc::new(fixture(6));
     assert!(backfill(&kernel));
     std::thread::scope(|scope| {
@@ -883,6 +883,8 @@ fn concurrent_writers_on_one_item_leave_the_sets_equal_to_a_backfill() {
     // Rework 4: each writer reads the item's place before its update and guards on it. A
     // writer whose read another writer overtook clears the marker (the slow, correct path);
     // otherwise the sets equal a fresh backfill.
+    // With the marker gone the sets may be stale, but never torn.
+    consistent(&kernel);
     if marker_present(&kernel) {
         let after = projection(&kernel);
         assert!(backfill(&kernel));
@@ -1004,77 +1006,69 @@ fn a_write_copies_only_its_items_place_not_the_projection() {
     });
 }
 
-/// Rework 4, point 2, the other side: the place read before the write changed before the
-/// write landed. The guard sees it, nothing is maintained, the marker is cleared, the write
-/// itself lands, and no member of the stale place is put back.
+/// Every `orderAt` has its member, and every member has the `orderAt` that names it: the
+/// sets may be stale (the marker says so), never torn.
+fn consistent(kernel: &Kernel) {
+    let quads = projection(kernel);
+    let at = format!(" {} ", order::ORDER_AT);
+    let member = format!(" {} ", order::MEMBER);
+    let ats: Vec<String> = quads
+        .iter()
+        .filter_map(|q| q.split_once(at.as_str()).map(|(_, o)| o.to_string()))
+        .collect();
+    let members: Vec<String> = quads
+        .iter()
+        .filter_map(|q| {
+            q.split_once(member.as_str())
+                .map(|(leaf, rest)| format!("{leaf} {rest}"))
+        })
+        .collect();
+    for a in &ats {
+        assert!(members.contains(a), "orderAt {a} has no member");
+    }
+    for m in &members {
+        assert!(ats.contains(m), "member {m} has no orderAt");
+    }
+}
+
+/// Rework 5, point 3d: the guard through a real writer. A hook between the comment's place
+/// read and its update lands a second comment on the same item, which moves it. The first
+/// comment's guard sees the moved place: it maintains nothing and clears the marker; both
+/// comments land; the sets are left consistent.
 #[test]
 fn a_place_changed_between_the_read_and_the_write_clears_the_marker() {
-    let kernel = fixture(6);
+    let kernel = Arc::new(fixture(6));
     assert!(backfill(&kernel));
-    let find = format!(
-        "SELECT ?item WHERE {{ GRAPH <{G}> {{ ?item <{NS}number> ?n FILTER(STR(?n) = \"5\") }} }}"
-    );
-    let item = rows(&select(&kernel, &find))[0]["item"]["value"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let id = item.rsplit(':').next().unwrap().to_string();
-    let subject = order::item_subject("default", &id);
-    let q = format!(
-        "SELECT ?at WHERE {{ GRAPH <{G}> {{ <{subject}> <{}> ?at }} }}",
-        order::ORDER_AT
-    );
-    let read: Vec<String> = rows(&select(&kernel, &q))
-        .iter()
-        .map(|r| r["at"]["value"].as_str().unwrap().to_string())
-        .collect();
-    assert!(!read.is_empty());
-    // Another writer moves item 5 after the read.
+    let k = Arc::clone(&kernel);
+    order::test_hooks::between_read_and_update("first-of-two-racing-comments", move || {
+        std::thread::spawn(move || {
+            sink(
+                &k,
+                "urn:iki:ledger:comment",
+                &[
+                    ("item", "5"),
+                    ("content", "second, in between"),
+                    ("author", "a"),
+                ],
+            );
+        })
+        .join()
+        .unwrap();
+    });
     sink(
         &kernel,
         "urn:iki:ledger:comment",
-        &[("item", "5"), ("content", "c"), ("author", "a")],
-    );
-    assert!(marker_present(&kernel));
-    let moved = projection(&kernel);
-    // This writer's own change, then maintenance built from the stale read.
-    let update = format!(
-        "INSERT DATA {{ GRAPH <{G}> {{ <{item}> <{NS}flag> \"landed\" }} }} ;\n{}",
-        order::maintenance(G, "default", &id, &read)
-    );
-    sink(
-        &kernel,
-        "urn:iki:store:update",
-        &[("content", &update), ("graph", G)],
+        &[
+            ("item", "5"),
+            ("content", "first-of-two-racing-comments"),
+            ("author", "a"),
+        ],
     );
     assert!(!marker_present(&kernel), "the guard must clear the marker");
-    let ask = format!("ASK {{ GRAPH <{G}> {{ <{item}> <{NS}flag> \"landed\" }} }}");
-    assert!(
-        source(
-            &kernel,
-            "urn:iki:store:select",
-            &[("query", &ask), ("graph", G)]
-        )
-        .contains("true"),
-        "the write itself must land"
-    );
-    assert_eq!(
-        projection(&kernel),
-        moved,
-        "nothing maintained, no stale member put back"
-    );
-    let stale: Vec<&String> = read
-        .iter()
-        .filter(|at| !moved.contains(&format!("{subject} {} {at}", order::ORDER_AT)))
-        .collect();
-    assert!(!stale.is_empty(), "the other writer moved the item");
-    for at in stale {
-        let (leaf, rest) = at.split_once(' ').unwrap();
-        assert!(
-            !moved.contains(&format!("{leaf} {} {rest}", order::MEMBER)),
-            "the stale member is gone"
-        );
-    }
+    let landed = source(&kernel, "urn:iki:ledger:item:5", &[("as", "text/plain")]);
+    assert!(landed.contains("first-of-two-racing-comments"), "{landed}");
+    assert!(landed.contains("second, in between"), "{landed}");
+    consistent(&kernel);
 }
 
 /// A clock that advances one millisecond per reading, from a minute boundary: many items land

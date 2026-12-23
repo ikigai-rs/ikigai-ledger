@@ -394,6 +394,8 @@ pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -
             } else {
                 read_places(inv, graph, ledger, &items).await
             };
+            #[cfg(feature = "test-hooks")]
+            crate::order::test_hooks::fire(update);
             let tail = match places {
                 None => crate::order::invalidation(graph, ledger),
                 Some(places) => items

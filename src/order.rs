@@ -256,8 +256,7 @@ impl Place {
 ///    [`key`] computes them. An item with a malformed time or number gets no key.
 /// 5. Clear the marker when the item is live but got no key: the sets no longer hold every item.
 /// 6. Clear the marker when the flag is down (the place changed), and lower the flag.
-#[doc(hidden)]
-pub fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> String {
+pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> String {
     let item = format!("urn:iki:ledger:{ledger}:item:{id}");
     let subject = item_subject(ledger, id);
     let g = |body: &str| format!("GRAPH <{graph}> {{ {body} }}");
@@ -600,6 +599,36 @@ pub(crate) async fn page(
 /// The IRI at the end of a key.
 pub fn key_iri(key: &str) -> &str {
     key.split_once('|').map_or(key, |(_, iri)| iri)
+}
+
+/// ⚠ Test hooks, compiled only under the non-default `test-hooks` feature (this crate's own
+/// tests enable it through a self dev-dependency); a default build has none.
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks {
+    use std::sync::Mutex;
+
+    type Hook = (String, Box<dyn FnOnce() + Send>);
+    static BETWEEN: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Run `hook` once, in the next write whose own update text contains `needle`, after that
+    /// write read its items' places and before it sends its update: the window the guard
+    /// covers. The needle keeps a hook from firing in another test's write.
+    pub fn between_read_and_update(needle: &str, hook: impl FnOnce() + Send + 'static) {
+        *BETWEEN.lock().unwrap() = Some((needle.to_string(), Box::new(hook)));
+    }
+
+    pub(crate) fn fire(update: &str) {
+        let hook = {
+            let mut slot = BETWEEN.lock().unwrap();
+            match slot.as_ref() {
+                Some((needle, _)) if update.contains(needle.as_str()) => slot.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
 }
 
 #[cfg(test)]
