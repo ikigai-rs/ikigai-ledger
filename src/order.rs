@@ -13,7 +13,7 @@
 //! two items ([`MAINTAINED_ITEMS`]) maintains their members in the same update (`maintenance`);
 //! one that names no item, or more (purge, migrations, the wait sweep), clears the marker. With
 //! the switch off every such write clears it. Request-token records, which hold no item and no
-//! part of the sets, do neither (`sparql::update_records_in`). A raw `urn:iki:store:update`
+//! part of the sets, do neither (`sparql::update_outside_order_in`). A raw `urn:iki:store:update`
 //! bypasses the crate and cannot be covered: the
 //! doctor-side check belongs to the backfill item.
 

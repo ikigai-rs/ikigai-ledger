@@ -267,12 +267,13 @@ instead of one constant edge.
 | label add, remove | maintains | `label_add_and_remove_maintain_the_sets` |
 | defer, resume | maintains | `defer_and_resume_maintain_the_sets` |
 | delete | maintains | `delete_maintains_the_sets` |
-| purge | clears the marker | `a_write_naming_no_item_clears_the_marker_and_cursors_are_refused` |
+| purge | neither maintains nor clears: it replaces only `recoverable`, `purgedAt`, `purgeReason` and `purgedBy` on a `ledger:Tombstone` (`sparql::update_outside_order_in`) | `a_purge_keeps_the_marker` |
 | `blocks` link (two items) | maintains | `a_link_between_two_open_items_lands_and_maintains_the_sets` |
 | closedAt migration | maintains up to 2 items; clears past the cap | `the_closed_at_migration_at_the_cap_maintains_the_sets`, `the_closed_at_migration_over_the_cap_lands_and_clears_the_marker` |
-| wait sweep (up to 128 items) | maintains up to 2 items; clears past the cap | rule only, no test of its own |
+| offers sweep: removal of lapsed places | neither maintains nor clears: it deletes only `rdf:type ledger:WaitPlace` and the place's own fields, on place subjects (`sparql::update_outside_order_in`) | `an_offers_sweep_removing_lapsed_places_on_three_items_keeps_the_marker` |
+| offers sweep: settling offers (up to 128 items) | maintains up to 2 items; clears past the cap | rule only, no test of its own |
 | revisit and session migrations | clear when they name no item | rule only, no test of their own |
-| request-token record: stale removal, settle; replay receipt sweep | neither maintains nor clears: they write only `urn:iki:ledger:{ledger}:replay:{digest}` nodes, which are neither items nor `order:` subjects, so they cannot move a place (`sparql::update_records_in`; the sweep requires the `replay:` prefix in its own text) | `replay_records_and_their_sweep_keep_the_marker` |
+| request-token record: stale removal, settle; replay receipt sweep | neither maintains nor clears: they write only `urn:iki:ledger:{ledger}:replay:{digest}` nodes, which are neither items nor `order:` subjects, so they cannot move a place (`sparql::update_outside_order_in`; the sweep requires the `replay:` prefix in its own text) | `replay_records_and_their_sweep_keep_the_marker` |
 
 Each `*_maintains_*` test compares every quad under `urn:iki:ledger:default:order:` (the marker
 aside) after the write with a fresh backfill, and walks the four sets by cursor against today's
@@ -401,7 +402,7 @@ whole; a leaf split is the remedy.
 - **B.** No `cursor=` on `next`: its cost is the readiness read, not paging.
 - **C.** Writer split. Common writers (append, edit, comment, close, claim, release, lapse,
   label add and remove, defer and resume, delete) are to maintain the four sets in the same
-  update; rare writers (import, the revisit and session migrations, purge, a bulk load) clear
+  update; rare writers (import, the revisit and session migrations, a bulk load) clear
   the validity marker and leave the rebuild to the backfill (ledger #4996).
 
 **State of C in this change.** Built for the common writers, as Brian decided on 2026-12-22: a

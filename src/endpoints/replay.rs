@@ -227,7 +227,7 @@ async fn begin_with(
             Ok(Begin::Run(Some(token)))
         }
         Some(_) if !replace_at_commit => {
-            client.update_records(&token.removal(client)).await?;
+            client.update_outside_order(&token.removal(client)).await?;
             Ok(Begin::Run(Some(token)))
         }
         _ => Ok(Begin::Run(Some(token))),
@@ -394,7 +394,7 @@ impl Token {
                 client.in_graph(&self.record_triples(&record, now))
             ),
         ]);
-        let _ = client.update_records(&update).await;
+        let _ = client.update_outside_order(&update).await;
     }
 }
 
@@ -478,7 +478,7 @@ async fn sweep_batch(inv: &Invocation<'_>, graph: &str, records: &str, cutoff: u
     let created = v::ext::CREATED;
     // ★ Only this ledger's `replay:` nodes (`records`), by the text of the update itself, so
     // the sweep removes no quad of an item or of the ordered sets and goes through the door
-    // that leaves the ordered listing's marker alone (`sparql::update_records_in`).
+    // that leaves the ordered listing's marker alone (`sparql::update_outside_order_in`).
     let expired = format!(
         "?receipt a <{}> ; <{created}> ?recorded . FILTER(?recorded <= {cutoff}) \
          FILTER(STRSTARTS(STR(?receipt), {}))",
@@ -513,7 +513,7 @@ async fn sweep_batch(inv: &Invocation<'_>, graph: &str, records: &str, cutoff: u
     let candidates = format!("VALUES ?receipt {{ {subjects} }}");
     // Recheck expiry under the write lock. The VALUES in both patterns let the scoped
     // store door copy only the candidate subjects, even on a large graph.
-    crate::sparql::update_records_in(
+    crate::sparql::update_outside_order_in(
         inv,
         graph,
         &format!(

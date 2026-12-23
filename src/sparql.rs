@@ -359,9 +359,9 @@ impl<'a, 'i> StoreClient<'a, 'i> {
 
     /// Apply an update to this ledger's graph that writes and removes only a request token's
     /// record, under `…:replay:` subjects: it cannot move an item's place, so it neither
-    /// maintains the ordered sets nor clears their marker ([`update_records_in`]).
-    pub(crate) async fn update_records(&self, update: &str) -> Result<()> {
-        update_records_in(self.inv, &self.ledger.graph(), update).await
+    /// maintains the ordered sets nor clears their marker ([`update_outside_order_in`]).
+    pub(crate) async fn update_outside_order(&self, update: &str) -> Result<()> {
+        update_outside_order_in(self.inv, &self.ledger.graph(), update).await
     }
 
     async fn update_graph(&self, graph: &str, update: &str) -> Result<()> {
@@ -480,19 +480,27 @@ fn over_a_bound(e: &Error) -> bool {
     }
 }
 
-/// Apply an update that writes and removes only a request token's record: quads whose
-/// subject is one of this ledger's `urn:iki:ledger:{ledger}:replay:{digest}` nodes (ledger
-/// #4995, rework 5 point 8). It neither maintains the ordered sets nor clears their marker.
+/// Apply an update that cannot move any item's place in the ordered sets (ledger #4995, rework
+/// 5 point 8 and rework 6 point 4). It neither maintains the sets nor clears their marker.
 ///
 /// ★ **Why such a write can never move a place.** An item's place in the ordered sets is
 /// computed from the item's own `rdf:type`, `number`, `status`, `created` and `modified` and
-/// nothing else, and is held on `…:order:` subjects. A `…:replay:` node is neither an item nor
-/// an `order:` subject, so a write confined to its quads leaves every key, member and edge
-/// exactly as it was, with the switch on or off. ⚠ The caller's update must be confined to
-/// those subjects by its own text (a constant subject, or a pattern that requires the
-/// `replay:` prefix): this is the only door that skips the order, and only the token's
-/// removal, its settle and the receipt sweep in `endpoints::replay` use it.
-pub(crate) async fn update_records_in(
+/// nothing else, and is held on `…:order:` subjects. A write that, by its own text, neither
+/// writes nor removes a quad with one of those five predicates nor one on an `order:` subject
+/// leaves every key, member and edge exactly as it was, with the switch on or off. ⚠ The
+/// caller's update must be confined so by its own text: every predicate it deletes or inserts
+/// is a constant outside those five (an `rdf:type` only with a constant class that is not
+/// `ledger:Item`), and no subject is an `order:` node. Its callers, each checked against that:
+///
+/// - the request token's stale removal, its settle and the receipt sweep
+///   (`endpoints::replay`): quads on `urn:iki:ledger:{ledger}:replay:{digest}` subjects only;
+/// - the offers sweep's removal of lapsed places (`endpoints::wait`, `VALUES ?lapsed`): it
+///   deletes only `rdf:type ledger:WaitPlace` (a constant class) and the place's own fields
+///   (`waitsOn`, `waiter`, `waiterPrincipal`, `askedAt`, `waitSeq`, `waitExpires`, `waitPoll`),
+///   on place subjects; it writes nothing on the items it names;
+/// - `purge_archived` (`endpoints`): it replaces only `ledger:recoverable`, `purgedAt`,
+///   `purgeReason` and `purgedBy` on a subject that must be a `ledger:Tombstone`, never an item.
+pub(crate) async fn update_outside_order_in(
     inv: &Invocation<'_>,
     graph: &str,
     update: &str,

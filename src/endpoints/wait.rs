@@ -1383,20 +1383,19 @@ impl Endpoint for OffersEndpoint {
             }
             lapsed = listed.len();
             let (delete, optional) = place_removal("lapsed");
+            // Only the places' own quads: no item's place in the ordered sets can move, so the
+            // marker stays (ledger #4995, rework 6 point 4; `sparql::update_outside_order_in`).
             client
-                .update(
-                    &format!(
-                        "DELETE {{ {} }} WHERE {{ {} }}",
-                        client.in_graph(&delete),
-                        client.in_graph(&format!(
-                            "VALUES ?lapsed {{ {} }} ?lapsed <{}> ?lapsedEnds . \
+                .update_outside_order(&format!(
+                    "DELETE {{ {} }} WHERE {{ {} }}",
+                    client.in_graph(&delete),
+                    client.in_graph(&format!(
+                        "VALUES ?lapsed {{ {} }} ?lapsed <{}> ?lapsedEnds . \
                          FILTER(?lapsedEnds <= {at})\n{optional}",
-                            listed.join(" "),
-                            v::WAIT_EXPIRES
-                        ))
-                    ),
-                    &items.iter().map(String::as_str).collect::<Vec<_>>(),
-                )
+                        listed.join(" "),
+                        v::WAIT_EXPIRES
+                    ))
+                ))
                 .await?;
         }
         // 2. Items whose offer has ended, or that are free with live waiters and no offer.

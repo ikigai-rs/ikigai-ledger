@@ -1314,10 +1314,11 @@ cursor from another listing is refused with `InvalidArgument`. The plain face en
 `pass cursor=…`; the Turtle face accepts `cursor=` and carries none. **With the switch on, a write
 through this crate that names one or two items reads their places in the sets just before it
 writes, then moves their members in its own update, guarded on those places; if another write
-moved one in between, the update clears the marker instead.** A write that names no item (purge,
-migrations) or more than two (the wait sweep, the closedAt migration) clears the marker, and
-lands. Request-token records and their sweep touch only `replay:` nodes and leave the marker
-alone. **With the switch off every write that names items, or none, clears the marker**, so
+moved one in between, the update clears the marker instead.** A write that names no item (migrations) or more
+than two (the offers sweep's settling of offers, the closedAt migration) clears the marker, and
+lands. Request-token records and their sweep, the offers sweep's removal of lapsed places and a
+purge cannot move a place (they write no item's type, number, status or times) and leave the
+marker alone. **With the switch off every write that names items, or none, clears the marker**, so
 turning the switch on later never serves a stale projection; a raw `urn:iki:store:update` cannot
 be covered. One maintained item costs at most 154 of the store's 1,024 algebra nodes per update
 (`docs/design/ordered-listing.md`, "What a write costs and copies"); the cap of two was measured

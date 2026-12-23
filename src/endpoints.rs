@@ -4662,7 +4662,9 @@ async fn purge_archived(
             &literal(author),
         ));
     }
-    client.update(&batch(&operations), &[&found.iri]).await?;
+    // Only the tombstone's purge fields: no item's place can move, so the marker stays
+    // (ledger #4995, rework 6 point 4; `sparql::update_outside_order_in` holds the proof).
+    client.update_outside_order(&batch(&operations)).await?;
     // ★ Again, now that the tombstone says purged (ledger #2779): a recoverable delete that
     // read the item live before another delete committed may archive it after the clear
     // above. If its archive lands before this clear, this clear removes it; if after, that

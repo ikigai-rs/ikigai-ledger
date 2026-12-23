@@ -553,10 +553,11 @@ fn a_cursor_over_a_vanished_item_is_refused() {
     .is_ok());
 }
 
-/// A rare writer that names no live item by IRI (purge) clears the marker in its update, and the
-/// next cursor is refused rather than answered from a set nobody kept. Delete is maintained.
+/// A write that clears the marker (here an `about` Sink too large to maintain; a purge no longer
+/// clears it, rework 6 point 4) makes the next cursor refused rather than answered from a set
+/// nobody kept. Delete is maintained.
 #[test]
-fn a_write_naming_no_item_clears_the_marker_and_cursors_are_refused() {
+fn a_write_that_clears_the_marker_makes_cursors_refused() {
     let kernel = fixture(6);
     assert!(backfill(&kernel));
     let cursor = doc(&kernel, &[("limit", "1")])["cursor"]
@@ -565,8 +566,15 @@ fn a_write_naming_no_item_clears_the_marker_and_cursors_are_refused() {
         .to_string();
     delete(&kernel, "urn:iki:ledger:item:5", &[]);
     assert!(marker_present(&kernel), "delete is maintained");
-    delete(&kernel, "urn:iki:ledger:purge", &[("content", "5")]);
-    assert!(!marker_present(&kernel), "purge clears");
+    let targets: Vec<String> = (0..ABOUT_TARGETS)
+        .map(|i| format!("urn:test:about:{i}"))
+        .collect();
+    sink(
+        &kernel,
+        "urn:iki:ledger:item:1:about",
+        &[("content", &targets.join(" "))],
+    );
+    assert!(!marker_present(&kernel), "the about Sink clears");
     assert!(refused_cursor(
         &kernel,
         &Capability::root(),
@@ -1944,4 +1952,50 @@ fn an_about_sink_too_large_to_maintain_lands_and_clears_the_marker() {
         answer.contains(&format!("\"{ABOUT_TARGETS}\"")),
         "every target landed: {answer}"
     );
+}
+
+/// Rework 6, point 4: the offers sweep's removal of lapsed places writes only the places' own
+/// quads, so it keeps the marker even when it names three items (it used to clear it), and the
+/// sets still equal a backfill.
+#[test]
+fn an_offers_sweep_removing_lapsed_places_on_three_items_keeps_the_marker() {
+    let clock = JumpClock(Arc::new(std::sync::atomic::AtomicU64::new(
+        1_789_430_400_000,
+    )));
+    let kernel = kernel_with_clock(Arc::new(clock.clone()));
+    for i in 1..=4 {
+        append(&kernel, &format!("Item {i}"), &[]);
+    }
+    for item in ["1", "2", "3"] {
+        sink(
+            &kernel,
+            "urn:iki:ledger:claim",
+            &[("item", item), ("content", "lane-a")],
+        );
+        sink(
+            &kernel,
+            &format!("urn:iki:ledger:wait:item:{item}"),
+            &[("content", "lane-b"), ("ttl", "1m")],
+        );
+    }
+    // Every place has lapsed by now; the claims are still held.
+    clock
+        .0
+        .fetch_add(3_600_000, std::sync::atomic::Ordering::SeqCst);
+    maintained(&kernel, "offers sweep", |k| {
+        let answer = sink(k, "urn:iki:ledger:offers", &[]);
+        assert!(answer.contains("removed 3 lapsed place(s)"), "{answer}");
+    });
+}
+
+/// Rework 6, point 4: a purge writes only the tombstone's purge fields, so it keeps the marker
+/// (it used to clear it on every run), and the sets still equal a backfill.
+#[test]
+fn a_purge_keeps_the_marker() {
+    let kernel = fixture(6);
+    delete(&kernel, "urn:iki:ledger:item:5", &[]);
+    maintained(&kernel, "purge", |k| {
+        let answer = delete(k, "urn:iki:ledger:purge", &[("content", "5")]);
+        assert!(answer.contains("destroyed"), "{answer}");
+    });
 }
