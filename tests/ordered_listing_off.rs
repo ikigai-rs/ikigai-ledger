@@ -64,3 +64,49 @@ fn a_write_with_the_switch_off_clears_a_backfilled_marker() {
     // With the marker gone, a host that turns the switch on later (ordered_listing.rs
     // `a_rare_writer_clears_the_marker_and_cursors_are_refused`) takes today's path.
 }
+
+/// Rework 6, point 3: with the switch off a write to a live ledger graph is not a no-op for the
+/// update. Its only addition is one clause, the marker's `DELETE WHERE`: 2 algebra nodes and
+/// 146 bytes for the default ledger (143 and the ` ;` separator), measured here with the store's
+/// own counter.
+#[test]
+fn a_write_with_the_switch_off_adds_only_the_markers_clear() {
+    const G: &str = "urn:iki:ledger:graph:default";
+    let kernel = kernel();
+    append(&kernel, "Item 1", &[]);
+    let clear = format!(
+        "DELETE WHERE {{ GRAPH <{G}> {{ <{}> <{}> ?o }} }}",
+        ikigai_ledger::order::marker("default"),
+        ikigai_ledger::order::VALID
+    );
+    ikigai_ledger::order::test_hooks::record_updates();
+    sink(
+        &kernel,
+        "urn:iki:ledger:comment",
+        &[("item", "1"), ("content", "c"), ("author", "a")],
+    );
+    let sent = ikigai_ledger::order::test_hooks::recorded();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let own = sent[0]
+        .strip_suffix(&format!(" ;\n{clear}"))
+        .expect("the update ends with the marker's clear");
+    assert!(!own.contains(ikigai_ledger::order::VALID), "{own}");
+    assert!(!own.contains(":order:"), "{own}");
+    let nodes = |text: &str| {
+        let update = spargebra::SparqlParser::new().parse_update(text).unwrap();
+        ikigai_store::budget::measure_update(&update).nodes()
+    };
+    let added = nodes(&sent[0]) - nodes(own);
+    eprintln!(
+        "the switch off adds {added} algebra nodes, 1 operation and {} bytes",
+        sent[0].len() - own.len()
+    );
+    assert_eq!(added, 2);
+    assert_eq!(nodes(&clear), 2);
+    assert_eq!(
+        sent[0].len() - own.len(),
+        clear.len() + 3,
+        "the clause and its separator"
+    );
+    assert_eq!(clear.len(), 143);
+}
