@@ -246,6 +246,16 @@ term! {
     BODY => "body";
     /// Derived ledger-digest/1 of an item's replaceable fields, emitted only on read.
     DIGEST => "digest";
+    /// `ledger:orderChild` — a trie node's child segment in the ordered projection (ledger #4995).
+    ORDER_CHILD => "orderChild";
+    /// `ledger:orderMember` — a minute leaf's member in the ordered projection (ledger #4995).
+    ORDER_MEMBER => "orderMember";
+    /// `ledger:orderValid` — the ordered projection's validity marker (ledger #4995).
+    ORDER_VALID => "orderValid";
+    /// `ledger:orderAt` — an item's place in one ordered set (ledger #4995).
+    ORDER_AT => "orderAt";
+    /// `ledger:orderGuard` — transient: raised and removed inside one update (ledger #4995).
+    ORDER_GUARD => "orderGuard";
     /// `ledger:status`
     STATUS => "status";
     /// `ledger:closedReason`
