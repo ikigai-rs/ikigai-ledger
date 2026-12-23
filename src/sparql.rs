@@ -384,14 +384,26 @@ pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -
             } else {
                 Vec::new()
             };
-            let tail = if items.is_empty() {
-                crate::order::invalidation(graph, ledger)
+            // ★ Read each named item's current place just before the write (rework 4), so the
+            // maintenance can name its old entries as constants and the store's scoped door
+            // copies only them. The maintenance guards on the same values inside the write. A
+            // caller who may write but not read the graph cannot read the place: its write
+            // clears the marker instead.
+            let places = if items.is_empty() {
+                None
             } else {
-                items
+                read_places(inv, graph, ledger, &items).await
+            };
+            let tail = match places {
+                None => crate::order::invalidation(graph, ledger),
+                Some(places) => items
                     .iter()
-                    .map(|id| crate::order::maintenance(graph, ledger, id))
+                    .map(|id| {
+                        let old = places.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                        crate::order::maintenance(graph, ledger, id, old)
+                    })
                     .collect::<Vec<_>>()
-                    .join(" ;\n")
+                    .join(" ;\n"),
             };
             extended = format!("{} ;\n{tail}", update.trim_end().trim_end_matches(';'));
             extended.as_str()
@@ -407,6 +419,30 @@ pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -
     .await
     .map_err(store_missing)?;
     Ok(())
+}
+
+/// The `orderAt` values of `ids` in `graph`, by id; `None` when the read is refused or fails.
+async fn read_places(
+    inv: &Invocation<'_>,
+    graph: &str,
+    ledger: &str,
+    ids: &[String],
+) -> Option<std::collections::HashMap<String, Vec<String>>> {
+    let query = crate::order::place_query(graph, ledger, ids);
+    let bytes = query_in(inv, STORE_GRAPH_SELECT, graph, &query)
+        .await
+        .ok()?;
+    let rows = parse_results(&bytes).ok()?;
+    let prefix = crate::order::item_subject(ledger, "");
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for row in rows {
+        let (Some(s), Some(at)) = (row.get("s"), row.get("at")) else {
+            return None;
+        };
+        let id = s.value.strip_prefix(&prefix)?.to_string();
+        out.entry(id).or_default().push(at.value.clone());
+    }
+    Some(out)
 }
 
 async fn query_in(

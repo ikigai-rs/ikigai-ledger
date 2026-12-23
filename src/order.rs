@@ -134,56 +134,174 @@ pub(crate) fn named_items(update: &str, ledger: &str) -> Vec<String> {
     out
 }
 
+/// The guard flag's predicate: set on an item's projection subject by the first operation of
+/// its maintenance when the place read before the write is still the item's place, read by
+/// every later operation, and removed by the last. It never outlives the update.
+pub const ORDER_GUARD: &str = "https://ikigai-rs.dev/ns/ledger#orderGuard";
+
+/// The query that reads the current place of `ids` (their `orderAt` values) just before a
+/// write: `?id ?at` rows, one per set an item is in.
+pub(crate) fn place_query(graph: &str, ledger: &str, ids: &[String]) -> String {
+    let subjects: Vec<String> = ids
+        .iter()
+        .map(|id| format!("<{}>", item_subject(ledger, id)))
+        .collect();
+    format!(
+        "SELECT ?s ?at WHERE {{ GRAPH <{graph}> {{ VALUES ?s {{ {} }} ?s <{ORDER_AT}> ?at }} }}",
+        subjects.join(" ")
+    )
+}
+
+/// A SPARQL string literal for `text` (quotes, backslashes and line breaks escaped).
+fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// One old entry of an item's place, as read before the write: the leaf node it sits in, its
+/// member string, and the `orderAt` literal that names both.
+struct Place {
+    at: String,
+    leaf: String,
+    rest: String,
+}
+
+impl Place {
+    fn parse(at: &str) -> Option<Place> {
+        let (leaf, rest) = at.split_once(' ')?;
+        let (_, prefix) = leaf.split_once(":node:")?;
+        if prefix.len() != LEAF || !prefix.is_ascii() || leaf.contains(['<', '>', '"', ' ']) {
+            return None;
+        }
+        Some(Place {
+            at: at.to_string(),
+            leaf: leaf.to_string(),
+            rest: rest.to_string(),
+        })
+    }
+
+    /// The trie edges on this entry's path, deepest first: (parent node, segment, child node).
+    fn edges(&self) -> Vec<(String, String, String)> {
+        let (base, prefix) = self.leaf.split_once(":node:").expect("parsed");
+        let mut out = Vec::new();
+        for level in (1..CUTS.len()).rev() {
+            let (from, to) = (CUTS[level - 1], CUTS[level]);
+            out.push((
+                format!("{base}:node:{}", &prefix[..from]),
+                prefix[from..to].to_string(),
+                format!("{base}:node:{}", &prefix[..to]),
+            ));
+        }
+        out
+    }
+}
+
 /// The SPARQL operations, appended to a writer's own update (so they run in its transaction,
 /// AFTER its changes), that move one item's members to the keys its state now gives (ledger
-/// #4995, decision C). No read before the write: each operation's WHERE finds what it needs in
-/// the graph as the writer's operations left it.
+/// #4995, rework 4). `old` is the item's place as read just before the write: its `orderAt`
+/// values.
 ///
-/// 1. Remove the item's old members (named by its projection subject's `orderAt`).
+/// ★ **Every old entry is a CONSTANT.** The store's scoped door copies, for each pattern of an
+/// update, the quads that agree with that pattern's constants; a pattern such as
+/// `?leaf <orderMember> ?rest` would copy every member of every set, and past
+/// `max_scoped_copy_quads` the store refuses the write. Named by leaf, member string and node,
+/// the old entries copy only this item's place and its leaves' and nodes' own quads.
+///
+/// ★ **The guard.** The place was read before the write, outside its transaction. The first
+/// operation checks, inside it, that the item's `orderAt` values are still exactly `old`, and
+/// raises a flag on the item's projection subject only then; every maintenance operation
+/// requires the flag. If another write moved the item in between, nothing is maintained and
+/// the marker is cleared instead (the slow, correct path: the next listing takes the SPARQL
+/// query until a backfill). The store applies updates one at a time under its single write
+/// lock, so this needs a second writer to land between this writer's read and its update;
+/// rare, and safe when it happens.
+///
+/// 0. Raise the flag when the place is unchanged.
+/// 1. Remove the old members.
 /// 2. Prune the edges those members leave empty, leaf first, so the trie equals a backfill.
 /// 3. Remove the old `orderAt`.
 /// 4. Insert the new members, their trie edges (an edge that exists adds nothing) and
 ///    `orderAt`, computed in the store from the item's number, status and times exactly as
 ///    [`key`] computes them. An item with a malformed time or number gets no key.
 /// 5. Clear the marker when the item is live but got no key: the sets no longer hold every item.
-pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str) -> String {
+/// 6. Clear the marker when the flag is down (the place changed), and lower the flag.
+#[doc(hidden)]
+pub fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> String {
     let item = format!("urn:iki:ledger:{ledger}:item:{id}");
     let subject = item_subject(ledger, id);
     let g = |body: &str| format!("GRAPH <{graph}> {{ {body} }}");
+    let places: Option<Vec<Place>> = old.iter().map(|at| Place::parse(at)).collect();
     let mut ops = Vec::new();
-    // 1. The old members.
-    ops.push(format!(
-        "DELETE {{ {} }} WHERE {{ {} }}",
-        g("?leaf <MEMBER> ?rest"),
-        g("<SUBJECT> <ORDER_AT> ?at . BIND(IRI(STRBEFORE(?at, \" \")) AS ?leaf) BIND(STRAFTER(?at, \" \") AS ?rest)")
-    ));
-    // 2. Empty edges on the old paths, deepest first.
-    for level in (1..CUTS.len()).rev() {
-        let (from, to) = (CUTS[level - 1], CUTS[level]);
-        ops.push(format!(
-            "DELETE {{ {} }} WHERE {{ {} }}",
-            g("?parent <CHILD> ?seg"),
-            g(&format!(
-                "<SUBJECT> <ORDER_AT> ?at . \
-                 BIND(STRBEFORE(?at, \" \") AS ?leafIri) \
-                 BIND(CONCAT(STRBEFORE(?leafIri, \":node:\"), \":node:\") AS ?base) \
-                 BIND(STRAFTER(?leafIri, \":node:\") AS ?p) \
-                 BIND(IRI(CONCAT(?base, SUBSTR(?p, 1, {from}))) AS ?parent) \
-                 BIND(IRI(CONCAT(?base, SUBSTR(?p, 1, {to}))) AS ?child) \
-                 BIND(SUBSTR(?p, {}, {}) AS ?seg) \
-                 ?parent <CHILD> ?seg . \
-                 FILTER NOT EXISTS {{ ?child <CHILD> ?anyChild }} \
-                 FILTER NOT EXISTS {{ ?child <MEMBER> ?anyMember }}",
-                from + 1,
-                to - from
-            ))
-        ));
+    let flag = "<SUBJECT> <GUARD> true";
+    // 0. The guard: exactly the place read, no more and no less. An entry this crate did not
+    // write (unparsable) never matches, so the flag stays down and the marker is cleared.
+    match &places {
+        Some(places) => {
+            let present: String = places
+                .iter()
+                .map(|p| format!("<SUBJECT> <ORDER_AT> {} . ", literal(&p.at)))
+                .collect();
+            let listed: Vec<String> = places.iter().map(|p| literal(&p.at)).collect();
+            let extra = if listed.is_empty() {
+                "FILTER NOT EXISTS { <SUBJECT> <ORDER_AT> ?other }".to_string()
+            } else {
+                format!(
+                    "FILTER NOT EXISTS {{ <SUBJECT> <ORDER_AT> ?other FILTER(?other NOT IN ({})) }}",
+                    listed.join(", ")
+                )
+            };
+            ops.push(format!(
+                "INSERT {{ {} }} WHERE {{ {} }}",
+                g(flag),
+                g(&format!("{present}{extra}"))
+            ));
+            if !places.is_empty() {
+                // 1. The old members.
+                let members: String = places
+                    .iter()
+                    .map(|p| format!("<{}> <MEMBER> {} . ", p.leaf, literal(&p.rest)))
+                    .collect();
+                ops.push(format!(
+                    "DELETE {{ {} }} WHERE {{ {} }}",
+                    g(&members),
+                    g(flag)
+                ));
+                // 2. Empty edges on the old paths, deepest first.
+                for place in places {
+                    for (parent, seg, child) in place.edges() {
+                        ops.push(format!(
+                            "DELETE {{ {} }} WHERE {{ {} }}",
+                            g(&format!("<{parent}> <CHILD> {}", literal(&seg))),
+                            g(&format!(
+                                "{flag} . <{parent}> <CHILD> {} . \
+                                 FILTER NOT EXISTS {{ <{child}> <CHILD> ?anyChild }} \
+                                 FILTER NOT EXISTS {{ <{child}> <MEMBER> ?anyMember }}",
+                                literal(&seg)
+                            ))
+                        ));
+                    }
+                }
+                // 3. The old orderAt.
+                let ats: String = places
+                    .iter()
+                    .map(|p| format!("<SUBJECT> <ORDER_AT> {} . ", literal(&p.at)))
+                    .collect();
+                ops.push(format!("DELETE {{ {} }} WHERE {{ {} }}", g(&ats), g(flag)));
+            }
+        }
+        None => {}
     }
-    // 3. The old orderAt.
-    ops.push(format!(
-        "DELETE WHERE {{ {} }}",
-        g("<SUBJECT> <ORDER_AT> ?at")
-    ));
     // 4. The new members, from the state the writer left.
     let canon = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?Z$";
     let invert = |var: &str, len: usize| {
@@ -216,7 +334,8 @@ pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str) -> String {
             "{edges}?leaf <MEMBER> ?rest . <SUBJECT> <ORDER_AT> ?at ."
         )),
         g(&format!(
-            "<ITEM> a <{NS}Item> ; <{NS}number> ?number ; <{NS}status> ?status ; \
+            "<SUBJECT> <GUARD> true . \
+             <ITEM> a <{NS}Item> ; <{NS}number> ?number ; <{NS}status> ?status ; \
              <{DCT}created> ?created ; <{DCT}modified> ?modified . \
              VALUES ?set {{ \"all-modified\" \"open-modified\" \"all-created\" \"open-created\" }} \
              FILTER(STRSTARTS(?set, \"all-\") || ?status = <{NS}open>) \
@@ -249,12 +368,27 @@ pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str) -> String {
             marker(ledger)
         ))
     ));
+    // 6. The place changed between the read and the write (or was not this crate's): the sets
+    // are no longer known to be whole. Then lower the flag.
+    ops.push(format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        g(&format!("<{}> <{VALID}> ?valid", marker(ledger))),
+        g(&format!(
+            "<{}> <{VALID}> ?valid . FILTER NOT EXISTS {{ {flag} }}",
+            marker(ledger)
+        ))
+    ));
+    ops.push(format!(
+        "DELETE WHERE {{ {} }}",
+        g("<SUBJECT> <GUARD> ?flag")
+    ));
     ops.join(" ;\n")
         .replace("<SUBJECT>", &format!("<{subject}>"))
         .replace("<ITEM>", &format!("<{item}>"))
         .replace("<MEMBER>", &format!("<{MEMBER}>"))
         .replace("<CHILD>", &format!("<{CHILD}>"))
         .replace("<ORDER_AT>", &format!("<{ORDER_AT}>"))
+        .replace("<GUARD>", &format!("<{ORDER_GUARD}>"))
 }
 
 /// The clause a writer appends to its update so the marker goes in the same transaction.

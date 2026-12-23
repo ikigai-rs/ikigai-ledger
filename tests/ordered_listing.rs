@@ -20,8 +20,12 @@ const NS: &str = "https://ikigai-rs.dev/ns/ledger#";
 const DCT: &str = "http://purl.org/dc/terms/";
 
 fn kernel_on() -> Kernel {
+    kernel_on_with(DurableStore::in_memory().unwrap())
+}
+
+fn kernel_on_with(store: DurableStore) -> Kernel {
     let space = Fallback::new(vec![
-        Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>,
+        Arc::new(ikigai_store::space(store)) as Arc<dyn Space>,
         Arc::new(ikigai_ledger::space_with(
             SpaceConfig::default().ordered_listing(true),
         )) as Arc<dyn Space>,
@@ -871,10 +875,19 @@ fn concurrent_writers_on_one_item_leave_the_sets_equal_to_a_backfill() {
             });
         }
     });
-    assert!(marker_present(&kernel));
-    let after = projection(&kernel);
-    assert!(backfill(&kernel));
-    assert_eq!(after, projection(&kernel));
+    // Every comment landed, whichever path its maintenance took.
+    let landed = source(&kernel, "urn:iki:ledger:item:1", &[("as", "text/plain")]);
+    for i in 0..4 {
+        assert!(landed.contains(&format!("c{i}")), "comment c{i} landed");
+    }
+    // Rework 4: each writer reads the item's place before its update and guards on it. A
+    // writer whose read another writer overtook clears the marker (the slow, correct path);
+    // otherwise the sets equal a fresh backfill.
+    if marker_present(&kernel) {
+        let after = projection(&kernel);
+        assert!(backfill(&kernel));
+        assert_eq!(after, projection(&kernel));
+    }
 }
 
 /// Empty leaves and edges (left by an older writer, or by hand) do not change a walk.
@@ -959,4 +972,107 @@ fn a_walk_over_a_real_writer_is_answered() {
     let mut now = ids(&today(&kernel, &[], 0, 500));
     now.sort();
     assert_eq!(sorted, now, "a row was skipped");
+}
+
+/// Rework 4, point 2: a write must not copy the whole projection through the store's scoped
+/// door. The door copies only quads matching an update's constants and refuses past
+/// `max_scoped_copy_quads`; a ledger whose projection is larger than that bound must still
+/// take a comment, and the sets must still equal a fresh backfill after it.
+#[test]
+fn a_write_copies_only_its_items_place_not_the_projection() {
+    const BOUND: usize = 200;
+    let kernel = kernel_on_with(
+        DurableStore::in_memory()
+            .unwrap()
+            .with_max_scoped_copy_quads(BOUND),
+    );
+    // 40 items, each with a member and an `orderAt` in each of its four sets: past the bound.
+    for i in 1..=40 {
+        append(&kernel, &format!("Item {i}\n\nbody"), &[]);
+    }
+    assert!(backfill(&kernel));
+    assert!(
+        projection(&kernel).len() > BOUND,
+        "the fixture must hold more projection quads than the bound"
+    );
+    maintained(&kernel, "comment under a small copy bound", |k| {
+        sink(
+            k,
+            "urn:iki:ledger:comment",
+            &[("item", "5"), ("content", "c"), ("author", "a")],
+        );
+    });
+}
+
+/// Rework 4, point 2, the other side: the place read before the write changed before the
+/// write landed. The guard sees it, nothing is maintained, the marker is cleared, the write
+/// itself lands, and no member of the stale place is put back.
+#[test]
+fn a_place_changed_between_the_read_and_the_write_clears_the_marker() {
+    let kernel = fixture(6);
+    assert!(backfill(&kernel));
+    let find = format!(
+        "SELECT ?item WHERE {{ GRAPH <{G}> {{ ?item <{NS}number> ?n FILTER(STR(?n) = \"5\") }} }}"
+    );
+    let item = rows(&select(&kernel, &find))[0]["item"]["value"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id = item.rsplit(':').next().unwrap().to_string();
+    let subject = order::item_subject("default", &id);
+    let q = format!(
+        "SELECT ?at WHERE {{ GRAPH <{G}> {{ <{subject}> <{}> ?at }} }}",
+        order::ORDER_AT
+    );
+    let read: Vec<String> = rows(&select(&kernel, &q))
+        .iter()
+        .map(|r| r["at"]["value"].as_str().unwrap().to_string())
+        .collect();
+    assert!(!read.is_empty());
+    // Another writer moves item 5 after the read.
+    sink(
+        &kernel,
+        "urn:iki:ledger:comment",
+        &[("item", "5"), ("content", "c"), ("author", "a")],
+    );
+    assert!(marker_present(&kernel));
+    let moved = projection(&kernel);
+    // This writer's own change, then maintenance built from the stale read.
+    let update = format!(
+        "INSERT DATA {{ GRAPH <{G}> {{ <{item}> <{NS}flag> \"landed\" }} }} ;\n{}",
+        order::maintenance(G, "default", &id, &read)
+    );
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[("content", &update), ("graph", G)],
+    );
+    assert!(!marker_present(&kernel), "the guard must clear the marker");
+    let ask = format!("ASK {{ GRAPH <{G}> {{ <{item}> <{NS}flag> \"landed\" }} }}");
+    assert!(
+        source(
+            &kernel,
+            "urn:iki:store:select",
+            &[("query", &ask), ("graph", G)]
+        )
+        .contains("true"),
+        "the write itself must land"
+    );
+    assert_eq!(
+        projection(&kernel),
+        moved,
+        "nothing maintained, no stale member put back"
+    );
+    let stale: Vec<&String> = read
+        .iter()
+        .filter(|at| !moved.contains(&format!("{subject} {} {at}", order::ORDER_AT)))
+        .collect();
+    assert!(!stale.is_empty(), "the other writer moved the item");
+    for at in stale {
+        let (leaf, rest) = at.split_once(' ').unwrap();
+        assert!(
+            !moved.contains(&format!("{leaf} {} {rest}", order::MEMBER)),
+            "the stale member is gone"
+        );
+    }
 }
