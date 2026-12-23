@@ -1375,3 +1375,78 @@ fn the_writers_whole_updates_fit_the_stores_algebra_bound() {
     assert!(with(cap) + SPARE <= bound, "{} at the cap", with(cap));
     assert!(with(cap + 1) + SPARE > bound, "{} one over", with(cap + 1));
 }
+
+/// A clock a test can move forward, ticking a second a reading like `TickingClock`.
+#[derive(Clone)]
+struct JumpClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl ikigai_core::Clock for JumpClock {
+    fn now(&self) -> ikigai_core::Time {
+        ikigai_core::Time::from_millis(self.0.fetch_add(1_000, std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// Rework 5, point 8: the request token's stale-record removal, its settle and the receipt
+/// sweep write only `…:replay:` nodes, which hold no item and no part of the ordered sets, so
+/// they keep the marker (they used to clear it on every run). Each is seen to run: the stale
+/// removal and the sweep each send an update deleting a `replay:` node's quads.
+#[test]
+fn replay_records_and_their_sweep_keep_the_marker() {
+    let clock = JumpClock(Arc::new(std::sync::atomic::AtomicU64::new(
+        1_789_430_400_000,
+    )));
+    let space = Fallback::new(vec![
+        Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space_with(
+            SpaceConfig::default().ordered_listing(true),
+        )) as Arc<dyn Space>,
+    ]);
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(clock.clone()));
+    let jump = || {
+        clock
+            .0
+            .fetch_add(25 * 3_600_000, std::sync::atomic::Ordering::SeqCst);
+    };
+    for i in 1..=3 {
+        append(&kernel, &format!("Item {i}"), &[]);
+    }
+    let comment = |k: &Kernel| {
+        sink(
+            k,
+            "urn:iki:ledger:comment",
+            &[
+                ("item", "1"),
+                ("content", "keyed"),
+                ("author", "a"),
+                ("idempotency-key", "a-token-for-point-8"),
+            ],
+        );
+    };
+    let removes_a_record = |updates: &[String]| {
+        updates.iter().any(|u| {
+            u.starts_with("DELETE") && u.contains(":replay:") && !u.contains(order::ORDER_AT)
+        })
+    };
+    maintained(&kernel, "keyed comment", comment);
+    // The record has expired: the same token again removes it first, then comments.
+    jump();
+    order::test_hooks::record_updates();
+    maintained(&kernel, "stale-token removal", comment);
+    assert!(
+        removes_a_record(&order::test_hooks::recorded()),
+        "the stale record was not removed"
+    );
+    // Both records expire; the sweep removes them.
+    jump();
+    jump();
+    order::test_hooks::record_updates();
+    maintained(&kernel, "replay receipt sweep", |k| {
+        sink(k, "urn:iki:ledger:sweep-replays", &[]);
+    });
+    assert!(
+        removes_a_record(&order::test_hooks::recorded()),
+        "the sweep removed nothing"
+    );
+}

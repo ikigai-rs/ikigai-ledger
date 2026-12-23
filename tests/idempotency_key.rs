@@ -1271,10 +1271,12 @@ fn one_tick_removes_only_one_batch_from_a_large_graph() {
             .unwrap()
             .with_max_scoped_copy_quads(512),
     );
+    // Under this ledger's `replay:` names, where every receipt has always been written: the
+    // sweep removes only those (ledger #4995, rework 5 point 8).
     let rows = (0..1025)
         .map(|i| {
             format!(
-                "<urn:test:receipt:{i}> a <https://ikigai-rs.dev/ns/ledger#Replay> ;
+                "<urn:iki:ledger:default:replay:{i}> a <https://ikigai-rs.dev/ns/ledger#Replay> ;
                  <https://ikigai-rs.dev/ns/ledger#replayRecord> \"unused\" ;
                  <http://purl.org/dc/terms/created>
                      \"2020-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> ."

@@ -227,7 +227,7 @@ async fn begin_with(
             Ok(Begin::Run(Some(token)))
         }
         Some(_) if !replace_at_commit => {
-            client.update(&token.removal(client), &[]).await?;
+            client.update_records(&token.removal(client)).await?;
             Ok(Begin::Run(Some(token)))
         }
         _ => Ok(Begin::Run(Some(token))),
@@ -394,7 +394,7 @@ impl Token {
                 client.in_graph(&self.record_triples(&record, now))
             ),
         ]);
-        let _ = client.update(&update, &[]).await;
+        let _ = client.update_records(&update).await;
     }
 }
 
@@ -440,7 +440,7 @@ impl Endpoint for SweepEndpoint {
             now.checked_sub(u64::try_from(self.window.as_millis()).unwrap_or(u64::MAX))
         {
             for graph in &graphs {
-                sweep_batch(inv, graph, cutoff).await?;
+                sweep_batch(inv, graph, &format!("{}replay:", ledger.prefix()), cutoff).await?;
             }
         }
         Ok(plain(format!(
@@ -472,13 +472,18 @@ impl Endpoint for SweepEndpoint {
     }
 }
 
-async fn sweep_batch(inv: &Invocation<'_>, graph: &str, cutoff: u64) -> Result<()> {
+async fn sweep_batch(inv: &Invocation<'_>, graph: &str, records: &str, cutoff: u64) -> Result<()> {
     // The timestamp is written with the same millisecond value as Replay::recorded_at.
     let cutoff = datetime(cutoff);
     let created = v::ext::CREATED;
+    // ★ Only this ledger's `replay:` nodes (`records`), by the text of the update itself, so
+    // the sweep removes no quad of an item or of the ordered sets and goes through the door
+    // that leaves the ordered listing's marker alone (`sparql::update_records_in`).
     let expired = format!(
-        "?receipt a <{}> ; <{created}> ?recorded . FILTER(?recorded <= {cutoff})",
+        "?receipt a <{}> ; <{created}> ?recorded . FILTER(?recorded <= {cutoff}) \
+         FILTER(STRSTARTS(STR(?receipt), {}))",
         v::REPLAY_CLASS,
+        literal(records),
     );
     // An archived subject can hold multiple timestamps if the same token was reused and
     // archived again. Keep it if any timestamp is live or cannot be compared.
@@ -508,7 +513,7 @@ async fn sweep_batch(inv: &Invocation<'_>, graph: &str, cutoff: u64) -> Result<(
     let candidates = format!("VALUES ?receipt {{ {subjects} }}");
     // Recheck expiry under the write lock. The VALUES in both patterns let the scoped
     // store door copy only the candidate subjects, even on a large graph.
-    crate::sparql::update_in(
+    crate::sparql::update_records_in(
         inv,
         graph,
         &format!(
@@ -518,7 +523,6 @@ async fn sweep_batch(inv: &Invocation<'_>, graph: &str, cutoff: u64) -> Result<(
                  MINUS {{ {candidates} {keep} }}
              }} }}"
         ),
-        &[],
     )
     .await
 }

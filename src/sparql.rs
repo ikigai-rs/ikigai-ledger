@@ -357,6 +357,13 @@ impl<'a, 'i> StoreClient<'a, 'i> {
             .await
     }
 
+    /// Apply an update to this ledger's graph that writes and removes only a request token's
+    /// record, under `…:replay:` subjects: it cannot move an item's place, so it neither
+    /// maintains the ordered sets nor clears their marker ([`update_records_in`]).
+    pub(crate) async fn update_records(&self, update: &str) -> Result<()> {
+        update_records_in(self.inv, &self.ledger.graph(), update).await
+    }
+
     async fn update_graph(&self, graph: &str, update: &str) -> Result<()> {
         update_in(self.inv, graph, update, &[]).await
     }
@@ -440,6 +447,30 @@ pub(crate) async fn update_in(
         }
         None => update,
     };
+    send_update(inv, graph, update).await
+}
+
+/// Apply an update that writes and removes only a request token's record: quads whose
+/// subject is one of this ledger's `urn:iki:ledger:{ledger}:replay:{digest}` nodes (ledger
+/// #4995, rework 5 point 8). It neither maintains the ordered sets nor clears their marker.
+///
+/// ★ **Why such a write can never move a place.** An item's place in the ordered sets is
+/// computed from the item's own `rdf:type`, `number`, `status`, `created` and `modified` and
+/// nothing else, and is held on `…:order:` subjects. A `…:replay:` node is neither an item nor
+/// an `order:` subject, so a write confined to its quads leaves every key, member and edge
+/// exactly as it was, with the switch on or off. ⚠ The caller's update must be confined to
+/// those subjects by its own text (a constant subject, or a pattern that requires the
+/// `replay:` prefix): this is the only door that skips the order, and only the token's
+/// removal, its settle and the receipt sweep in `endpoints::replay` use it.
+pub(crate) async fn update_records_in(
+    inv: &Invocation<'_>,
+    graph: &str,
+    update: &str,
+) -> Result<()> {
+    send_update(inv, graph, update).await
+}
+
+async fn send_update(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
     #[cfg(feature = "test-hooks")]
     crate::order::test_hooks::record(update);
     let target = ikigai_core::Iri::parse(STORE_GRAPH_UPDATE).expect("a constant IRI");
