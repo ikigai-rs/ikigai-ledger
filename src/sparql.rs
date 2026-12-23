@@ -329,8 +329,12 @@ impl<'a, 'i> StoreClient<'a, 'i> {
     /// Apply a SPARQL UPDATE to this ledger's graph. The store cuts
     /// `urn:iki:store:graph-update` on success, which is what makes every cacheable read
     /// of this ledger recompute.
-    pub async fn update(&self, update: &str) -> Result<()> {
-        self.update_graph(&self.ledger.graph(), update).await
+    ///
+    /// `items` are the IRIs of the ledger's items the update writes (ledger #4995): with the
+    /// ordered listing's switch on, their places in the ordered sets are maintained in the same
+    /// update. A writer that writes no item passes an empty list.
+    pub async fn update(&self, update: &str, items: &[&str]) -> Result<()> {
+        update_in(self.inv, &self.ledger.graph(), update, items).await
     }
 
     /// Apply a SPARQL UPDATE to this ledger's **graveyard**.
@@ -353,8 +357,18 @@ impl<'a, 'i> StoreClient<'a, 'i> {
             .await
     }
 
+    /// Apply an update to this ledger's graph that cannot move any item's place: by its own
+    /// text it writes and removes no item's `rdf:type`, `number`, `status`, `created` or
+    /// `modified` and nothing on an `order:` subject, so it neither maintains the ordered sets
+    /// nor clears their marker. The door is general; its callers (request-token records and
+    /// their sweep, the offers sweep's removal of lapsed places, a purge's tombstone stamps)
+    /// and the proof for each are listed on [`update_outside_order_in`].
+    pub(crate) async fn update_outside_order(&self, update: &str) -> Result<()> {
+        update_outside_order_in(self.inv, &self.ledger.graph(), update).await
+    }
+
     async fn update_graph(&self, graph: &str, update: &str) -> Result<()> {
-        update_in(self.inv, graph, update).await
+        update_in(self.inv, graph, update, &[]).await
     }
 
     async fn query(&self, endpoint: &str, graph: &str, query: &str) -> Result<Vec<u8>> {
@@ -369,8 +383,141 @@ pub(crate) async fn select_in(inv: &Invocation<'_>, graph: &str, query: &str) ->
 }
 
 /// Apply a SPARQL UPDATE to one named graph, through the narrow door, with the caller's
-/// capability. [`StoreClient`]'s writes come here with the graph they are scoped to.
-pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
+/// capability. [`StoreClient`]'s writes come here with the graph they are scoped to, and with
+/// the IRIs of the items they write (`items`, empty for a write that names none).
+pub(crate) async fn update_in(
+    inv: &Invocation<'_>,
+    graph: &str,
+    update: &str,
+    items: &[&str],
+) -> Result<()> {
+    // ★ The one choke point of every ledger write (ledger #4995). With the switch ON, a write
+    // whose writer passes its item IRIs maintains their members in the SAME update, after its own
+    // operations (`crate::order::maintenance`); a write that names no item, or more than
+    // `crate::order::MAINTAINED_ITEMS`, clears the validity marker instead. With the switch OFF every write clears the
+    // marker, so a process with the switch off cannot write past a backfilled marker.
+    let update = match crate::order::live_ledger(graph) {
+        Some(ledger) => {
+            // An IRI under this ledger's item names that is not a legal item cannot be
+            // maintained, so the write clears the marker (an empty list); another ledger's item
+            // is not in this ledger's sets, so it is skipped.
+            let own = format!("urn:iki:ledger:{ledger}:item:");
+            let ids: Option<Vec<String>> = items
+                .iter()
+                .filter(|iri| iri.starts_with(&own))
+                .map(|iri| crate::order::item_id(ledger, iri).map(str::to_string))
+                .collect();
+            let mut items = match ids {
+                Some(ids) if crate::order::enabled() => ids,
+                _ => Vec::new(),
+            };
+            {
+                let mut seen = std::collections::HashSet::new();
+                items.retain(|id| seen.insert(id.clone()));
+            }
+            // ★ The store counts the algebra of the whole update against its bound: a write
+            // naming more items than one update can maintain (a sweep, a migration) clears the
+            // marker instead, and lands (`crate::order::MAINTAINED_ITEMS` says why the number).
+            if items.len() > crate::order::MAINTAINED_ITEMS {
+                items.clear();
+            }
+            // ★ Read each named item's current place just before the write (rework 4), so the
+            // maintenance can name its old entries as constants and the store's scoped door
+            // copies only them. The maintenance guards on the same values inside the write. A
+            // caller who may write but not read the graph cannot read the place: its write
+            // clears the marker instead.
+            let places = if items.is_empty() {
+                None
+            } else {
+                read_places(inv, graph, ledger, &items).await
+            };
+            #[cfg(feature = "test-hooks")]
+            crate::order::test_hooks::fire(update);
+            let own = update.trim_end().trim_end_matches(';');
+            let cleared = format!("{own} ;\n{}", crate::order::invalidation(graph, ledger));
+            let Some(places) = places else {
+                return send_update(inv, graph, &cleared).await;
+            };
+            let tail = items
+                .iter()
+                .map(|id| {
+                    let old = places.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                    crate::order::maintenance(graph, ledger, id, old)
+                })
+                .collect::<Vec<_>>()
+                .join(" ;\n");
+            let extended = format!("{own} ;\n{tail}");
+            // ★ A write that lands today must still land with the switch on (rework 6 point
+            // 2). `MAINTAINED_ITEMS` counts items, not size: a writer's own operations may be
+            // large (a conditioned close with `if_digest` and a waiter, an `about` Sink with many
+            // targets), and the maintenance may then push the whole update past the store's
+            // text bound (`MAX_SPARQL_BYTES`, checked here before sending) or its algebra bound
+            // (`MAX_ALGEBRA_NODES`, which only the store counts: its counter needs a parsed
+            // `spargebra::Update`, and `spargebra` is not a dependency of this crate outside
+            // tests). Either way the writer's own update is sent again with the marker's clear
+            // in place of the maintenance: the store refuses on those bounds BEFORE it executes
+            // anything, so nothing was written the first time. Any other error is the write's
+            // own and is returned as it is.
+            if extended.len() > ikigai_store::limits::MAX_SPARQL_BYTES {
+                eprintln!("ikigai-ledger: ledger {ledger}: the write is too large to carry the ordered listing's maintenance ({} bytes); it clears the order marker instead", extended.len());
+                return send_update(inv, graph, &cleared).await;
+            }
+            return match send_update(inv, graph, &extended).await {
+                Err(e) if over_a_bound(&e) => {
+                    eprintln!("ikigai-ledger: ledger {ledger}: the write is too large to carry the ordered listing's maintenance ({e}); it clears the order marker instead");
+                    send_update(inv, graph, &cleared).await
+                }
+                other => other,
+            };
+        }
+        None => update,
+    };
+    send_update(inv, graph, update).await
+}
+
+/// Whether the store refused an update for its size alone, before executing it: past its
+/// algebra bound (`ikigai_store::budget::MAX_ALGEBRA_NODES`) or its text bound
+/// (`ikigai_store::limits::MAX_SPARQL_BYTES`). Both refusals are `InvalidArgument` and name
+/// their bound's constant in the detail (ikigai-store 0.7, `budget::check_update` and
+/// `limits::check_sparql`).
+fn over_a_bound(e: &Error) -> bool {
+    matches!(e, Error::InvalidArgument { .. }) && {
+        let text = e.to_string();
+        text.contains("(MAX_ALGEBRA_NODES)") || text.contains("(MAX_SPARQL_BYTES)")
+    }
+}
+
+/// Apply an update that cannot move any item's place in the ordered sets (ledger #4995, rework
+/// 5 point 8 and rework 6 point 4). It neither maintains the sets nor clears their marker.
+///
+/// ★ **Why such a write can never move a place.** An item's place in the ordered sets is
+/// computed from the item's own `rdf:type`, `number`, `status`, `created` and `modified` and
+/// nothing else, and is held on `…:order:` subjects. A write that, by its own text, neither
+/// writes nor removes a quad with one of those five predicates nor one on an `order:` subject
+/// leaves every key, member and edge exactly as it was, with the switch on or off. ⚠ The
+/// caller's update must be confined so by its own text: every predicate it deletes or inserts
+/// is a constant outside those five (an `rdf:type` only with a constant class that is not
+/// `ledger:Item`), and no subject is an `order:` node. Its callers, each checked against that:
+///
+/// - the request token's stale removal, its settle and the receipt sweep
+///   (`endpoints::replay`): quads on `urn:iki:ledger:{ledger}:replay:{digest}` subjects only;
+/// - the offers sweep's removal of lapsed places (`endpoints::wait`, `VALUES ?lapsed`): it
+///   deletes only `rdf:type ledger:WaitPlace` (a constant class) and the place's own fields
+///   (`waitsOn`, `waiter`, `waiterPrincipal`, `askedAt`, `waitSeq`, `waitExpires`, `waitPoll`),
+///   on place subjects; it writes nothing on the items it names;
+/// - `purge_archived` (`endpoints`): it replaces only `ledger:recoverable`, `purgedAt`,
+///   `purgeReason` and `purgedBy` on a subject that must be a `ledger:Tombstone`, never an item.
+pub(crate) async fn update_outside_order_in(
+    inv: &Invocation<'_>,
+    graph: &str,
+    update: &str,
+) -> Result<()> {
+    send_update(inv, graph, update).await
+}
+
+async fn send_update(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
+    #[cfg(feature = "test-hooks")]
+    crate::order::test_hooks::record(update);
     let target = ikigai_core::Iri::parse(STORE_GRAPH_UPDATE).expect("a constant IRI");
     inv.issue(
         Request::new(Verb::Sink, target)
@@ -380,6 +527,41 @@ pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -
     .await
     .map_err(store_missing)?;
     Ok(())
+}
+
+/// The `orderAt` values of `ids` in `graph`, by id; `None` when the read is refused or fails.
+async fn read_places(
+    inv: &Invocation<'_>,
+    graph: &str,
+    ledger: &str,
+    ids: &[String],
+) -> Option<std::collections::HashMap<String, Vec<String>>> {
+    let query = crate::order::place_query(graph, ledger, ids);
+    // The fallback stays (no place read, so the write clears the marker); say so once on
+    // stderr, naming the ledger, so an operator can see why the fast path went off.
+    let rows = match query_in(inv, STORE_GRAPH_SELECT, graph, &query).await {
+        Ok(bytes) => match parse_results(&bytes) {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("ikigai-ledger: ledger {ledger}: could not parse the ordered listing's place read ({e}); the write clears the order marker");
+                return None;
+            }
+        },
+        Err(e) => {
+            eprintln!("ikigai-ledger: ledger {ledger}: could not read the ordered listing's place ({e}); the write clears the order marker");
+            return None;
+        }
+    };
+    let prefix = crate::order::item_subject(ledger, "");
+    let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for row in rows {
+        let (Some(s), Some(at)) = (row.get("s"), row.get("at")) else {
+            return None;
+        };
+        let id = s.value.strip_prefix(&prefix)?.to_string();
+        out.entry(id).or_default().push(at.value.clone());
+    }
+    Some(out)
 }
 
 async fn query_in(

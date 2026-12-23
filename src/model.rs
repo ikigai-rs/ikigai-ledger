@@ -2109,7 +2109,7 @@ pub(crate) async fn load_timestamp_candidates(
 /// A `FILTER` expression true when `var` is a timestamp on which the store's cast and
 /// [`millis`] agree: canonical form, UTC, at most three fraction digits, from 1970, and a
 /// date the cast accepts.
-fn canonical_timestamp(var: &str) -> String {
+pub(crate) fn canonical_timestamp(var: &str) -> String {
     format!(
         "(isLiteral({var}) && REGEX(STR({var}), \"^(19[7-9][0-9]|[2-9][0-9][0-9][0-9])-[0-9][0-9]-[0-9][0-9]T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\\\.[0-9]{{1,3}})?Z$\") \
          && COALESCE(isLiteral(<{dt}>(STR({var}))), false))",
@@ -2121,7 +2121,7 @@ fn canonical_timestamp(var: &str) -> String {
 /// store orders numerically, the same way.
 ///
 /// [`Binding::as_i64`]: sparql::Binding::as_i64
-fn canonical_number(var: &str) -> String {
+pub(crate) fn canonical_number(var: &str) -> String {
     format!(
         "(isLiteral({var}) && DATATYPE({var}) = <{int}> && REGEX(STR({var}), \"^(0|[1-9][0-9]{{0,17}})$\"))",
         int = v::ext::XSD_INTEGER,

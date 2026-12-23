@@ -1153,7 +1153,10 @@ impl SessionSetEndpoint {
                 ))
                 .await?;
             client
-                .update(&format!("DELETE DATA {{ {} }}", client.in_graph(&read)))
+                .update(
+                    &format!("DELETE DATA {{ {} }}", client.in_graph(&read)),
+                    &[],
+                )
                 .await?;
         }
         Ok(plain(format!(

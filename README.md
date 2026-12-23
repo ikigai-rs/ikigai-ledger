@@ -1300,6 +1300,38 @@ source urn:iki:ledger:count priority=0,1,none without_priority=1 labels=ready st
 
 The count is the listing's total for the same filters; paging does not change it.
 
+## Keyset pages: `cursor=`, behind a switch that is off
+
+`SpaceConfig::ordered_listing(true)` turns on the ordered projection's fast path (ledger #4995,
+`docs/design/ordered-listing.md`). **It is off by default**, and a host turns it on only after the
+key backfill (ledger #4996) has keyed every item and written the ledger's validity marker. With it
+on, `items` for the default listing (`sort` `-modified` or `created`, `status` open or all, no other
+filter, search or `ledgers=`) reads its page from the projection, answers a JSON `cursor` field on a
+page that has more rows (absent on the last page), and takes `cursor=` for the page after it.
+Anything else, or a ledger without a valid marker, takes today's query and answers what it always
+did. `cursor=` with `offset=` (other than the default 0), with another listing shape or with a
+cursor from another listing is refused with `InvalidArgument`. The plain face ends its page with
+`pass cursor=…`; the Turtle face accepts `cursor=` and carries none. **With the switch on, a write
+through this crate that names one or two items reads their places in the sets just before it
+writes, then moves their members in its own update, guarded on those places; if another write
+moved one in between, the update clears the marker instead.** A write that names no item (migrations) or more
+than two (the closedAt migration) clears the marker, and lands; the offers sweep settles one item
+per update and maintains each. Request-token records and their sweep, the offers sweep's removal of lapsed places and a
+purge cannot move a place (they write no item's type, number, status or times) and leave the
+marker alone. **With the switch off every write that names items, or none, clears the marker**, so
+turning the switch on later never serves a stale projection; a raw `urn:iki:store:update` cannot
+be covered. One maintained item costs at most 154 of the store's 1,024 algebra nodes per update
+(`docs/design/ordered-listing.md`, "What a write costs and copies"); the cap of two was measured
+against a plain close (700 nodes). A larger write (a close with a condition, `if_digest` and a
+waiter is 1,011 nodes with its maintenance; an `about` Sink with many targets) that the store
+refuses with its maintenance, for the algebra bound or the text bound, is sent again with only
+the marker's clear: it lands as it does today, and the listing falls back. The switch is process-wide
+(the write door that clears the marker has no space to ask): a space that sets `ordered_listing`
+decides, and a space that never sets it leaves it as it is, so a second default space does not
+turn it off (`a_second_default_space_leaves_the_switch_on`). A `cursor=` over a key whose item is
+gone, or a key that is not a well-formed one, is refused. `next` has no `cursor=` (a decision,
+not a gap).
+
 ## Sorting a listing
 
 `items sort=priority,-created` orders matching items by priority, then newest creation.

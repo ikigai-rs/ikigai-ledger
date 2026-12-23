@@ -118,6 +118,7 @@ use crate::json;
 use crate::ledger::{ItemPartGrammar, Ledger, LedgerGrammar};
 use crate::lifecycle::Lifecycles;
 use crate::model::{self, Deferred, Filter, Holder, Item, Status};
+use crate::order;
 use crate::policy::{OrderingPolicy, Policies};
 use crate::select;
 use crate::sparql::{self, boolean, datetime, integer, literal, StoreClient};
@@ -450,6 +451,7 @@ pub struct SpaceConfig {
     resend_window: std::time::Duration,
     evidence_kinds: Vec<crate::condition::EvidenceKind>,
     condition_query_bytes: usize,
+    ordered_listing: Option<bool>,
 }
 
 impl Default for SpaceConfig {
@@ -464,11 +466,22 @@ impl Default for SpaceConfig {
             resend_window: replay::DEFAULT_WINDOW,
             evidence_kinds: Vec::new(),
             condition_query_bytes: crate::condition::DEFAULT_QUERY_BYTES,
+            ordered_listing: None,
         }
     }
 }
 
 impl SpaceConfig {
+    /// Turn the ordered projection's fast path on (ledger #4995; off by default). A host does
+    /// this only after the key backfill (ledger #4996) has run. See `docs/design/ordered-listing.md`.
+    ///
+    /// ⚠ The switch is process-wide (the write door that clears the marker has no space to ask):
+    /// the last space that SETS it decides; a space that never calls this leaves it as it is.
+    pub fn ordered_listing(mut self, on: bool) -> Self {
+        self.ordered_listing = Some(on);
+        self
+    }
+
     /// The evidence kinds a close condition may require (ledger #4825), replacing any given
     /// before. None by default: the crate OFFERS three in
     /// [`crate::condition::shipped_evidence_kinds`], and a host registers them, as it registers
@@ -631,6 +644,10 @@ pub fn space_with_policies(policies: Vec<Arc<dyn OrderingPolicy>>) -> EndpointSp
 ///
 /// On an empty policy list, as [`space_with_policies`] does.
 pub fn space_with(config: SpaceConfig) -> EndpointSpace {
+    // Only an explicit setting moves the switch, so a second, default space cannot turn it off.
+    if let Some(on) = config.ordered_listing {
+        crate::order::set_enabled(on);
+    }
     let policies = Arc::new(Policies::new(config.policies));
     let participants: Participants = config.participants.map(Arc::from);
     let lifecycles = Arc::new(config.lifecycles);
@@ -1380,7 +1397,7 @@ fn insert_on_live(client: &StoreClient<'_, '_>, items: &[&str], triples: &str) -
 /// recoverable delete commits only when nothing landed after its read and otherwise reads
 /// again (ledger #2780, see `delete_item`), so both are reported the same way.
 async fn guarded_update(client: &StoreClient<'_, '_>, items: &[&str], update: &str) -> Result<()> {
-    client.update(update).await?;
+    client.update(update, items).await?;
     for item in items {
         still_live(client, item).await?;
     }
@@ -1859,33 +1876,36 @@ async fn write_keyed_comment(
     // guard is false, so a replay changes neither.
     let stamp = stamp_terms(item, now, who.created);
     client
-        .update(&batch(&[
-            format!(
-                "DELETE {{ {} }} INSERT {{ {} }} WHERE {{ {} {free} }}",
-                client.in_graph(&format!(
-                    "<{item}> <{}> ?was{}",
-                    v::ext::MODIFIED,
-                    stamp.delete
-                )),
-                client.in_graph(&format!(
-                    "<{item}> <{}> {}{}",
-                    v::ext::MODIFIED,
-                    stamp.value,
-                    stamp.insert
-                )),
-                client.in_graph(&format!(
-                    "OPTIONAL {{ <{item}> <{}> ?was }}{}",
-                    v::ext::MODIFIED,
-                    stamp.filter
-                )),
-            ),
-            handback_update(client, item, &comment, handback, &free, now),
-            format!(
-                "INSERT {{ {} }} WHERE {{ {free} {holder} {note_where} }}",
-                client.in_graph(&triples)
-            ),
-            revise(client, item, &comment),
-        ]))
+        .update(
+            &batch(&[
+                format!(
+                    "DELETE {{ {} }} INSERT {{ {} }} WHERE {{ {} {free} }}",
+                    client.in_graph(&format!(
+                        "<{item}> <{}> ?was{}",
+                        v::ext::MODIFIED,
+                        stamp.delete
+                    )),
+                    client.in_graph(&format!(
+                        "<{item}> <{}> {}{}",
+                        v::ext::MODIFIED,
+                        stamp.value,
+                        stamp.insert
+                    )),
+                    client.in_graph(&format!(
+                        "OPTIONAL {{ <{item}> <{}> ?was }}{}",
+                        v::ext::MODIFIED,
+                        stamp.filter
+                    )),
+                ),
+                handback_update(client, item, &comment, handback, &free, now),
+                format!(
+                    "INSERT {{ {} }} WHERE {{ {free} {holder} {note_where} }}",
+                    client.in_graph(&triples)
+                ),
+                revise(client, item, &comment),
+            ]),
+            &[item],
+        )
         .await?;
     still_live(client, item).await?;
     Ok(comment)
@@ -2141,6 +2161,143 @@ fn shape_args(description: Description) -> Description {
 
 // --------------------------------------------------------------------------- items
 
+/// The args a keyset page can answer exactly: the default listing's sort and a status of open or
+/// all, and the page, face and shape knobs.
+const ORDERED_ARGS: [&str; 7] = [
+    "sort", "status", "limit", "cursor", "as", "omit", "comments",
+];
+
+/// Arguments the kernel fills in at their default on every request. They narrow nothing at the
+/// default, so a request that carries them there is still the default listing; at any other value
+/// (or any argument not named here or above: a filter, `search`, `ledgers`) it is another shape.
+/// `offset=0` is the default, so a caller's explicit `offset=0` cannot be told from none.
+const ORDERED_DEFAULTS: [(&str, &str); 6] = [
+    ("offset", "0"),
+    ("deferred", "include"),
+    ("holder", "any"),
+    ("match", "title"),
+    ("search_mode", "all"),
+    ("whole_word", "false"),
+];
+
+/// The projection's set for this request, `None` when the request is not a declared shape.
+fn ordered_set(inv: &Invocation<'_>, union: bool, relevance: bool) -> Result<Option<order::Set>> {
+    if union || relevance {
+        return Ok(None);
+    }
+    for name in inv.request.args.keys() {
+        let name = name.as_str();
+        if ORDERED_ARGS.contains(&name) {
+            continue;
+        }
+        match ORDERED_DEFAULTS.iter().find(|(known, _)| *known == name) {
+            Some((_, default)) if inv.optional_str(name)?.map(str::trim) == Some(*default) => {}
+            _ => return Ok(None),
+        }
+    }
+    let open = match inv.optional_str("status")?.unwrap_or("open") {
+        "open" => true,
+        "all" => false,
+        _ => return Ok(None),
+    };
+    let modified = match inv.optional_str("sort")?.map(str::trim) {
+        None | Some("-modified") => true,
+        Some("created") => false,
+        _ => return Ok(None),
+    };
+    Ok(Some(match (open, modified) {
+        (true, true) => order::Set::OpenModified,
+        (false, true) => order::Set::AllModified,
+        (true, false) => order::Set::OpenCreated,
+        (false, false) => order::Set::AllCreated,
+    }))
+}
+
+type OrderedPage = (Vec<Item>, usize, Option<String>, Vec<(String, Vec<String>)>);
+
+/// A page from the ordered projection, or `None` for today's query. Refuses `cursor=` with
+/// `offset=`, and a cursor the listing cannot honor, with `InvalidArgument`.
+async fn ordered_page(
+    inv: &Invocation<'_>,
+    ledgers: &[Ledger],
+    union: bool,
+    relevance: bool,
+    filter: &Filter,
+    kinds: &condition::Kinds,
+    limit: usize,
+) -> Result<Option<OrderedPage>> {
+    let cursor = inv.optional_str("cursor")?;
+    if cursor.is_some() && inv.optional_str("offset")?.is_some_and(|o| o.trim() != "0") {
+        return Err(Error::InvalidArgument {
+            name: "cursor".to_string(),
+            detail: "`cursor=` and `offset=` page differently; pass one of them".to_string(),
+        });
+    }
+    let refuse = |detail: &str| Error::InvalidArgument {
+        name: "cursor".to_string(),
+        detail: detail.to_string(),
+    };
+    let Some(set) = ordered_set(inv, union, relevance)? else {
+        return match cursor {
+            Some(_) => Err(refuse(
+                "`cursor=` pages the default listing (sort -modified or created, status open \
+                 or all, no other filter); this request is another shape",
+            )),
+            None => Ok(None),
+        };
+    };
+    let Some(ledger) = ledgers.first().filter(|_| ledgers.len() == 1) else {
+        return Ok(None);
+    };
+    let client = StoreClient::new(inv, ledger.clone());
+    if !order::enabled() || !order::valid(&client).await? {
+        return match cursor {
+            Some(_) => Err(refuse(
+                "the ordered listing is not available (switched off, or its keys are not \
+                 current); page with `offset=` instead",
+            )),
+            None => Ok(None),
+        };
+    }
+    let after = cursor
+        .map(|c| order::decode_cursor(c, ledger.name(), set))
+        .transpose()?;
+    let mut keys = order::page(&client, set, after.as_deref(), limit.saturating_add(1)).await?;
+    let more = keys.len() > limit;
+    keys.truncate(limit);
+    let mut items = Vec::with_capacity(keys.len());
+    for key in &keys {
+        match model::load_item(&client, order::key_iri(key)).await? {
+            Some(item) => items.push(item),
+            // A key whose item is gone or unreadable: the projection is stale. Without a
+            // cursor, take today's path; with one, refuse, since today's path would restart
+            // the walk at offset 0 and look like the next page.
+            None if cursor.is_some() => {
+                return Err(refuse(
+                    "the ordered listing is stale: a key names an item that is gone; start \
+                     again without `cursor=`",
+                ))
+            }
+            None => return Ok(None),
+        }
+    }
+    let next = if more {
+        keys.last()
+            .map(|k| order::encode_cursor(ledger.name(), set, k))
+    } else {
+        None
+    };
+    let mut local = listing_filter(inv, &client, kinds).await?;
+    local.status = filter.status;
+    let total = model::count_items(&client, &local).await?;
+    let broken = if model::may_have_defects(&client).await? {
+        model::defects(&client).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Some((items, total, next, broken)))
+}
+
 #[derive(Clone)]
 struct ItemsEndpoint {
     kinds: condition::Kinds,
@@ -2179,7 +2336,21 @@ impl Endpoint for ItemsEndpoint {
         let mut entries = Vec::new();
         let mut total = 0usize;
         let mut broken = Vec::new();
-        for (index, ledger) in ledgers.iter().enumerate() {
+        let mut next_cursor: Option<String> = None;
+        // ★ The ordered projection (ledger #4995): a keyset page when the shape is one the
+        // projection answers exactly, the switch is on and the ledger's marker is valid.
+        // `Some` means entries, total and the cursor are decided; anything else is today's path.
+        let fast =
+            ordered_page(inv, &ledgers, union, relevance, &filter, &self.kinds, limit).await?;
+        let fast_served = fast.is_some();
+        let ledgers_slice: &[Ledger] = if fast_served { &[] } else { &ledgers };
+        if let Some((items, counted, cursor, broke)) = fast {
+            entries.extend(items.into_iter().map(|item| (0usize, item)));
+            total = counted;
+            next_cursor = cursor;
+            broken = broke;
+        }
+        for (index, ledger) in ledgers_slice.iter().enumerate() {
             let client = StoreClient::new(inv, ledger.clone());
             let mut local = listing_filter(inv, &client, &self.kinds).await?;
             local.limit = if union || top.is_some() {
@@ -2234,17 +2405,19 @@ impl Endpoint for ItemsEndpoint {
         // offset + limit candidates: no later item can reach this page. Ties break by number,
         // then ledger name, then IRI, independently of the order and duplication of names in
         // the argument.
-        sort.apply(&mut entries, &ledgers)?;
-        if let Some(scores) = &scores {
-            entries.sort_by(|(ai, a), (bi, b)| {
-                text_index::score(scores, *bi, b).total_cmp(&text_index::score(scores, *ai, a))
-            });
+        if !fast_served {
+            sort.apply(&mut entries, &ledgers)?;
+            if let Some(scores) = &scores {
+                entries.sort_by(|(ai, a), (bi, b)| {
+                    text_index::score(scores, *bi, b).total_cmp(&text_index::score(scores, *ai, a))
+                });
+            }
+            entries = entries
+                .into_iter()
+                .skip(filter.offset)
+                .take(limit)
+                .collect();
         }
-        entries = entries
-            .into_iter()
-            .skip(filter.offset)
-            .take(limit)
-            .collect();
         let (sources, mut items): (Vec<usize>, Vec<Item>) = entries.into_iter().unzip();
         // Where each row matched a search of bodies or comments, for the plain face's
         // `matched in` lines (ledger #3803), through each row's own graph client. A title is
@@ -2323,6 +2496,7 @@ impl Endpoint for ItemsEndpoint {
                 count: rendered.len(),
                 total: Some(total),
                 offset: filter.offset,
+                cursor: next_cursor.clone(),
                 items: rendered,
                 unreadable: broken
                     .iter()
@@ -2373,7 +2547,16 @@ impl Endpoint for ItemsEndpoint {
             // build and, in a release one, wrapped into a footer that sent the reader back to
             // the start.
             let last = filter.offset.saturating_add(limit).min(total);
-            if filter.offset == 0 && last == total {
+            if fast_served {
+                // A keyset page: it says its own size and the cursor, never an offset.
+                match &next_cursor {
+                    Some(cursor) => out.push_str(&format!(
+                        "\n{} of {total} item(s) — pass cursor={cursor} for the next page\n",
+                        items.len()
+                    )),
+                    None => out.push_str(&format!("\n{} item(s), the last page\n", items.len())),
+                }
+            } else if filter.offset == 0 && last == total {
                 out.push_str(&format!("\n{total} item(s)\n"));
             } else {
                 out.push_str(&format!(
@@ -2472,8 +2655,9 @@ impl Endpoint for ItemsEndpoint {
                 .summary(
                     "At most this many items on the page (default 50; `0` means 500). \
                          A page is not the set: the plain face's footer and the JSON \
-                         face's `total` give how many items match, and `offset=` reaches \
-                         the rest. The Turtle face is the page's items alone. For the total \
+                         face's `total` give how many items match, and `offset=` (or, for \
+                         the default listing when a host turned the ordered listing on, \
+                         `cursor=`) reaches the rest. The Turtle face is the page's items alone. For the total \
                          alone, read `urn:iki:ledger:count` with the same filter: it skips \
                          the page and the corpus check.",
                 )
@@ -2491,6 +2675,19 @@ impl Endpoint for ItemsEndpoint {
                 )
                 .class(v::ext::XSD_INTEGER)
                 .default_value("0")
+                .optional(),
+        )
+        .input(
+            ArgSpec::new("cursor")
+                .summary(
+                    "The cursor a page of the default listing answered (JSON `cursor`, or the \
+                         plain footer): the page after it. It pages the default listing only \
+                         (sort -modified or created, status open or all, no other filter) \
+                         and only where a host turned the ordered listing on; any other \
+                         request, or a cursor from another listing, is refused. It is refused \
+                         with `offset=`.",
+                )
+                .class(v::ext::XSD_STRING)
                 .optional(),
         )
         .input(as_arg(&READ_FACES));
@@ -3663,7 +3860,7 @@ impl LedgerGraph {
 
     async fn update(self, client: &StoreClient<'_, '_>, update: &str) -> Result<()> {
         match self {
-            LedgerGraph::Live => client.update(update).await,
+            LedgerGraph::Live => client.update(update, &[]).await,
             LedgerGraph::Graveyard => client.update_deleted(update).await,
         }
     }
@@ -4304,7 +4501,7 @@ async fn delete_item(
                     client.in_graph(&live(&item.iri)),
                 ),
                 gate.close_op(client,&item.iri,&marker),
-            ]))
+            ]), &[&item.iri])
             .await?;
         // An item still live after its commit lost the commit to a write, and is read again:
         // for a recoverable delete any write since the read, for a purge a new dependent (the
@@ -4465,7 +4662,9 @@ async fn purge_archived(
             &literal(author),
         ));
     }
-    client.update(&batch(&operations)).await?;
+    // Only the tombstone's purge fields: no item's place can move, so the marker stays
+    // (ledger #4995, rework 6 point 4; `sparql::update_outside_order_in` holds the proof).
+    client.update_outside_order(&batch(&operations)).await?;
     // ★ Again, now that the tombstone says purged (ledger #2779): a recoverable delete that
     // read the item live before another delete committed may archive it after the clear
     // above. If its archive lands before this clear, this clear removes it; if after, that
@@ -4761,7 +4960,10 @@ impl AppendEndpoint {
         // across ledgers would have leaked the other ledgers' activity through the gaps
         // in the sequence, which is a small thing to leak and an unnecessary one.
         client
-            .update(&append_update(client, &iri, &triples, "", &key_guard))
+            .update(
+                &append_update(client, &iri, &triples, "", &key_guard),
+                &[&iri],
+            )
             .await?;
 
         // Which item the key names now says what happened: the one just minted (filed), or
@@ -4993,7 +5195,7 @@ impl AppendEndpoint {
                     &format!("{key_guard} FILTER(?last = {}) {guard}", integer(last)),
                 )
             };
-            client.update(&update).await?;
+            client.update(&update, &[iri]).await?;
             // The receipt itself is the commit witness, not the item (which can be
             // deleted immediately). A different space may have installed it first.
             if let Some(answer) = token.live_answer(client, now, window).await? {
@@ -6048,7 +6250,13 @@ impl CloseEndpoint {
             // past the host's bound, or an update past the store's own limit, is refused in the
             // ledger's sentence, never the store's, with nothing written. The bound is on the
             // check, as `met` and the faces measure it, so they agree about which items can be
-            // closed; the close's own operations add about 36 KB beside it.
+            // closed; the close's own operations add about 36 KB beside it. This measures the
+            // close's OWN update, before `sparql::update_in` appends the ordered sets'
+            // maintenance (ledger #4995): one that fits here but not with the maintenance is
+            // refused by the store before it writes anything, and `update_in` sends it again
+            // with only the marker's clear, so it lands, unless it is within the clear's size
+            // (about 146 bytes) of the store's text bound: the clear takes that one past the
+            // bound too, with the switch on or off, and the store refuses it unwritten.
             if gate.checked()
                 && (check.len() > self.kinds.query_bytes
                     || update.len() > crate::condition::MOST_QUERY_BYTES)
@@ -7698,7 +7906,7 @@ impl Endpoint for ClaimEndpoint {
                 } else {
                     batch(&ops)
                 };
-                client.update(&update).await?;
+                client.update(&update, &[&item.iri]).await?;
                 let after = model::load_item(&client, &item.iri)
                     .await?
                     .ok_or_else(|| Error::NotFound(format!("no ledger item at `{}`", item.iri)))?;
@@ -7938,22 +8146,25 @@ impl ClaimEndpoint {
                 // read (ledger #2819).
                 let event = event_iri(&item.iri, "release", now)?;
                 client
-                    .update(&batch(&[
-                        release_event_at(
-                            client,
-                            &event,
-                            &item.iri,
-                            ReleaseReason::Released,
-                            &guard,
-                            &Attribution::committer(inv)?,
-                            now,
-                        ),
-                        release_update(client, &item.iri, &guard, now),
-                        // ★ The offer, in the release's own update (ledger #4455): when a live
-                        // waiter exists, the head is offered the item it just freed. An empty
-                        // queue matches nothing, and the item is free exactly as before.
-                        batch(&wait::settle_ops(client, &item.iri, now, &queue)),
-                    ]))
+                    .update(
+                        &batch(&[
+                            release_event_at(
+                                client,
+                                &event,
+                                &item.iri,
+                                ReleaseReason::Released,
+                                &guard,
+                                &Attribution::committer(inv)?,
+                                now,
+                            ),
+                            release_update(client, &item.iri, &guard, now),
+                            // ★ The offer, in the release's own update (ledger #4455): when a live
+                            // waiter exists, the head is offered the item it just freed. An empty
+                            // queue matches nothing, and the item is free exactly as before.
+                            batch(&wait::settle_ops(client, &item.iri, now, &queue)),
+                        ]),
+                        &[&item.iri],
+                    )
                     .await?;
                 // A fenced release that found its claim gone wrote no event: the claim changed
                 // between the read and the write, and the fence refused it.
