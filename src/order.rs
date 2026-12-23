@@ -11,9 +11,11 @@
 //! validity marker the key backfill (ledger #4996, not shipped here) writes after it keyed
 //! every item. With the switch on, a write through this crate's store client that names one or
 //! two items ([`MAINTAINED_ITEMS`]) maintains their members in the same update (`maintenance`);
-//! one that names no item, or more (purge, migrations, the wait sweep), clears the marker. With
-//! the switch off every such write clears it. Request-token records, which hold no item and no
-//! part of the sets, do neither (`sparql::update_outside_order_in`). A raw `urn:iki:store:update`
+//! one that names no item (migrations) or more than two (the closedAt migration) clears the
+//! marker. The offers sweep settles one item per update and maintains each. With the switch off
+//! every such write clears it. Request-token records, the offers sweep's removal of lapsed places
+//! and a purge's tombstone stamps write no item's type, number, status or times, and do neither
+//! (`sparql::update_outside_order_in`). A raw `urn:iki:store:update`
 //! bypasses the crate and cannot be covered: the
 //! doctor-side check belongs to the backfill item.
 
@@ -25,7 +27,8 @@ use crate::sparql::StoreClient;
 
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Turn the switch (process-wide; the last [`crate::space_with`] decides).
+/// Turn the switch (process-wide; the last space whose config SETS
+/// [`crate::SpaceConfig::ordered_listing`] decides, and a space that never sets it leaves it).
 pub(crate) fn set_enabled(on: bool) {
     ON.store(on, Ordering::SeqCst);
 }
@@ -459,8 +462,9 @@ fn insert(
 /// rework 5 point 6). The close measured beside it is a PLAIN close of an open keyed item with
 /// no close condition, no `if_digest` and no waiter: 700 nodes with its one item maintained.
 /// Two items keep that writer at 854, leaving more than 100 spare; three would take it to
-/// 1,008. A `blocks` link names two items (399 nodes). The wait sweep (up to 128 items) and the
-/// closedAt migration (up to 400) name more, and clear the marker. Pinned by
+/// 1,008. A `blocks` link names two items (399 nodes). The offers sweep settles one item per
+/// update (`wait::settle`) and maintains each; the closedAt migration (up to 400 items) names
+/// more, and clears the marker. Pinned by
 /// `tests/ordered_listing.rs`, `the_writers_whole_updates_fit_the_stores_algebra_bound`.
 ///
 /// ⚠ **The cap counts items, not size.** A writer's own operations can be much larger: a `done`
@@ -843,8 +847,9 @@ mod tests {
             let (nodes, operations, bytes) = cost(ops);
             eprintln!("maintenance, {name} item: {nodes} algebra nodes, {operations} operations, {bytes} bytes");
         }
-        // The bulk writers: the wait sweep names up to 128 items (open, waited on) and the
-        // closedAt migration up to 400 (closed), each item's maintenance in one update.
+        // The bulk writers, each item's maintenance in one update: 128 open items is
+        // hypothetical (the offers sweep once named up to 128; it now settles one item per
+        // update), and the closedAt migration names up to 400 (closed).
         let many = |n: usize, sets: &[Set]| -> String {
             (0..n)
                 .map(|i| maintenance(g, "default", &i.to_string(), &places(&i.to_string(), sets)))

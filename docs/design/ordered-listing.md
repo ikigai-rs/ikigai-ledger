@@ -212,17 +212,19 @@ updates as sent):
 | comment on an open keyed item, whole | 566 | 33 | 32,552 | 244 | 11 | 25,878 |
 | close of an open keyed item, whole | 1,022 | 52 | 60,839 | 700 | 30 | 54,165 |
 | `blocks` link between two open keyed items, whole | 1,043 (refused) | 61 | 58,665 | 399 | 17 | 45,317 |
-| wait sweep's largest (maintenance of 128 open items alone) | 60,928 | 3,456 | 3,094,765 | 19,712 | 640 | 2,293,893 |
+| wait sweep's largest, hypothetical (maintenance of 128 open items alone; no writer sends it now) | 60,928 | 3,456 | 3,094,765 | 19,712 | 640 | 2,293,893 |
 | closedAt migration's largest (maintenance of 400 closed items alone) | 145,600 | 6,800 | 6,277,057 | 60,800 | 2,000 | 4,488,557 |
 
-The last two are what maintaining every item they name would cost; past the cap they clear the
-marker instead, so they send their own operations and one `DELETE WHERE` on the marker.
+The last two are what maintaining every item they name would cost. The first is hypothetical: the
+offers sweep settles one item per update (`wait::settle`) and maintains each, so no writer sends
+it now. The closedAt migration is past the cap, so it clears the marker instead and sends its own
+operations and one `DELETE WHERE` on the marker.
 
 **The cap: `order::MAINTAINED_ITEMS` = 2.** An item's maintenance is at most 154 nodes, and the
 close measured in the table, a PLAIN close of an open keyed item (no close condition, no
 `if_digest`, no waiter), is 700 nodes with its one item. Two items keep it at 854, more than 100
-under the bound; three would be 1,008. A write that names more items than the cap (the wait
-sweep, the closedAt migration) clears the marker and lands; it is never refused
+under the bound; three would be 1,008. A write that names more items than the cap (the closedAt
+migration) clears the marker and lands; it is never refused
 (`the_closed_at_migration_at_the_cap_maintains_the_sets`,
 `the_closed_at_migration_over_the_cap_lands_and_clears_the_marker`).
 
@@ -244,8 +246,13 @@ listing takes today's query. No other error is retried. The store's own counter
 (`ikigai_store::budget::measure_update`) would let the crate measure first and send once, but it
 takes a parsed `spargebra::Update`, and `spargebra` is a dependency of this crate only in tests;
 adding it to the library was not wanted, so the resend matches the refusal's bound name instead.
-The byte checks in the import and in a conditioned close measure the writer's own update, before
-the tail is appended; the fallback covers what the tail adds.
+Either fallback prints one stderr line naming the ledger, as a failed place read does. When the
+extended text is already past the text bound the crate sends the cleared update once and never
+the maintained one (`a_comment_too_large_to_maintain_lands_once_and_clears_the_marker`). The
+byte checks in the import and in a conditioned close measure the writer's own update, before the
+tail is appended; the fallback covers what the maintenance adds, but not an update within the
+clear's own size (about 146 bytes) of the text bound: the clear takes it past the bound, with the
+switch on or off, and the store refuses it unwritten, where 0.28.1 accepted it.
 
 **What a write copies** through the scoped door, per named item: the item's own quads (the
 insert's and the uniqueness check's patterns), its `orderAt` and guard quads, and, for each old
@@ -272,7 +279,7 @@ instead of one constant edge.
 | `blocks` link (two items) | maintains | `a_link_between_two_open_items_lands_and_maintains_the_sets` |
 | closedAt migration | maintains up to 2 items; clears past the cap | `the_closed_at_migration_at_the_cap_maintains_the_sets`, `the_closed_at_migration_over_the_cap_lands_and_clears_the_marker` |
 | offers sweep: removal of lapsed places | neither maintains nor clears: it deletes only `rdf:type ledger:WaitPlace` and the place's own fields, on place subjects (`sparql::update_outside_order_in`) | `an_offers_sweep_removing_lapsed_places_on_three_items_keeps_the_marker` |
-| offers sweep: settling offers (up to 128 items) | maintains up to 2 items; clears past the cap | rule only, no test of its own |
+| offers sweep: settling offers | settles one item per update (`wait::settle`) and maintains each; never past the cap | rule only, no test of its own |
 | revisit and session migrations | clear when they name no item | rule only, no test of their own |
 | request-token record: stale removal, settle; replay receipt sweep | neither maintains nor clears: they write only `urn:iki:ledger:{ledger}:replay:{digest}` nodes, which are neither items nor `order:` subjects, so they cannot move a place (`sparql::update_outside_order_in`; the sweep requires the `replay:` prefix in its own text) | `replay_records_and_their_sweep_keep_the_marker` |
 

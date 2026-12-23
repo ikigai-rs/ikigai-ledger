@@ -1845,8 +1845,9 @@ fn consistent_or_cleared(kernel: &Kernel, name: &str) {
 
 /// Rework 6, point 2 (a): a `done` close of an open, claimed item that has a close condition,
 /// sent with `if_digest`, with a waiter in its claim queue: one of the largest updates a common
-/// writer sends. It lands with the switch on and the marker present; `--nocapture` prints its
-/// whole update's algebra nodes (the PR's table).
+/// writer sends. It lands with the switch on, in one maintained update within the store's
+/// algebra bound, and the marker stays; `--nocapture` prints its whole update's algebra nodes
+/// (the PR's table).
 #[test]
 fn a_conditioned_close_with_if_digest_and_a_waiter_lands() {
     let kernel = fixture(6);
@@ -1905,8 +1906,17 @@ fn a_conditioned_close_with_if_digest_and_a_waiter_lands() {
         first.2,
         sent.len()
     );
+    // Rework 7, point 4: the claim the docs make. One update, maintenance included, within the
+    // store's algebra bound, so it was maintained and not sent again with the marker's clear.
+    assert_eq!(sent.len(), 1, "the close sent one update, not a resend");
+    assert!(
+        first.0 <= ikigai_store::budget::MAX_ALGEBRA_NODES,
+        "{} algebra nodes is past the store's bound",
+        first.0
+    );
     let status = source(&kernel, "urn:iki:ledger:item:7", &[]);
     assert!(status.lines().next().unwrap().contains("done"), "{status}");
+    assert!(marker_present(&kernel), "the close kept the marker");
     consistent_or_cleared(&kernel, "conditioned close");
 }
 
@@ -1998,4 +2008,80 @@ fn a_purge_keeps_the_marker() {
         let answer = delete(k, "urn:iki:ledger:purge", &[("content", "5")]);
         assert!(answer.contains("destroyed"), "{answer}");
     });
+}
+
+/// Rework 7, point 6: the text-bound branch of `update_in`. A comment whose own update fits the
+/// store's 1 MiB text bound, but not beside its item's maintenance (about 18 KB), is never sent
+/// with the maintenance: `update_in` sees the extended text is past `MAX_SPARQL_BYTES` and sends
+/// the writer's own update once, with the marker's clear. It lands and the marker is cleared.
+#[test]
+fn a_comment_too_large_to_maintain_lands_once_and_clears_the_marker() {
+    let kernel = fixture(6);
+    let bound = ikigai_store::limits::MAX_SPARQL_BYTES;
+    assert!(backfill(&kernel));
+    // Measure the comment's OWN update per body byte: the text before the first operation on an
+    // `order:` node, which is where the maintenance or the marker's clear begins.
+    let own = |text: &str| -> usize {
+        let first = text
+            .find(":order:")
+            .expect("the maintenance names order: nodes");
+        text[..first].rfind(" ;\n").expect("an operation boundary")
+    };
+    let probe = |len: usize| -> usize {
+        order::test_hooks::record_updates();
+        sink(
+            &kernel,
+            "urn:iki:ledger:comment",
+            &[
+                ("item", "1"),
+                ("content", &"x".repeat(len)),
+                ("author", "a"),
+            ],
+        );
+        let sent = order::test_hooks::recorded();
+        assert_eq!(sent.len(), 1);
+        own(&sent[0])
+    };
+    let (small, large) = (probe(1_000), probe(2_000));
+    let per_byte = (large - small) / 1_000;
+    assert!(per_byte >= 1, "the body appears in the update");
+    let overhead = small - per_byte * 1_000;
+    // Leave 4,000 bytes under the bound: more than the marker's clear (about 146 bytes), far
+    // less than one item's maintenance.
+    let len = (bound - 4_000 - overhead) / per_byte;
+    assert!(marker_present(&kernel), "the probes kept the marker");
+    order::test_hooks::record_updates();
+    sink(
+        &kernel,
+        "urn:iki:ledger:comment",
+        &[
+            ("item", "1"),
+            ("content", &"y".repeat(len)),
+            ("author", "a"),
+        ],
+    );
+    let sent = order::test_hooks::recorded();
+    eprintln!(
+        "comment of {len} body bytes: {:?} bytes sent",
+        sent.iter().map(String::len).collect::<Vec<_>>()
+    );
+    assert_eq!(sent.len(), 1, "sent once, already cleared");
+    assert!(sent[0].len() <= bound, "{} bytes", sent[0].len());
+    assert!(
+        own(&sent[0]) > bound - 5_000,
+        "its own update ({} bytes) leaves no room for a maintenance",
+        own(&sent[0])
+    );
+    assert!(
+        sent[0].trim_end().ends_with(&format!(
+            "DELETE WHERE {{ GRAPH <{G}> {{ <{}> <{}> ?o }} }}",
+            order::marker("default"),
+            order::VALID
+        )),
+        "the update ends with the marker's clear: {}",
+        &sent[0][sent[0].len() - 300..]
+    );
+    assert!(!marker_present(&kernel), "the marker is cleared");
+    let q = format!("ASK {{ GRAPH <{G}> {{ ?c ?p ?body FILTER(STRLEN(?body) = {len}) }} }}");
+    assert!(select(&kernel, &q).contains("true"), "the comment landed");
 }

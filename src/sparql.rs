@@ -357,9 +357,12 @@ impl<'a, 'i> StoreClient<'a, 'i> {
             .await
     }
 
-    /// Apply an update to this ledger's graph that writes and removes only a request token's
-    /// record, under `…:replay:` subjects: it cannot move an item's place, so it neither
-    /// maintains the ordered sets nor clears their marker ([`update_outside_order_in`]).
+    /// Apply an update to this ledger's graph that cannot move any item's place: by its own
+    /// text it writes and removes no item's `rdf:type`, `number`, `status`, `created` or
+    /// `modified` and nothing on an `order:` subject, so it neither maintains the ordered sets
+    /// nor clears their marker. The door is general; its callers (request-token records and
+    /// their sweep, the offers sweep's removal of lapsed places, a purge's tombstone stamps)
+    /// and the proof for each are listed on [`update_outside_order_in`].
     pub(crate) async fn update_outside_order(&self, update: &str) -> Result<()> {
         update_outside_order_in(self.inv, &self.ledger.graph(), update).await
     }
@@ -456,10 +459,14 @@ pub(crate) async fn update_in(
             // anything, so nothing was written the first time. Any other error is the write's
             // own and is returned as it is.
             if extended.len() > ikigai_store::limits::MAX_SPARQL_BYTES {
+                eprintln!("ikigai-ledger: ledger {ledger}: the write is too large to carry the ordered listing's maintenance ({} bytes); it clears the order marker instead", extended.len());
                 return send_update(inv, graph, &cleared).await;
             }
             return match send_update(inv, graph, &extended).await {
-                Err(e) if over_a_bound(&e) => send_update(inv, graph, &cleared).await,
+                Err(e) if over_a_bound(&e) => {
+                    eprintln!("ikigai-ledger: ledger {ledger}: the write is too large to carry the ordered listing's maintenance ({e}); it clears the order marker instead");
+                    send_update(inv, graph, &cleared).await
+                }
                 other => other,
             };
         }
@@ -472,7 +479,7 @@ pub(crate) async fn update_in(
 /// algebra bound (`ikigai_store::budget::MAX_ALGEBRA_NODES`) or its text bound
 /// (`ikigai_store::limits::MAX_SPARQL_BYTES`). Both refusals are `InvalidArgument` and name
 /// their bound's constant in the detail (ikigai-store 0.7, `budget::check_update` and
-/// `limits::check_text`).
+/// `limits::check_sparql`).
 fn over_a_bound(e: &Error) -> bool {
     matches!(e, Error::InvalidArgument { .. }) && {
         let text = e.to_string();

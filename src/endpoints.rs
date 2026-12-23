@@ -6254,7 +6254,9 @@ impl CloseEndpoint {
             // close's OWN update, before `sparql::update_in` appends the ordered sets'
             // maintenance (ledger #4995): one that fits here but not with the maintenance is
             // refused by the store before it writes anything, and `update_in` sends it again
-            // with only the marker's clear, so it still lands.
+            // with only the marker's clear, so it lands, unless it is within the clear's size
+            // (about 146 bytes) of the store's text bound: the clear takes that one past the
+            // bound too, with the switch on or off, and the store refuses it unwritten.
             if gate.checked()
                 && (check.len() > self.kinds.query_bytes
                     || update.len() > crate::condition::MOST_QUERY_BYTES)

@@ -1315,8 +1315,8 @@ cursor from another listing is refused with `InvalidArgument`. The plain face en
 through this crate that names one or two items reads their places in the sets just before it
 writes, then moves their members in its own update, guarded on those places; if another write
 moved one in between, the update clears the marker instead.** A write that names no item (migrations) or more
-than two (the offers sweep's settling of offers, the closedAt migration) clears the marker, and
-lands. Request-token records and their sweep, the offers sweep's removal of lapsed places and a
+than two (the closedAt migration) clears the marker, and lands; the offers sweep settles one item
+per update and maintains each. Request-token records and their sweep, the offers sweep's removal of lapsed places and a
 purge cannot move a place (they write no item's type, number, status or times) and leave the
 marker alone. **With the switch off every write that names items, or none, clears the marker**, so
 turning the switch on later never serves a stale projection; a raw `urn:iki:store:update` cannot
