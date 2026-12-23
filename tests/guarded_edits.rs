@@ -417,3 +417,68 @@ fn guarded_reopen_notes_and_replays_land_once() {
         );
     }
 }
+
+#[test]
+fn item_delete_accepts_empty_inline_content_from_the_command_line() {
+    let k = kernel();
+    append(&k, "Obsolete", &[]);
+    let answer = delete(&k, ITEM, &[("content", "")]);
+    assert!(answer.starts_with("deleted #1 "), "{answer}");
+    assert!(matches!(
+        try_verb(&k, Verb::Source, ITEM, &[]),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn empty_delete_content_preserves_the_digest_check() {
+    let k = kernel();
+    append(&k, "Original", &[]);
+    let old = digest(&k);
+    sink(&k, ITEM, &[("content", "Changed")]);
+    let current = digest(&k);
+    let message = refused(
+        &k,
+        Verb::Delete,
+        ITEM,
+        &[("content", ""), ("if_digest", &old)],
+    );
+    assert!(message.contains(&current), "{message}");
+    delete(&k, ITEM, &[("content", ""), ("if_digest", &current)]);
+    assert!(matches!(
+        try_verb(&k, Verb::Source, ITEM, &[]),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[test]
+fn empty_delete_content_preserves_the_reason() {
+    let k = kernel();
+    append(&k, "Original", &[]);
+    delete(&k, ITEM, &[("content", ""), ("reason", "obsolete")]);
+    assert!(graph(&k).contains("obsolete"));
+}
+
+#[test]
+fn item_delete_refuses_nonempty_content_and_other_undeclared_arguments() {
+    let k = kernel();
+    append(&k, "Original", &[]);
+    let before = graph(&k);
+    for (name, args) in [
+        ("content", vec![("content", "text")]),
+        ("content", vec![("content", " ")]),
+        ("extra", vec![("content", ""), ("extra", "")]),
+    ] {
+        let result = try_verb(&k, Verb::Delete, ITEM, &args);
+        let Err(Error::InvalidArgument {
+            name: invalid,
+            detail,
+        }) = result
+        else {
+            panic!("{result:?}");
+        };
+        assert_eq!(invalid, name);
+        assert_eq!(detail, "this write accepts only the inputs listed by Meta and the transport arguments content-type, received, client and principal, so remove this argument and try again");
+        assert_eq!(before, graph(&k));
+    }
+}

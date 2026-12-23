@@ -640,7 +640,9 @@ and `held`. A null digest means a covered field has multiple values that need re
 **Check the action's Meta for `if_digest` first and upgrade every host serving this ledger
 before relying on the guard.** Older hosts silently ignore the argument. No migration is
 needed. These four actions now refuse arguments outside their declared inputs and the
-transport names `content-type`, `received`, `client` and `principal`.
+transport names `content-type`, `received`, `client` and `principal`. Item Delete also
+accepts the empty inline `content` argument the command line sends when no text follows
+the target. Even a single space is refused.
 
 ## Keys: file once, under your own name
 

@@ -16,7 +16,14 @@ pub(super) fn declared(inv: &Invocation<'_>, description: Description) -> Result
         .iter()
         .find(|a| a.verb == inv.request.verb)
         .expect("guarded writes have explicit actions");
-    for name in inv.request.args.keys() {
+    for (name, value) in &inv.request.args {
+        // The command line sends empty inline content even for a bare Delete.
+        if inv.request.verb == Verb::Delete
+            && name == "content"
+            && matches!(value, ikigai_core::ArgRef::Inline(bytes) if bytes.is_empty())
+        {
+            continue;
+        }
         if !matches!(
             name.as_str(),
             "content-type" | "received" | "client" | "principal"
