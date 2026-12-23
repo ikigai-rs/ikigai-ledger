@@ -583,8 +583,15 @@ async fn backfill_all(
     // reads do. This is still one operator Sink, with no per-item sub-invocations.
     for (chunk, items) in values.chunks(400).zip(items.chunks(400)) {
         let guard = guard(&chunk.concat(), &items.join(" "));
+        let named: Vec<&str> = items
+            .iter()
+            .map(|t| t.trim_start_matches('<').trim_end_matches('>'))
+            .collect();
         client
-            .update(&format!("INSERT {{ {triples} }} WHERE {{ {guard} }}"))
+            .update(
+                &format!("INSERT {{ {triples} }} WHERE {{ {guard} }}"),
+                &named,
+            )
             .await?;
     }
     // Count this invocation's events, rather than claiming every candidate was written

@@ -329,8 +329,12 @@ impl<'a, 'i> StoreClient<'a, 'i> {
     /// Apply a SPARQL UPDATE to this ledger's graph. The store cuts
     /// `urn:iki:store:graph-update` on success, which is what makes every cacheable read
     /// of this ledger recompute.
-    pub async fn update(&self, update: &str) -> Result<()> {
-        self.update_graph(&self.ledger.graph(), update).await
+    ///
+    /// `items` are the IRIs of the ledger's items the update writes (ledger #4995): with the
+    /// ordered listing's switch on, their places in the ordered sets are maintained in the same
+    /// update. A writer that writes no item passes an empty list.
+    pub async fn update(&self, update: &str, items: &[&str]) -> Result<()> {
+        update_in(self.inv, &self.ledger.graph(), update, items).await
     }
 
     /// Apply a SPARQL UPDATE to this ledger's **graveyard**.
@@ -354,7 +358,7 @@ impl<'a, 'i> StoreClient<'a, 'i> {
     }
 
     async fn update_graph(&self, graph: &str, update: &str) -> Result<()> {
-        update_in(self.inv, graph, update).await
+        update_in(self.inv, graph, update, &[]).await
     }
 
     async fn query(&self, endpoint: &str, graph: &str, query: &str) -> Result<Vec<u8>> {
@@ -369,21 +373,39 @@ pub(crate) async fn select_in(inv: &Invocation<'_>, graph: &str, query: &str) ->
 }
 
 /// Apply a SPARQL UPDATE to one named graph, through the narrow door, with the caller's
-/// capability. [`StoreClient`]'s writes come here with the graph they are scoped to.
-pub(crate) async fn update_in(inv: &Invocation<'_>, graph: &str, update: &str) -> Result<()> {
+/// capability. [`StoreClient`]'s writes come here with the graph they are scoped to, and with
+/// the IRIs of the items they write (`items`, empty for a write that names none).
+pub(crate) async fn update_in(
+    inv: &Invocation<'_>,
+    graph: &str,
+    update: &str,
+    items: &[&str],
+) -> Result<()> {
     // ★ The one choke point of every ledger write (ledger #4995). With the switch ON, a write
-    // that names its items by IRI maintains their members in the SAME update, after its own
+    // whose writer passes its item IRIs maintains their members in the SAME update, after its own
     // operations (`crate::order::maintenance`); a write that names no item (a migration, a
     // bulk sweep) clears the validity marker instead. With the switch OFF every write clears the
     // marker, so a process with the switch off cannot write past a backfilled marker.
     let extended;
     let update = match crate::order::live_ledger(graph) {
         Some(ledger) => {
-            let items = if crate::order::enabled() {
-                crate::order::named_items(update, ledger)
-            } else {
-                Vec::new()
+            // An IRI under this ledger's item names that is not a legal item cannot be
+            // maintained, so the write clears the marker (an empty list); another ledger's item
+            // is not in this ledger's sets, so it is skipped.
+            let own = format!("urn:iki:ledger:{ledger}:item:");
+            let ids: Option<Vec<String>> = items
+                .iter()
+                .filter(|iri| iri.starts_with(&own))
+                .map(|iri| crate::order::item_id(ledger, iri).map(str::to_string))
+                .collect();
+            let mut items = match ids {
+                Some(ids) if crate::order::enabled() => ids,
+                _ => Vec::new(),
             };
+            {
+                let mut seen = std::collections::HashSet::new();
+                items.retain(|id| seen.insert(id.clone()));
+            }
             // ★ Read each named item's current place just before the write (rework 4), so the
             // maintenance can name its old entries as constants and the store's scoped door
             // copies only them. The maintenance guards on the same values inside the write. A

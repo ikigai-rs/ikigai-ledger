@@ -1155,3 +1155,33 @@ fn a_forged_cursor_is_refused() {
         );
     }
 }
+
+/// A comment body that quotes an item IRI holding a quote (`<urn:iki:ledger:default:item:a"b>`)
+/// names no item: the writer passes the IRI of the item it comments on, and nothing scans the
+/// update's text (ledger #4995, rework 5 point 4). Before, the scan took `a"b` for an item, the
+/// place read could not be parsed and every such comment cleared the marker, so any commenter
+/// could turn the ordered listing off.
+#[test]
+fn a_comment_quoting_a_malformed_item_iri_lands_and_keeps_the_marker() {
+    let body = "see <urn:iki:ledger:default:item:a\"b> and <urn:iki:ledger:default:item:3>";
+    maintained(&fixture(6), "comment quoting an IRI", |k| {
+        sink(
+            k,
+            "urn:iki:ledger:comment",
+            &[("item", "1"), ("content", body), ("author", "a")],
+        );
+    });
+    let kernel = fixture(3);
+    assert!(backfill(&kernel));
+    sink(
+        &kernel,
+        "urn:iki:ledger:comment",
+        &[("item", "2"), ("content", body), ("author", "a")],
+    );
+    assert!(marker_present(&kernel), "the comment cleared the marker");
+    let item = source(&kernel, "urn:iki:ledger:item:2", &[]);
+    assert!(
+        item.contains("item:a\\\"b") || item.contains("item:a\"b"),
+        "the comment did not land: {item}"
+    );
+}

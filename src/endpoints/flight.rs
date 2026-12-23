@@ -662,11 +662,14 @@ impl StateEndpoint {
                 event.push_str(&token.triples(&answer, now));
             }
             client
-                .update(&super::batch(&[
-                    cas(client, &item.iri, from, to, &receipt, &event, claimed, now),
-                    // The move's item revision (ledger #4199), once its event is in.
-                    super::revise(client, &item.iri, &node),
-                ]))
+                .update(
+                    &super::batch(&[
+                        cas(client, &item.iri, from, to, &receipt, &event, claimed, now),
+                        // The move's item revision (ledger #4199), once its event is in.
+                        super::revise(client, &item.iri, &node),
+                    ]),
+                    &[&item.iri],
+                )
                 .await?;
             let after = read_state(client, &item.iri).await?;
             if after.tokens != [receipt.clone()] {

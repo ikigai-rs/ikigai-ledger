@@ -1397,7 +1397,7 @@ fn insert_on_live(client: &StoreClient<'_, '_>, items: &[&str], triples: &str) -
 /// recoverable delete commits only when nothing landed after its read and otherwise reads
 /// again (ledger #2780, see `delete_item`), so both are reported the same way.
 async fn guarded_update(client: &StoreClient<'_, '_>, items: &[&str], update: &str) -> Result<()> {
-    client.update(update).await?;
+    client.update(update, items).await?;
     for item in items {
         still_live(client, item).await?;
     }
@@ -1876,33 +1876,36 @@ async fn write_keyed_comment(
     // guard is false, so a replay changes neither.
     let stamp = stamp_terms(item, now, who.created);
     client
-        .update(&batch(&[
-            format!(
-                "DELETE {{ {} }} INSERT {{ {} }} WHERE {{ {} {free} }}",
-                client.in_graph(&format!(
-                    "<{item}> <{}> ?was{}",
-                    v::ext::MODIFIED,
-                    stamp.delete
-                )),
-                client.in_graph(&format!(
-                    "<{item}> <{}> {}{}",
-                    v::ext::MODIFIED,
-                    stamp.value,
-                    stamp.insert
-                )),
-                client.in_graph(&format!(
-                    "OPTIONAL {{ <{item}> <{}> ?was }}{}",
-                    v::ext::MODIFIED,
-                    stamp.filter
-                )),
-            ),
-            handback_update(client, item, &comment, handback, &free, now),
-            format!(
-                "INSERT {{ {} }} WHERE {{ {free} {holder} {note_where} }}",
-                client.in_graph(&triples)
-            ),
-            revise(client, item, &comment),
-        ]))
+        .update(
+            &batch(&[
+                format!(
+                    "DELETE {{ {} }} INSERT {{ {} }} WHERE {{ {} {free} }}",
+                    client.in_graph(&format!(
+                        "<{item}> <{}> ?was{}",
+                        v::ext::MODIFIED,
+                        stamp.delete
+                    )),
+                    client.in_graph(&format!(
+                        "<{item}> <{}> {}{}",
+                        v::ext::MODIFIED,
+                        stamp.value,
+                        stamp.insert
+                    )),
+                    client.in_graph(&format!(
+                        "OPTIONAL {{ <{item}> <{}> ?was }}{}",
+                        v::ext::MODIFIED,
+                        stamp.filter
+                    )),
+                ),
+                handback_update(client, item, &comment, handback, &free, now),
+                format!(
+                    "INSERT {{ {} }} WHERE {{ {free} {holder} {note_where} }}",
+                    client.in_graph(&triples)
+                ),
+                revise(client, item, &comment),
+            ]),
+            &[item],
+        )
         .await?;
     still_live(client, item).await?;
     Ok(comment)
@@ -3857,7 +3860,7 @@ impl LedgerGraph {
 
     async fn update(self, client: &StoreClient<'_, '_>, update: &str) -> Result<()> {
         match self {
-            LedgerGraph::Live => client.update(update).await,
+            LedgerGraph::Live => client.update(update, &[]).await,
             LedgerGraph::Graveyard => client.update_deleted(update).await,
         }
     }
@@ -4498,7 +4501,7 @@ async fn delete_item(
                     client.in_graph(&live(&item.iri)),
                 ),
                 gate.close_op(client,&item.iri,&marker),
-            ]))
+            ]), &[&item.iri])
             .await?;
         // An item still live after its commit lost the commit to a write, and is read again:
         // for a recoverable delete any write since the read, for a purge a new dependent (the
@@ -4659,7 +4662,7 @@ async fn purge_archived(
             &literal(author),
         ));
     }
-    client.update(&batch(&operations)).await?;
+    client.update(&batch(&operations), &[&found.iri]).await?;
     // ★ Again, now that the tombstone says purged (ledger #2779): a recoverable delete that
     // read the item live before another delete committed may archive it after the clear
     // above. If its archive lands before this clear, this clear removes it; if after, that
@@ -4955,7 +4958,10 @@ impl AppendEndpoint {
         // across ledgers would have leaked the other ledgers' activity through the gaps
         // in the sequence, which is a small thing to leak and an unnecessary one.
         client
-            .update(&append_update(client, &iri, &triples, "", &key_guard))
+            .update(
+                &append_update(client, &iri, &triples, "", &key_guard),
+                &[&iri],
+            )
             .await?;
 
         // Which item the key names now says what happened: the one just minted (filed), or
@@ -5187,7 +5193,7 @@ impl AppendEndpoint {
                     &format!("{key_guard} FILTER(?last = {}) {guard}", integer(last)),
                 )
             };
-            client.update(&update).await?;
+            client.update(&update, &[iri]).await?;
             // The receipt itself is the commit witness, not the item (which can be
             // deleted immediately). A different space may have installed it first.
             if let Some(answer) = token.live_answer(client, now, window).await? {
@@ -7892,7 +7898,7 @@ impl Endpoint for ClaimEndpoint {
                 } else {
                     batch(&ops)
                 };
-                client.update(&update).await?;
+                client.update(&update, &[&item.iri]).await?;
                 let after = model::load_item(&client, &item.iri)
                     .await?
                     .ok_or_else(|| Error::NotFound(format!("no ledger item at `{}`", item.iri)))?;
@@ -8132,22 +8138,25 @@ impl ClaimEndpoint {
                 // read (ledger #2819).
                 let event = event_iri(&item.iri, "release", now)?;
                 client
-                    .update(&batch(&[
-                        release_event_at(
-                            client,
-                            &event,
-                            &item.iri,
-                            ReleaseReason::Released,
-                            &guard,
-                            &Attribution::committer(inv)?,
-                            now,
-                        ),
-                        release_update(client, &item.iri, &guard, now),
-                        // ★ The offer, in the release's own update (ledger #4455): when a live
-                        // waiter exists, the head is offered the item it just freed. An empty
-                        // queue matches nothing, and the item is free exactly as before.
-                        batch(&wait::settle_ops(client, &item.iri, now, &queue)),
-                    ]))
+                    .update(
+                        &batch(&[
+                            release_event_at(
+                                client,
+                                &event,
+                                &item.iri,
+                                ReleaseReason::Released,
+                                &guard,
+                                &Attribution::committer(inv)?,
+                                now,
+                            ),
+                            release_update(client, &item.iri, &guard, now),
+                            // ★ The offer, in the release's own update (ledger #4455): when a live
+                            // waiter exists, the head is offered the item it just freed. An empty
+                            // queue matches nothing, and the item is free exactly as before.
+                            batch(&wait::settle_ops(client, &item.iri, now, &queue)),
+                        ]),
+                        &[&item.iri],
+                    )
                     .await?;
                 // A fenced release that found its claim gone wrote no event: the claim changed
                 // between the read and the write, and the fence refused it.

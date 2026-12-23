@@ -387,7 +387,7 @@ impl Endpoint for LapseEndpoint {
             }
             let event = event_iri(&found.iri, "lapse", now)?;
             let (update, label_event) = lapse_update(&client, &found, &event, route, &who, now)?;
-            client.update(&update).await?;
+            client.update(&update, &[&found.iri]).await?;
             let landed = client
                 .ask(&format!(
                     "ASK {{ {} }}",

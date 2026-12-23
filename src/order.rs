@@ -113,25 +113,27 @@ pub fn item_subject(ledger: &str, id: &str) -> String {
     format!("urn:iki:ledger:{ledger}:order:item:{id}")
 }
 
-/// The ids of the ledger's items an update names by IRI (`<urn:iki:ledger:{ledger}:item:{id}>`,
-/// not a sub-resource such as `…:item:{id}:about`), each once.
-pub(crate) fn named_items(update: &str, ledger: &str) -> Vec<String> {
-    let head = format!("<urn:iki:ledger:{ledger}:item:");
-    let mut out: Vec<String> = Vec::new();
-    let mut rest = update;
-    while let Some(at) = rest.find(&head) {
-        rest = &rest[at + head.len()..];
-        let end = rest.find(|c: char| c == '>' || c == ':' || c.is_whitespace() || c == '<');
-        if let Some(end) = end {
-            if rest[end..].starts_with('>') && end > 0 {
-                let id = &rest[..end];
-                if !out.iter().any(|known| known == id) {
-                    out.push(id.to_string());
-                }
-            }
-        }
-    }
-    out
+/// The id of `iri` when it is one of this ledger's items (`urn:iki:ledger:{ledger}:item:{id}`,
+/// not a sub-resource such as `…:item:{id}:about`), `None` otherwise.
+///
+/// ★ Writers pass the item IRIs they touch (ledger #4995, rework 4 point 3); nothing scans the
+/// update's text, so a comment body that quotes an IRI names no item. The id is then written
+/// into the place read and the maintenance as part of an IRI, so it must hold none of the
+/// characters an IRI reference forbids; an id that does is no item this crate mints.
+pub(crate) fn item_id<'a>(ledger: &str, iri: &'a str) -> Option<&'a str> {
+    let id = iri
+        .strip_prefix("urn:iki:ledger:")?
+        .strip_prefix(ledger)?
+        .strip_prefix(":item:")?;
+    let legal = |c: char| {
+        !c.is_whitespace()
+            && !c.is_control()
+            && !matches!(
+                c,
+                ':' | '<' | '>' | '"' | '{' | '}' | '|' | '^' | '`' | '\\'
+            )
+    };
+    (!id.is_empty() && id.chars().all(legal)).then_some(id)
 }
 
 /// The guard flag's predicate: set on an item's projection subject by the first operation of

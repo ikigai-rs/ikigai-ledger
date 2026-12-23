@@ -227,7 +227,7 @@ async fn begin_with(
             Ok(Begin::Run(Some(token)))
         }
         Some(_) if !replace_at_commit => {
-            client.update(&token.removal(client)).await?;
+            client.update(&token.removal(client), &[]).await?;
             Ok(Begin::Run(Some(token)))
         }
         _ => Ok(Begin::Run(Some(token))),
@@ -394,7 +394,7 @@ impl Token {
                 client.in_graph(&self.record_triples(&record, now))
             ),
         ]);
-        let _ = client.update(&update).await;
+        let _ = client.update(&update, &[]).await;
     }
 }
 
@@ -518,6 +518,7 @@ async fn sweep_batch(inv: &Invocation<'_>, graph: &str, cutoff: u64) -> Result<(
                  MINUS {{ {candidates} {keep} }}
              }} }}"
         ),
+        &[],
     )
     .await
 }

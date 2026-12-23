@@ -271,7 +271,7 @@ async fn select(inv: &Invocation<'_>, query: &str, what: &str) -> Result<Vec<spa
 
 /// An UPDATE on [`GRAPH`], with the store's refusal turned into a sentence.
 async fn update(inv: &Invocation<'_>, update: &str) -> Result<()> {
-    sparql::update_in(inv, GRAPH, update)
+    sparql::update_in(inv, GRAPH, update, &[])
         .await
         .map_err(|e| match e {
             Error::Denied(_) => Error::Denied(

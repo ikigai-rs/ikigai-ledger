@@ -415,7 +415,7 @@ pub(crate) async fn sweep_closed(client: &StoreClient<'_, '_>, item: &str) -> Re
     }
     let closed = format!("<{item}> <{}> <{}> .", v::STATUS, v::CLOSED);
     client
-        .update(&batch(&close_ops(client, item, &places, &closed)?))
+        .update(&batch(&close_ops(client, item, &places, &closed)?), &[item])
         .await
 }
 
@@ -437,7 +437,10 @@ pub(crate) async fn place_iris(client: &StoreClient<'_, '_>, item: &str) -> Resu
 pub(crate) async fn settle(client: &StoreClient<'_, '_>, item: &Item, now: u64) -> Result<()> {
     let queue = read(client, item, now).await?;
     client
-        .update(&batch(&settle_ops(client, &item.iri, now, &queue)))
+        .update(
+            &batch(&settle_ops(client, &item.iri, now, &queue)),
+            &[&item.iri],
+        )
         .await
 }
 
@@ -1144,7 +1147,7 @@ impl WaitEndpoint {
         ));
         // And the offer, should the item have come free since it was read.
         ops.extend(settle_ops(client, &item.iri, now, &queue));
-        client.update(&batch(&ops)).await?;
+        client.update(&batch(&ops), &[&item.iri]).await?;
         let after = require_item(client, &item.iri).await?;
         if !after.open {
             return Err(closed_refusal(
@@ -1278,7 +1281,7 @@ impl WaitEndpoint {
         )];
         // The offer to a place that left is void, and passes on in the same update.
         ops.extend(settle_ops(client, &item.iri, now, &queue));
-        client.update(&batch(&ops)).await?;
+        client.update(&batch(&ops), &[&item.iri]).await?;
         Ok(plain(format!(
             "{} no longer waited for by {from}\n",
             item.short()
@@ -1381,16 +1384,19 @@ impl Endpoint for OffersEndpoint {
             lapsed = listed.len();
             let (delete, optional) = place_removal("lapsed");
             client
-                .update(&format!(
-                    "DELETE {{ {} }} WHERE {{ {} }}",
-                    client.in_graph(&delete),
-                    client.in_graph(&format!(
-                        "VALUES ?lapsed {{ {} }} ?lapsed <{}> ?lapsedEnds . \
+                .update(
+                    &format!(
+                        "DELETE {{ {} }} WHERE {{ {} }}",
+                        client.in_graph(&delete),
+                        client.in_graph(&format!(
+                            "VALUES ?lapsed {{ {} }} ?lapsed <{}> ?lapsedEnds . \
                          FILTER(?lapsedEnds <= {at})\n{optional}",
-                        listed.join(" "),
-                        v::WAIT_EXPIRES
-                    ))
-                ))
+                            listed.join(" "),
+                            v::WAIT_EXPIRES
+                        ))
+                    ),
+                    &items.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
                 .await?;
         }
         // 2. Items whose offer has ended, or that are free with live waiters and no offer.
