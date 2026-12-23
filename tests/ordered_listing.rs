@@ -55,22 +55,50 @@ fn backfill(kernel: &Kernel) -> bool {
         "urn:iki:store:update",
         &[("content", &clear), ("graph", G)],
     );
+    // Every value of every key field, one row each: an item with two values of one is keyed
+    // nowhere (all four sets or none, as the writers' maintenance does).
     let q = format!(
-        "SELECT ?item (STR(?number) AS ?n) (STR(?created) AS ?c) (STR(?modified) AS ?m) ?open WHERE {{ GRAPH <{G}> {{ \
-         ?item a <{NS}Item> ; <{NS}number> ?number ; <{NS}status> ?status . \
-         OPTIONAL {{ ?item <{DCT}created> ?created }} OPTIONAL {{ ?item <{DCT}modified> ?modified }} \
-         BIND(?status = <{NS}open> AS ?open) }} }}"
+        "SELECT ?item ?p ?o WHERE {{ GRAPH <{G}> {{ ?item a <{NS}Item> ; ?p ?o . \
+         VALUES ?p {{ <{NS}number> <{NS}status> <{DCT}created> <{DCT}modified> }} }} }}"
     );
+    let mut fields: std::collections::BTreeMap<String, Vec<(String, serde_json::Value)>> =
+        Default::default();
+    for row in rows(&select(kernel, &q)) {
+        fields
+            .entry(row["item"]["value"].as_str().unwrap().to_string())
+            .or_default()
+            .push((
+                row["p"]["value"].as_str().unwrap().to_string(),
+                row["o"].clone(),
+            ));
+    }
     let mut quads = String::new();
     let mut complete = true;
-    for row in rows(&select(kernel, &q)) {
-        let get = |v: &str| row[v]["value"].as_str().map(str::to_string);
-        let iri = get("item").unwrap();
-        let number: Option<u64> = get("n").and_then(|n| n.parse().ok());
-        let open = get("open").as_deref() == Some("true");
-        let created = get("c").and_then(|t| order::time_digits(&t));
-        let modified = get("m").and_then(|t| order::time_digits(&t));
-        let (Some(number), Some(c), Some(m)) = (number, created.clone(), modified.clone()) else {
+    for (iri, values) in fields {
+        let one = |p: &str| -> Option<serde_json::Value> {
+            let mut matching = values.iter().filter(|(q, _)| q == p);
+            let first = matching.next()?.1.clone();
+            matching.next().is_none().then_some(first)
+        };
+        let literal = |o: &serde_json::Value| -> Option<String> {
+            (o["type"] == "literal" || o["type"] == "typed-literal")
+                .then(|| o["value"].as_str().map(str::to_string))
+                .flatten()
+        };
+        // The listing's canonical rules: an `xsd:integer` number, canonical times.
+        let number = one(&format!("{NS}number"))
+            .filter(|o| o["datatype"] == "http://www.w3.org/2001/XMLSchema#integer")
+            .and_then(|o| literal(&o))
+            .and_then(|n| order::number(&n));
+        let status = one(&format!("{NS}status"));
+        let open = status.as_ref().and_then(|s| s["value"].as_str()) == Some(&format!("{NS}open"));
+        let created = one(&format!("{DCT}created"))
+            .and_then(|o| literal(&o))
+            .and_then(|t| order::time_digits(&t));
+        let modified = one(&format!("{DCT}modified"))
+            .and_then(|o| literal(&o))
+            .and_then(|t| order::time_digits(&t));
+        let (Some(number), Some(_), Some(c), Some(m)) = (number, status, created, modified) else {
             complete = false;
             continue;
         };
@@ -85,7 +113,7 @@ fn backfill(kernel: &Kernel) -> bool {
                 sets.push(set_open);
             }
             for set in sets {
-                let key = order::key(set, &time, number, &iri);
+                let key = order::key(set, &time, number, &iri).unwrap();
                 quads.push_str(&order::key_quads("default", set, &key));
                 quads.push_str(&format!(
                     "<{subject}> <{}> \"{} {}\" .\n",
@@ -1188,7 +1216,7 @@ fn a_comment_quoting_a_malformed_item_iri_lands_and_keeps_the_marker() {
 
 /// Rework 5, point 5: a `blocks` link between two open, keyed items names both, lands, and
 /// leaves the sets equal to a backfill. At 95bbb1c the store refused its whole update (1,043
-/// algebra nodes against 1,024); with the maintenance rewritten it is 329.
+/// algebra nodes against 1,024); with the maintenance rewritten it is 399.
 #[test]
 fn a_link_between_two_open_items_lands_and_maintains_the_sets() {
     maintained(&fixture(6), "link", |k| {
@@ -1245,8 +1273,8 @@ fn the_closed_at_migration_at_the_cap_maintains_the_sets() {
 
 /// Rework 5, point 5: one item over the cap, the migration lands (every item dated) and clears
 /// the marker instead of maintaining, so cursors are refused and the listing falls back to
-/// today's query. At 95bbb1c its chunk of 400 closed items would have carried 145,600 algebra
-/// nodes of maintenance, and the store refused it.
+/// today's query. Maintained, its chunk of 400 closed items would carry 60,800 algebra nodes
+/// (145,600 at 95bbb1c), far past the store's 1,024.
 #[test]
 fn the_closed_at_migration_over_the_cap_lands_and_clears_the_marker() {
     let n = order::MAINTAINED_ITEMS + 1;
@@ -1295,7 +1323,7 @@ fn largest_update(kernel: &Kernel, write: impl Fn(&Kernel)) -> (usize, usize, us
 /// store's own counter (`ikigai_store::budget::measure_update`) against its 1,024 algebra
 /// nodes, and the cap it decides. The figures are the PR's table; `--nocapture` prints them.
 /// At 95bbb1c they were 317, 566, 1,022 and 1,043 nodes: the link was refused, and a close sat
-/// two nodes under the bound.
+/// two nodes under the bound. Now 194, 244, 700 and 399.
 #[test]
 fn the_writers_whole_updates_fit_the_stores_algebra_bound() {
     const SPARE: usize = 100;
@@ -1449,4 +1477,112 @@ fn replay_records_and_their_sweep_keep_the_marker() {
         removes_a_record(&order::test_hooks::recorded()),
         "the sweep removed nothing"
     );
+}
+
+/// Rework 5, point 6: step 5 fires. Item 2 is given, through the store's own door (which the
+/// ledger's maintenance does not see), a value that keeps it out of the sets: a second
+/// `created`, `number` or `status`, or a `created` or `number` the listing does not take as
+/// canonical. A comment on it then lands, maintains it nowhere, and clears the marker, so the
+/// listing falls back to today's query, which never shows the item twice. (Keyed per value,
+/// as the maintenance did before, an item with two `created` stood twice in a created set.)
+#[test]
+fn step_5_clears_the_marker_when_an_item_belongs_in_a_set_it_is_missing_from() {
+    // `ITEM` stands for item 2's IRI, which each fixture mints afresh.
+    let item = "ITEM";
+    let xsd = "http://www.w3.org/2001/XMLSchema#";
+    let cases = [
+        (
+            "a second created",
+            format!("INSERT DATA {{ GRAPH <{G}> {{ <{item}> <{DCT}created> \"2020-01-01T00:00:00Z\"^^<{xsd}dateTime> }} }}"),
+        ),
+        (
+            "a second number",
+            format!("INSERT DATA {{ GRAPH <{G}> {{ <{item}> <{NS}number> 99 }} }}"),
+        ),
+        (
+            "a second status",
+            format!("INSERT DATA {{ GRAPH <{G}> {{ <{item}> <{NS}status> <{NS}closed> }} }}"),
+        ),
+        (
+            "a created before 1970",
+            format!(
+                "DELETE {{ GRAPH <{G}> {{ <{item}> <{DCT}created> ?c }} }} \
+                 INSERT {{ GRAPH <{G}> {{ <{item}> <{DCT}created> \"1969-12-31T23:59:59Z\"^^<{xsd}dateTime> }} }} \
+                 WHERE {{ GRAPH <{G}> {{ <{item}> <{DCT}created> ?c }} }}"
+            ),
+        ),
+        (
+            "a number of 19 digits",
+            format!(
+                "DELETE {{ GRAPH <{G}> {{ <{item}> <{NS}number> ?n }} }} \
+                 INSERT {{ GRAPH <{G}> {{ <{item}> <{NS}number> 1234567890123456789 }} }} \
+                 WHERE {{ GRAPH <{G}> {{ <{item}> <{NS}number> ?n }} }}"
+            ),
+        ),
+        (
+            "a number that is a string",
+            format!(
+                "DELETE {{ GRAPH <{G}> {{ <{item}> <{NS}number> ?n }} }} \
+                 INSERT {{ GRAPH <{G}> {{ <{item}> <{NS}number> \"2\" }} }} \
+                 WHERE {{ GRAPH <{G}> {{ <{item}> <{NS}number> ?n }} }}"
+            ),
+        ),
+    ];
+    for (name, change) in cases {
+        let kernel = fixture(6);
+        let found = select(
+            &kernel,
+            &format!("SELECT ?i WHERE {{ GRAPH <{G}> {{ ?i a <{NS}Item> ; <{NS}number> 2 }} }}"),
+        );
+        let item = rows(&found)[0]["i"]["value"].as_str().unwrap().to_string();
+        let item = item.as_str();
+        let change = change.replace("<ITEM>", &format!("<{item}>"));
+        assert!(backfill(&kernel), "{name}: backfill");
+        sink(
+            &kernel,
+            "urn:iki:store:graph-update",
+            &[("graph", G), ("content", &change)],
+        );
+        assert!(
+            marker_present(&kernel),
+            "{name}: the store's door kept the marker"
+        );
+        sink(
+            &kernel,
+            "urn:iki:ledger:comment",
+            &[("item", item), ("content", "lands"), ("author", "a")],
+        );
+        assert!(!marker_present(&kernel), "{name}: step 5 did not fire");
+        consistent(&kernel);
+        assert!(
+            !projection(&kernel).iter().any(|q| q.contains(item)),
+            "{name}: item 2 is still in the sets"
+        );
+        let item_text = source(&kernel, item, &[("as", "text/plain")]);
+        assert!(
+            item_text.contains("lands"),
+            "{name}: the comment did not land"
+        );
+        for shape in [
+            vec![("status", "all")],
+            vec![("status", "all"), ("sort", "created")],
+        ] {
+            let mut args = shape.clone();
+            args.push(("limit", "50"));
+            let page = doc(&kernel, &args);
+            assert!(page.get("cursor").is_none_or(|c| c.is_null()), "{name}");
+            let seen = ids(&page).iter().filter(|i| i.as_str() == item).count();
+            // Never twice. With the marker gone the page IS today's query: it lists an item
+            // with two `created` or two `status` once, by its `MIN`/`MAX`, and leaves out one
+            // whose number it cannot read, as it always has.
+            assert!(
+                seen <= 1,
+                "{name} {shape:?}: item 2 appears {seen} times in {:?}",
+                ids(&page)
+            );
+            if name.contains("created") || name.contains("status") {
+                assert_eq!(seen, 1, "{name} {shape:?}: item 2 is not listed");
+            }
+        }
+    }
 }

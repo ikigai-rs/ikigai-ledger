@@ -251,9 +251,10 @@ impl Place {
 ///    below the edge, and no member left in the path's leaf), so the trie equals a backfill.
 /// 3. Insert the new members, their trie edges (an edge that exists adds nothing) and
 ///    `orderAt`, computed in the store from the item's number, status and times exactly as
-///    [`key`] computes them. An item with a malformed time or number gets no key.
+///    [`key`] computes them: in all four sets or none (see `insert`).
 /// 4. Clear the marker when the flag is down (the place changed, or was not this crate's), or
-///    when the item is live but got no key: the sets are no longer known to be whole.
+///    when the item is live but got no key, so it is missing from a set it belongs in: the
+///    sets are no longer known to be whole.
 /// 5. Lower the flag (`DELETE DATA`).
 pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> String {
     let item = format!("urn:iki:ledger:{ledger}:item:{id}");
@@ -371,6 +372,18 @@ fn prune(g: &impl Fn(&str) -> String, flag: &str, places: &[Place]) -> String {
 /// Step 3 of [`maintenance`]: the new members, from the state the writer left, in one
 /// operation over a `VALUES` table of the four sets and one of the five trie levels.
 ///
+/// ★ **All four sets or none** (rework 5 point 6). An item gets keys only when its `created`,
+/// `modified` and `number` pass the listing's own canonical rules (`model::canonical_timestamp`
+/// and `model::canonical_number`, the same SPARQL text, mirrored by [`time_digits`] and
+/// [`number`]) and each of `created`, `modified`, `number` and `status` has exactly one value.
+/// Otherwise it gets none, and step 4 clears the marker: so an item is missing from a set it
+/// belongs in exactly when it has no key at all, and the listing falls back to its query,
+/// which sorts such an item by its `MIN`/`MAX` and shows it once. (Keyed per value, an item
+/// with two `created` would have stood twice in a created set.)
+///
+/// A canonical time's 17 key digits are its digits with the fraction padded to three: every
+/// digit of `YYYY-MM-DDThh:mm:ss.fff`, then `000`, cut at 17.
+///
 /// The inverted digits of a descending key (`9 - d` per digit) are `99…9 - n` as one integer,
 /// zero-padded back to its width: 17 digits of time and 18 of number both fit `xsd:integer`
 /// (64 bits), so one subtraction replaces a lookup per digit.
@@ -381,7 +394,6 @@ fn insert(
     item: &str,
     subject: &str,
 ) -> String {
-    let canon = "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,3})?Z$";
     let xsd_integer = "<http://www.w3.org/2001/XMLSchema#integer>";
     let pad = |var: &str, width: usize| {
         format!(
@@ -405,12 +417,14 @@ fn insert(
              (\"open-modified\" true false) (\"all-created\" false true) \
              (\"open-created\" false false) }} \
              FILTER(?all || ?status = <{NS}open>) \
+             FILTER({created_ok} && {modified_ok} && {number_ok}) \
+             FILTER NOT EXISTS {{ VALUES ?p {{ <{DCT}created> <{DCT}modified> <{NS}number> <{NS}status> }} \
+               <{item}> ?p ?other \
+               FILTER(!sameTerm(?other, IF(?p = <{DCT}created>, ?created, \
+                 IF(?p = <{DCT}modified>, ?modified, IF(?p = <{NS}number>, ?number, ?status))))) }} \
              BIND(STR(IF(?descending, ?modified, ?created)) AS ?t) \
-             FILTER(REGEX(?t, \"{canon}\")) \
-             BIND(CONCAT(REPLACE(SUBSTR(?t, 1, 19), \"[^0-9]\", \"\"), \
-                         SUBSTR(CONCAT(REPLACE(SUBSTR(?t, 21), \"Z\", \"\"), \"000\"), 1, 3)) AS ?d) \
+             BIND(SUBSTR(CONCAT(REPLACE(?t, \"[^0-9]\", \"\"), \"000\"), 1, 17) AS ?d) \
              BIND(STR(?number) AS ?ns) \
-             FILTER(REGEX(?ns, \"^[0-9]{{1,18}}$\")) \
              BIND(STR({max_time} - {xsd_integer}(?d)) AS ?di) \
              BIND(STR({max_number} - {xsd_integer}(?ns)) AS ?ni) \
              BIND(CONCAT(IF(?descending, {}, ?d), {}, \"|\", STR(<{item}>)) AS ?key) \
@@ -426,6 +440,9 @@ fn insert(
             LEAF + 1,
             max_time = "9".repeat(17),
             max_number = "9".repeat(18),
+            created_ok = crate::model::canonical_timestamp("?created"),
+            modified_ok = crate::model::canonical_timestamp("?modified"),
+            number_ok = crate::model::canonical_number("?number"),
         ))
     )
 }
@@ -433,15 +450,16 @@ fn insert(
 /// How many items one update may maintain; a write naming more clears the marker instead, and
 /// lands (rework 5, third session).
 ///
-/// ★ **Why 3.** The store refuses an update past 1,024 algebra nodes
+/// ★ **Why 2.** The store refuses an update past 1,024 algebra nodes
 /// (`ikigai_store::budget::MAX_ALGEBRA_NODES`). Measured with the store's own counter, one
-/// item's maintenance is at most 119 nodes (an open, keyed item), and the largest whole update
-/// of a common writer is a close's, 665 nodes with its one item maintained. Three items keep
-/// that writer at 903, leaving more than 100 spare; four would take it to 1,022. The link
-/// names two items (329 nodes). The wait sweep (up to 128 items) and the closedAt migration
-/// (up to 400) name more, and clear the marker. Pinned by
-/// `tests/ordered_listing.rs`, `the_writers_whole_updates_fit_the_stores_algebra_bound`.
-pub const MAINTAINED_ITEMS: usize = 3;
+/// item's maintenance is at most 154 nodes (an open, keyed item, with the canonical checks of
+/// rework 5 point 6), and the largest whole update of a common writer is a close's, 700 nodes
+/// with its one item maintained. Two items keep that writer at 854, leaving more than 100
+/// spare; three would take it to 1,008. A `blocks` link names two items (399 nodes). The wait
+/// sweep (up to 128 items) and the closedAt migration (up to 400) name more, and clear the
+/// marker. Pinned by `tests/ordered_listing.rs`,
+/// `the_writers_whole_updates_fit_the_stores_algebra_bound`.
+pub const MAINTAINED_ITEMS: usize = 2;
 
 /// The clause a writer appends to its update so the marker goes in the same transaction.
 pub(crate) fn invalidation(graph: &str, ledger: &str) -> String {
@@ -458,19 +476,52 @@ pub(crate) fn live_ledger(graph: &str) -> Option<&str> {
     (!name.contains(':')).then_some(name)
 }
 
-/// 17 digits of a canonical `xsd:dateTime` (`YYYY-MM-DDThh:mm:ss(.fff)?Z`), `None` otherwise.
+/// 17 digits of a canonical `xsd:dateTime`, `None` otherwise: the listing's own rule
+/// (`model::canonical_timestamp`, rework 5 point 6), so a time the listing sorts as doubtful
+/// never gets a key. Canonical is `YYYY-MM-DDThh:mm:ss(.f{1,3})?Z`, a year from 1970, an hour
+/// to 23, minutes and seconds to 59, and a date the `xsd:dateTime` cast accepts.
 pub fn time_digits(t: &str) -> Option<String> {
-    let t = t.strip_suffix('Z')?;
-    let (main, frac) = t.split_once('.').unwrap_or((t, ""));
-    if main.len() != 19 || frac.len() > 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+    let body = t.strip_suffix('Z')?;
+    let (main, frac) = body.split_once('.').unwrap_or((body, ""));
+    if main.len() != 19
+        || (body.contains('.') && frac.is_empty())
+        || frac.len() > 3
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let b = main.as_bytes();
     if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
         return None;
     }
+    let field = |from: usize, to: usize| -> Option<u32> {
+        let text = &main[from..to];
+        text.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| text.parse().ok())
+            .flatten()
+    };
+    let (year, _, _) = (field(0, 4)?, field(5, 7)?, field(8, 10)?);
+    let (hour, minute, second) = (field(11, 13)?, field(14, 16)?, field(17, 19)?);
+    if year < 1970 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    // The date itself: what the store's `xsd:dateTime` cast accepts (no 30 February).
+    t.parse::<oxsdatatypes::DateTime>().ok()?;
     let out: String = main.chars().filter(|c| c.is_ascii_digit()).collect();
-    (out.len() == 14).then(|| format!("{out}{frac:0<3}"))
+    Some(format!("{out}{frac:0<3}"))
+}
+
+/// The item number of a canonical `xsd:integer` lexical form, `None` otherwise: the listing's
+/// rule (`model::canonical_number`), `0` or up to 18 digits with no leading zero. The caller
+/// checks the datatype.
+pub fn number(lexical: &str) -> Option<u64> {
+    let canonical = lexical == "0"
+        || (!lexical.is_empty()
+            && lexical.len() <= 18
+            && !lexical.starts_with('0')
+            && lexical.bytes().all(|b| b.is_ascii_digit()));
+    canonical.then(|| lexical.parse().ok()).flatten()
 }
 
 fn invert(digits: &str) -> String {
@@ -481,14 +532,22 @@ fn invert(digits: &str) -> String {
 }
 
 /// The fixed-width key of an item in `set`: time (inverted when descending), the inverted
-/// 18-digit item number (the listing's `DESC(?n)` tie), then `|` and the IRI.
-pub fn key(set: Set, time_digits: &str, number: u64, iri: &str) -> String {
+/// 18-digit item number (the listing's `DESC(?n)` tie), then `|` and the IRI. `None` when the
+/// time is not [`time_digits`]'s 17 digits or the number has more than 18 (the canonical rules
+/// give neither).
+pub fn key(set: Set, time_digits: &str, number: u64, iri: &str) -> Option<String> {
+    if time_digits.len() != 17
+        || !time_digits.bytes().all(|b| b.is_ascii_digit())
+        || number > 999_999_999_999_999_999
+    {
+        return None;
+    }
     let t = if set.descending() {
         invert(time_digits)
     } else {
         time_digits.to_string()
     };
-    format!("{t}{}|{iri}", invert(&format!("{number:018}")))
+    Some(format!("{t}{}|{iri}", invert(&format!("{number:018}"))))
 }
 
 /// The quads that put one key in `set`: its trie edges and its bucket membership.
@@ -794,9 +853,9 @@ mod tests {
         // The figures the design note and the PR state (rework 5, third session; at 95bbb1c
         // they were 476, 364 and 245 nodes in 27, 17 and 5 operations). Pinned so a change
         // that grows the maintenance is seen here, beside `MAINTAINED_ITEMS`, which they decide.
-        assert_eq!(cost(&open), (119, 5, cost(&open).2));
-        assert_eq!(cost(&closed), (117, 5, cost(&closed).2));
-        assert_eq!(cost(&new), (87, 4, cost(&new).2));
+        assert_eq!(cost(&open), (154, 5, cost(&open).2));
+        assert_eq!(cost(&closed), (152, 5, cost(&closed).2));
+        assert_eq!(cost(&new), (122, 4, cost(&new).2));
         // No item's maintenance costs more than an open one's: the cap's arithmetic rests on it.
         assert!(cost(&closed).0 <= cost(&open).0 && cost(&new).0 <= cost(&open).0);
     }
@@ -849,10 +908,15 @@ mod tests {
         let t2 = time_digits("2026-12-16T18:47:32Z").unwrap();
         assert_eq!(t2, "20261216184732000");
         // Descending: later time first; same time, higher number first.
-        assert!(key(Set::AllModified, &t2, 1, "urn:a") < key(Set::AllModified, &t1, 9, "urn:a"));
-        assert!(key(Set::AllModified, &t1, 9, "urn:a") < key(Set::AllModified, &t1, 2, "urn:a"));
+        let k = |set, t: &str, n| key(set, t, n, "urn:a").unwrap();
+        assert!(k(Set::AllModified, &t2, 1) < k(Set::AllModified, &t1, 9));
+        assert!(k(Set::AllModified, &t1, 9) < k(Set::AllModified, &t1, 2));
         // Created: earlier first.
-        assert!(key(Set::AllCreated, &t1, 1, "urn:a") < key(Set::AllCreated, &t2, 1, "urn:a"));
+        assert!(k(Set::AllCreated, &t1, 1) < k(Set::AllCreated, &t2, 1));
+        assert_eq!(
+            key(Set::AllCreated, &t1, 1_000_000_000_000_000_000, "urn:a"),
+            None
+        );
     }
 
     #[test]
@@ -863,8 +927,34 @@ mod tests {
             "2026-12-16T18:47:31+01:00",
             "2026-12-16T18:47:31.1234Z",
             "2026-12-16T18:47:3xZ",
+            // The listing's canonical rule (rework 5 point 6): from 1970, a real time and date.
+            "1969-12-31T23:59:59Z",
+            "2026-12-16T24:00:00Z",
+            "2026-12-16T18:60:00Z",
+            "2026-12-16T18:47:60Z",
+            "2026-02-30T00:00:00Z",
+            "2026-12-16T18:47:31.Z",
+            "+026-12-16T18:47:31Z",
         ] {
             assert!(time_digits(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            time_digits("1970-01-01T00:00:00.5Z").as_deref(),
+            Some("19700101000000500")
+        );
+        assert_eq!(
+            time_digits("2028-02-29T23:59:59.25Z").as_deref(),
+            Some("20280229235959250")
+        );
+    }
+
+    #[test]
+    fn numbers_follow_the_listings_canonical_rule() {
+        assert_eq!(number("0"), Some(0));
+        assert_eq!(number("42"), Some(42));
+        assert_eq!(number(&"9".repeat(18)), Some(999_999_999_999_999_999));
+        for bad in ["", "00", "042", "+1", "-1", "1.0", " 1", &"1".repeat(19)] {
+            assert_eq!(number(bad), None, "{bad}");
         }
     }
 
@@ -875,7 +965,8 @@ mod tests {
             "20261216184731250",
             7,
             "urn:iki:ledger:default:item:x",
-        );
+        )
+        .unwrap();
         let c = encode_cursor("default", Set::OpenModified, &k);
         assert_eq!(decode_cursor(&c, "default", Set::OpenModified).unwrap(), k);
         assert!(decode_cursor(&c, "default", Set::AllModified).is_err());
