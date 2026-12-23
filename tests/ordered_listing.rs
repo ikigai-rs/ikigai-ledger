@@ -1586,3 +1586,232 @@ fn step_5_clears_the_marker_when_an_item_belongs_in_a_set_it_is_missing_from() {
         }
     }
 }
+
+/// A ledger with the switch on over its own clock.
+fn kernel_with_clock(clock: Arc<dyn ikigai_core::Clock>) -> Kernel {
+    let space = Fallback::new(vec![
+        Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space_with(
+            SpaceConfig::default().ordered_listing(true),
+        )) as Arc<dyn Space>,
+    ]);
+    Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+        .with_clock(clock)
+}
+
+/// A clock that advances a fixed step per reading.
+struct StepClock(std::sync::atomic::AtomicU64, u64);
+
+impl ikigai_core::Clock for StepClock {
+    fn now(&self) -> ikigai_core::Time {
+        ikigai_core::Time::from_millis(
+            self.0
+                .fetch_add(self.1, std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+}
+
+/// Rework 5, point 7 (rework 4 point 6): a clock step of 1,250 ms leaves fractions (`.5Z`,
+/// and `.25Z` or `.75Z` as the reads fall) in `created` and `modified`; every writer's
+/// maintenance keys them exactly as a fresh backfill does, and the walk equals today's query.
+#[test]
+fn a_clock_step_leaving_a_fraction_keys_like_a_backfill() {
+    let kernel = kernel_with_clock(Arc::new(StepClock(
+        std::sync::atomic::AtomicU64::new(1_789_430_400_000),
+        1_250,
+    )));
+    for i in 1..=6 {
+        append(&kernel, &format!("Item {i}"), &[]);
+    }
+    let times = select(
+        &kernel,
+        &format!("SELECT ?t WHERE {{ GRAPH <{G}> {{ ?i a <{NS}Item> ; <{DCT}created> ?t }} }}"),
+    );
+    // A write reads the clock many times, so which fractions land depends on how many; a
+    // fraction must, and the keys then hold it (`…02.5Z` is `…02500`).
+    assert!(
+        [".25Z", ".5Z", ".75Z"].iter().any(|f| times.contains(f)),
+        "no fractional time: {times}"
+    );
+    maintained(&kernel, "comment at a fraction", |k| {
+        sink(
+            k,
+            "urn:iki:ledger:comment",
+            &[("item", "2"), ("content", "c"), ("author", "a")],
+        );
+    });
+    maintained(&kernel, "close at a fraction", |k| {
+        sink(k, "urn:iki:ledger:close", &[("item", "3")]);
+    });
+    maintained(&kernel, "edit at a fraction", |k| {
+        sink(k, "urn:iki:ledger:item:4", &[("content", "Retitled")]);
+    });
+    maintained(&kernel, "append at a fraction", |k| {
+        append(k, "Late", &[]);
+    });
+}
+
+/// Rework 5, point 7: two items created in one minute share the created sets' minute leaf.
+/// Written concurrently, one LEAVES the open-created leaf (closed) while the other ENTERS it
+/// (reopened), in rounds that swap them: every write lands, the marker stays (each guard is on
+/// its own item's place, which the other write does not move), and the sets equal a backfill.
+#[test]
+fn two_items_sharing_a_minute_leaf_leave_and_enter_it_concurrently() {
+    let kernel = Arc::new(fixture(2));
+    sink(&kernel, "urn:iki:ledger:close", &[("item", "2")]);
+    assert!(backfill(&kernel));
+    let status = |k: &Kernel, n: &str| -> String {
+        source(
+            k,
+            &format!("urn:iki:ledger:item:{n}"),
+            &[("as", "application/json")],
+        )
+    };
+    for round in 0..4 {
+        let (leaving, entering) = if round % 2 == 0 {
+            ("1", "2")
+        } else {
+            ("2", "1")
+        };
+        std::thread::scope(|scope| {
+            let k = Arc::clone(&kernel);
+            scope.spawn(move || {
+                sink(&k, "urn:iki:ledger:close", &[("item", leaving)]);
+            });
+            let k = Arc::clone(&kernel);
+            scope.spawn(move || {
+                sink(&k, "urn:iki:ledger:reopen", &[("item", entering)]);
+            });
+        });
+        assert!(
+            status(&kernel, leaving).contains("closed"),
+            "round {round}: the close of #{leaving} did not land"
+        );
+        assert!(
+            status(&kernel, entering).contains("\"open\""),
+            "round {round}: the reopen of #{entering} did not land"
+        );
+        assert!(
+            marker_present(&kernel),
+            "round {round}: the marker was cleared"
+        );
+        consistent(&kernel);
+        let after = projection(&kernel);
+        assert!(backfill(&kernel));
+        assert_eq!(after, projection(&kernel), "round {round}");
+    }
+}
+
+/// The `orderAt` values of the item `iri` in the projection: `(leaf node, member)`.
+fn place_of(kernel: &Kernel, iri: &str) -> Vec<(String, String)> {
+    let id = iri.rsplit(':').next().unwrap();
+    let head = format!(
+        "{} {} ",
+        order::item_subject("default", id),
+        order::ORDER_AT
+    );
+    projection(kernel)
+        .iter()
+        .filter_map(|q| q.strip_prefix(&head))
+        .map(|at| {
+            let (leaf, member) = at.split_once(' ').unwrap();
+            (leaf.to_string(), member.to_string())
+        })
+        .collect()
+}
+
+/// The trie edge `parent -seg-> child` as `projection` prints it, for the node IRI `child`.
+fn edge_into(child: &str, cut: usize) -> String {
+    let (base, digits) = child.split_at(child.len() - cut);
+    let parent_len = match cut {
+        12 => 10,
+        10 => 8,
+        8 => 6,
+        6 => 4,
+        _ => 0,
+    };
+    format!(
+        "{base}{} {} {}",
+        &digits[..parent_len],
+        order::CHILD,
+        &digits[parent_len..]
+    )
+}
+
+/// Rework 5, point 7: a sole member leaving its leaf prunes that leaf's edges, up to the node
+/// another member still needs; a member leaving a shared leaf keeps its edges.
+#[test]
+fn a_sole_member_prunes_its_leaf_and_a_shared_leaf_keeps_its_edges() {
+    let clock = JumpClock(Arc::new(std::sync::atomic::AtomicU64::new(
+        1_789_430_400_000,
+    )));
+    let kernel = kernel_with_clock(Arc::new(clock.clone()));
+    // A alone in its hour; C and D in one later minute of the same day.
+    let a = append_iri(&kernel, "A", &[]);
+    clock
+        .0
+        .fetch_add(2 * 3_600_000, std::sync::atomic::Ordering::SeqCst);
+    let c = append_iri(&kernel, "C", &[]);
+    let d = append_iri(&kernel, "D", &[]);
+    assert!(backfill(&kernel));
+    let open_leaf = |iri: &str, set: Set| -> String {
+        place_of(&kernel, iri)
+            .into_iter()
+            .map(|(leaf, _)| leaf)
+            .find(|leaf| leaf.contains(&format!(":set:{}:", set.name())))
+            .unwrap()
+    };
+    let a_leaf = open_leaf(&a, Set::OpenCreated);
+    let c_leaf = open_leaf(&c, Set::OpenCreated);
+    assert_eq!(
+        c_leaf,
+        open_leaf(&d, Set::OpenCreated),
+        "C and D share a leaf"
+    );
+    let a_hour = &a_leaf[..a_leaf.len() - 2];
+    let c_hour = &c_leaf[..c_leaf.len() - 2];
+    assert_ne!(a_hour, c_hour);
+    // A was the sole member: its leaf's edge, its hour's edge, and nothing below are gone;
+    // the day node, which C and D still need, keeps its edge to their hour.
+    maintained(&kernel, "close of a sole member", |k| {
+        sink(k, "urn:iki:ledger:close", &[("item", "1")]);
+    });
+    let quads = projection(&kernel);
+    let has = |q: &str| quads.iter().any(|x| x == q);
+    assert!(
+        !has(&edge_into(&a_leaf, 12)),
+        "A's leaf edge was not pruned"
+    );
+    assert!(!has(&edge_into(a_hour, 10)), "A's hour edge was not pruned");
+    assert!(
+        !quads
+            .iter()
+            .any(|q| q.starts_with(&format!("{a_leaf} ")) || q.starts_with(&format!("{a_hour} "))),
+        "A's nodes still hold quads"
+    );
+    assert!(has(&edge_into(c_hour, 10)), "the shared day lost C's hour");
+    // C leaves a leaf D still holds: the leaf and its edges stay, with D's member.
+    maintained(&kernel, "close of a shared member", |k| {
+        sink(k, "urn:iki:ledger:close", &[("item", "2")]);
+    });
+    let quads = projection(&kernel);
+    let has = |q: &str| quads.iter().any(|x| x == q);
+    assert!(
+        has(&edge_into(&c_leaf, 12)),
+        "the shared leaf lost its edge"
+    );
+    assert!(has(&edge_into(c_hour, 10)), "the shared hour lost its edge");
+    let d_member = place_of(&kernel, &d)
+        .into_iter()
+        .find(|(leaf, _)| *leaf == c_leaf)
+        .expect("D is still in the shared leaf");
+    assert!(has(&format!(
+        "{} {} {}",
+        d_member.0,
+        order::MEMBER,
+        d_member.1
+    )));
+    assert!(place_of(&kernel, &c)
+        .iter()
+        .all(|(leaf, _)| *leaf != c_leaf));
+}
