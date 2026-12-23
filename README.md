@@ -1311,16 +1311,21 @@ page that has more rows (absent on the last page), and takes `cursor=` for the p
 Anything else, or a ledger without a valid marker, takes today's query and answers what it always
 did. `cursor=` with `offset=` (other than the default 0), with another listing shape or with a
 cursor from another listing is refused with `InvalidArgument`. The plain face ends its page with
-`pass cursor=…`; the Turtle face accepts `cursor=` and carries none. **With the switch on, every write
-through this crate that names its items moves their members in its own update; a write that names
-no item (purge, migrations) clears the marker. With the switch off every write clears it**, so a
-stale projection is never served; a raw `urn:iki:store:update` cannot be covered. The switch is
-process-wide (the write door that clears the marker has no space to ask): a space that sets
-`ordered_listing` decides, and a space that never sets it leaves it as it is, so a second default
-space does not turn it off (`a_second_default_space_leaves_the_switch_on`). Every write clears the
-marker with the switch on or off, so turning it on later never serves a stale projection. A
-`cursor=` over a key whose item is gone is refused. `next` has no `cursor=` (a decision, not a
-gap).
+`pass cursor=…`; the Turtle face accepts `cursor=` and carries none. **With the switch on, a write
+through this crate that names one or two items reads their places in the sets just before it
+writes, then moves their members in its own update, guarded on those places; if another write
+moved one in between, the update clears the marker instead.** A write that names no item (purge,
+migrations) or more than two (the wait sweep, the closedAt migration) clears the marker, and
+lands. Request-token records and their sweep touch only `replay:` nodes and leave the marker
+alone. **With the switch off every write that names items, or none, clears the marker**, so
+turning the switch on later never serves a stale projection; a raw `urn:iki:store:update` cannot
+be covered. One maintained item costs at most 154 of the store's 1,024 algebra nodes per update
+(`docs/design/ordered-listing.md`, "What a write costs and copies"). The switch is process-wide
+(the write door that clears the marker has no space to ask): a space that sets `ordered_listing`
+decides, and a space that never sets it leaves it as it is, so a second default space does not
+turn it off (`a_second_default_space_leaves_the_switch_on`). A `cursor=` over a key whose item is
+gone, or a key that is not a well-formed one, is refused. `next` has no `cursor=` (a decision,
+not a gap).
 
 ## Sorting a listing
 

@@ -1,6 +1,7 @@
 # Ordered listing: keyset pages over a ledger-maintained projection
 
-Ledger #4995. Status: **served behind a switch that is off; maintenance by writers not built.**
+Ledger #4995. Status: **served behind a switch that is off; the common writers maintain the sets
+in their own update (a read of the item's place, then a guarded update).**
 This note records the projection's design, its measurements at 5,000 and 10,000 items (and
 50,000 where the table below has them) and the verdict on decision 2 (no Oxigraph fork and no
 new storage format first). It builds on `docs/design/ordered-read.md` in ikigai-store
@@ -25,13 +26,15 @@ and `tests/ordered_listing_off.rs`, neither ignored):
 - The validity marker and the fallback: the fast path serves only with the switch on, a request
   that is the default listing (`sort` `-modified` or `created`, `status` open or all, no other
   filter, search, `ledgers=`, `offset`), and the marker present. Everything else runs today's query.
-- **Every write through this crate clears the marker in its own update** (`sparql::update_in`, the one
-  door all ledger writes use, including the resend path), so the fast path is off after any
-  write until a backfill writes the marker again. This is correct by construction and means that,
-  today, no writer *maintains* the sets.
+- **With the switch on, every write through this crate that names its items maintains their
+  places in its own update** (`sparql::update_in`, the one door all ledger writes use, including
+  the resend path): it reads each item's place just before the write, names the old entries as
+  constants and guards on them (see "Writers"). A write that names no item, or more than
+  `order::MAINTAINED_ITEMS` (2), clears the marker in its own update instead. With the switch
+  off every write clears it. The request-token records and their sweep write only `replay:`
+  nodes and do neither (see "Writers").
 
-Not shipped (Partial or Skipped rows in the pull request): per-writer maintenance of the sets;
-the backfill (ledger #4996: the tests write the sets and marker through the store door as it
+Not shipped (Partial or Skipped rows in the pull request): the backfill (ledger #4996: the tests write the sets and marker through the store door as it
 would); `cursor=` on `next` (`next` ranks by policy, not by the declared orders, and the sets
 cannot answer it); fixtures from the last three releases (the repository holds one, 0.26.3); the
 edit-cost and burst-fixture measurements.
@@ -67,10 +70,20 @@ A fixed-width string whose lexical order is the listing's order:
 2. 18 digits of the canonical item number, inverted: the listing's `DESC(?n)` tie.
 3. `|` and the subject IRI: the final tie, ascending, as the listing's `?item`.
 
-An item with a missing or malformed time or number has no key: it is in no set, and a set that
-cannot hold every item it should is the reason the fast path must check validity before use
-(see "Validity" below). Today's listing puts such items in an unranked tail; the projection
-never answers for them.
+An item is keyed in all four sets or none. It gets keys only when its `created`, `modified` and
+`number` pass the listing's own canonical rules (`model::canonical_timestamp`: the form above, a
+year from 1970, a real time and a date the `xsd:dateTime` cast accepts; `model::canonical_number`:
+an `xsd:integer`, `0` or up to 18 digits with no leading zero; the writers' SPARQL uses the same
+text, and `order::time_digits`, `order::number` and `order::key` mirror it) and each of `created`,
+`modified`, `number` and `status` has exactly one value. Otherwise it has no key: it is in no
+set, the write that left it so clears the marker (step 4 below), and the listing falls back to
+its query, which puts such an item in its unranked tail or sorts it by its `MIN`/`MAX`, once.
+Keyed per value, an item with two `created` would stand twice in a created set.
+
+An item with no `modified` at all gets no key either, and the write clears the marker. That is
+safe: the listing's own key (`COALESCE(MAX(modified), MIN(created))`) would rank it by its
+`created`, and the projection, which cannot, never answers while it is unkeyed; every item this
+crate writes has a `modified`, so only a raw store write makes one.
 
 ### Buckets: a trie over the time prefix, minute leaves
 
@@ -112,17 +125,18 @@ default listing shape refuses any `cursor=` too. A key whose item is gone is ref
 restarted at offset 0. A page after a cursor walks the cursor's own path, skipping siblings before
 it, so a deep page costs what a first page costs. Within one walk no row is returned twice
 whose key did not change; an item whose key changes mid-walk moves, and is seen at its new
-place if that is after the cursor, or missed if before it. Served, behind the switch. Today,
-no writer maintains the sets, so a write clears the marker and the next `cursor=` is refused
-(`a_walk_over_a_real_writer_is_refused_not_repeated`): a walk never repeats a row, and a
-walk interrupted by a write must restart.
+place if that is after the cursor, or missed if before it. Served, behind the switch. A walk
+across a common writer is answered (`a_walk_over_a_real_writer_is_answered`); a walk across a
+write that clears the marker is refused, and restarts on today's query. A cursor's key is
+checked before it is used: exactly 35 ASCII digits, `|` and an item IRI of this ledger, or
+`InvalidArgument` (`a_forged_cursor_is_refused`).
 
 ### Maintenance
 
-A write that changes an item's membership or key deletes its member literal from the old leaf
-and inserts the five edge quads (idempotent) and the member literal at the new key, in each set
-it belongs to, in the same update as the write. Edges left empty by a move are harmless to the
-reader (an empty node costs one lookup) and can be pruned by the same update.
+A write that changes an item's membership or key deletes its member literal from the old leaf,
+prunes the edges that leaves empty, and inserts the five edge quads (idempotent) and the member
+literal at the new key, in each set it belongs to, in the same update as the write. See
+"Writers" for how it finds the old entries and what it guards on.
 
 ### Validity
 
@@ -135,22 +149,90 @@ the fast path stays off until the backfill item lands.
 ## Writers
 
 Every ledger write goes through `sparql::update_in` (the `StoreClient::update` family and the
-resend path). With the switch ON, a write that names items of the live ledger by IRI
-(`<urn:iki:ledger:{ledger}:item:{id}>`) gets, after its own operations and in the same update,
-`order::maintenance` for each: one SPARQL update that
+resend path), and each writer passes the IRIs of the items it writes; nothing scans the update's
+text, so a comment body quoting an item IRI names no item
+(`a_comment_quoting_a_malformed_item_iri_lands_and_keeps_the_marker`). With the switch ON, for
+up to `order::MAINTAINED_ITEMS` named items of the live ledger:
 
-1. deletes the item's old members, found through its projection subject
-   `urn:iki:ledger:{ledger}:order:item:{id}` (one `ledger:orderAt "{leaf node IRI} {member}"`
-   per set the item is in; no item query sees `order:` subjects, and nothing goes on the item);
-2. prunes the trie edges those members leave empty, leaf first, so the trie stays equal to a
-   backfill (a walk also skips an empty leaf: `a_walk_over_empty_leaves_is_correct`);
-3. deletes the old `orderAt`;
-4. inserts the new members, their edges and `orderAt`, with the key computed in the store from
-   the number, status and times the writer's own operations just left, exactly as `order::key`
-   computes it (no read before the write, so no race with a concurrent writer);
-5. clears the marker if the item is live but has no key (a malformed time or number).
+**The read.** Just before the write, `update_in` reads each item's place: the `ledger:orderAt`
+values of its projection subject `urn:iki:ledger:{ledger}:order:item:{id}` (one
+`"{leaf node IRI} {member}"` per set the item is in; no item query sees `order:` subjects, and
+nothing goes on the item). A read the store refuses or that cannot be parsed clears the marker
+instead, with one stderr line naming the ledger.
 
-A write that names no live item clears the marker, as every write does with the switch off.
+**The constants.** The old entries go into the update as constants: the leaf, the member string,
+the `orderAt` literal, the nodes and segments of the old paths. The store's scoped door copies,
+for each pattern, only the quads that agree with its constants (or with IRIs a `VALUES` block
+in the pattern's own group lists), so the update copies this item's place, never the trie.
+
+**The guard and the flag.** The read is outside the write's transaction. So the first operation
+checks, inside it, that the item's `orderAt` values are still exactly what was read, and only
+then removes the old members and `orderAt` and raises a flag (`ledger:orderGuard true` on the
+item's projection subject). Every later operation requires the flag; the last lowers it, so it
+never outlives the update. **Race freedom rests on the store's single write lock plus this
+guard:** the store applies updates one at a time, so the only window is between this writer's
+read and its update, and a second writer that lands there moves the item, the guard sees it, and
+this update maintains nothing and clears the marker (`a_place_changed_between_the_read_and_the_write_clears_the_marker`,
+through a real writer with a hook in that window). A guard failure leaves the old entries in
+place with the marker cleared; the sets are then stale, never torn (`consistent`: every
+`orderAt` has its member and every member its `orderAt`), and **the backfill (ledger #4996) must
+clear the projection and rebuild it**, not add to it.
+
+`order::maintenance` appends, per item, five operations (four for a new item, which has no old
+entries to guard or prune):
+
+1. the guard: when the place is unchanged, delete the old members and `orderAt` and raise the flag;
+2. one prune: delete each edge of the old paths below which nothing is left but the removed path
+   (no other child on any node from the edge down to the leaf, and no member left in the leaf),
+   over `VALUES` tables, so the trie stays equal to a backfill without a cascade of operations
+   (a walk also skips an empty leaf: `a_walk_over_empty_leaves_is_correct`);
+3. one insert of the new members, edges and `orderAt`, over a `VALUES` table of the four sets
+   and one of the five trie levels, with the key computed in the store from the number, status
+   and times the writer's own operations just left, exactly as `order::key` computes it, in all
+   four sets or none (see "Key");
+4. clear the marker when the flag is down (the place changed) or the item is live and got no key;
+5. lower the flag (`DELETE DATA`).
+
+### What a write costs and copies
+
+The store counts the algebra of the WHOLE update against 1,024 nodes
+(`ikigai_store::budget::MAX_ALGEBRA_NODES`) besides its 1 MiB of text, and only a `DELETE`/`INSERT
+… WHERE` counts (`DELETE DATA`, `INSERT DATA` and `VALUES` rows cost nothing). Measured with the
+store's own counter (`ikigai_store::budget::measure_update`; `order::tests::the_maintenance_fits_the_stores_algebra_bound`
+for one item's maintenance, `the_writers_whole_updates_fit_the_stores_algebra_bound` for whole
+updates as sent):
+
+| Update | Nodes before (95bbb1c) | Operations before | Bytes before | Nodes now | Operations now | Bytes now |
+|---|---|---|---|---|---|---|
+| maintenance, a new item | 245 | 5 | 6,788 | 122 | 4 | 3,908 |
+| maintenance, an open keyed item | 476 | 27 | 24,111 | 154 | 5 | 17,877 |
+| maintenance, a closed item | 364 | 17 | 15,631 | 152 | 5 | 11,177 |
+| append, whole update | 317 | 7 | 11,746 | 194 | 6 | 8,888 |
+| comment on an open keyed item, whole | 566 | 33 | 32,552 | 244 | 11 | 25,878 |
+| close of an open keyed item, whole | 1,022 | 52 | 60,839 | 700 | 30 | 54,165 |
+| `blocks` link between two open keyed items, whole | 1,043 (refused) | 61 | 58,665 | 399 | 17 | 45,317 |
+| wait sweep's largest (maintenance of 128 open items alone) | 60,928 | 3,456 | 3,094,765 | 19,712 | 640 | 2,293,893 |
+| closedAt migration's largest (maintenance of 400 closed items alone) | 145,600 | 6,800 | 6,277,057 | 60,800 | 2,000 | 4,488,557 |
+
+The last two are what maintaining every item they name would cost; past the cap they clear the
+marker instead, so they send their own operations and one `DELETE WHERE` on the marker.
+
+**The cap: `order::MAINTAINED_ITEMS` = 2.** An item's maintenance is at most 154 nodes, and the
+largest common writer, a close, is 700 nodes with its one item. Two items keep it at 854, more
+than 100 under the bound; three would be 1,008. A write that names more items than the cap (the
+wait sweep, the closedAt migration) clears the marker and lands; it is never refused
+(`the_closed_at_migration_at_the_cap_maintains_the_sets`,
+`the_closed_at_migration_over_the_cap_lands_and_clears_the_marker`).
+
+**What a write copies** through the scoped door, per named item: the item's own quads (the
+insert's and the uniqueness check's patterns), its `orderAt` and guard quads, and, for each old
+leaf and each node on its old paths, that node's `orderChild` edges and the leaf's
+`orderMember` quads. So **a write still copies every member of each old minute leaf**: 60 items
+created in one minute refuse a comment on one of them under `with_max_scoped_copy_quads(200)`
+(`a_full_minute_leaf_is_still_copied_whole_by_a_write`). The remedy is the hub's choice (the
+pull request's `## Choices for the hub`). The prune of the rework 5 third session also copies the
+root node's edges (one per distinct year in each set), which it names through a `VALUES` table
+instead of one constant edge.
 
 | Writer | With the switch on | Test |
 |---|---|---|
@@ -164,12 +246,20 @@ A write that names no live item clears the marker, as every write does with the 
 | defer, resume | maintains | `defer_and_resume_maintain_the_sets` |
 | delete | maintains | `delete_maintains_the_sets` |
 | purge | clears the marker | `a_write_naming_no_item_clears_the_marker_and_cursors_are_refused` |
-| revisit and session migrations, bulk sweeps | maintain the items they name; clear when they name none | rule only, no test of their own |
+| `blocks` link (two items) | maintains | `a_link_between_two_open_items_lands_and_maintains_the_sets` |
+| closedAt migration | maintains up to 2 items; clears past the cap | `the_closed_at_migration_at_the_cap_maintains_the_sets`, `the_closed_at_migration_over_the_cap_lands_and_clears_the_marker` |
+| wait sweep (up to 128 items) | maintains up to 2 items; clears past the cap | rule only, no test of its own |
+| revisit and session migrations | clear when they name no item | rule only, no test of their own |
+| request-token record: stale removal, settle; replay receipt sweep | neither maintains nor clears: they write only `urn:iki:ledger:{ledger}:replay:{digest}` nodes, which are neither items nor `order:` subjects, so they cannot move a place (`sparql::update_records_in`; the sweep requires the `replay:` prefix in its own text) | `replay_records_and_their_sweep_keep_the_marker` |
 
 Each `*_maintains_*` test compares every quad under `urn:iki:ledger:default:order:` (the marker
 aside) after the write with a fresh backfill, and walks the four sets by cursor against today's
-query. `concurrent_writers_on_one_item_leave_the_sets_equal_to_a_backfill` runs comment, close
-and reopen on one item from four threads. Not covered, and not coverable here: a raw
+query. `concurrent_writers_on_one_item_all_land_and_leave_the_sets_consistent` runs comment,
+close and reopen on one item from four threads; `two_items_sharing_a_minute_leaf_leave_and_enter_it_concurrently`
+closes one item while another in the same leaf is reopened; `a_clock_step_leaving_a_fraction_keys_like_a_backfill`
+and `a_sole_member_prunes_its_leaf_and_a_shared_leaf_keeps_its_edges` cover fractions and pruning;
+`step_5_clears_the_marker_when_an_item_belongs_in_a_set_it_is_missing_from` covers an item with
+two values or a non-canonical one. Not covered, and not coverable here: a raw
 `urn:iki:store:update`, which any root holder can write, and a host that writes the store with an
 older release. The backfill item owns the doctor check for those.
 
@@ -292,9 +382,7 @@ whole; a leaf split is the remedy.
   update; rare writers (import, the revisit and session migrations, purge, a bulk load) clear
   the validity marker and leave the rebuild to the backfill (ledger #4996).
 
-**State of C in this change.** EVERY writer clears the marker in its own update (with the switch
-on or off; the clause adds no quad). Incremental maintenance for the common writers is **not
-built**: it needs each writer to know the item's old and new keys inside the one update (a
-derived key, so a read before the write that a concurrent writer can invalidate, or a key
-stored on the item), and that was not reached here. Until it is, the fast path serves only
-between a backfill and the next write.
+**State of C in this change.** Built for the common writers, as Brian decided on 2026-12-22: a
+read of the item's place just before the write, the old entries as constants, and a guard in
+the same update that clears the marker when the place changed in between (see "Writers"); no
+store change. The rare writers clear the marker; a write naming more than two items does too.
