@@ -6248,7 +6248,11 @@ impl CloseEndpoint {
             // past the host's bound, or an update past the store's own limit, is refused in the
             // ledger's sentence, never the store's, with nothing written. The bound is on the
             // check, as `met` and the faces measure it, so they agree about which items can be
-            // closed; the close's own operations add about 36 KB beside it.
+            // closed; the close's own operations add about 36 KB beside it. This measures the
+            // close's OWN update, before `sparql::update_in` appends the ordered sets'
+            // maintenance (ledger #4995): one that fits here but not with the maintenance is
+            // refused by the store before it writes anything, and `update_in` sends it again
+            // with only the marker's clear, so it still lands.
             if gate.checked()
                 && (check.len() > self.kinds.query_bytes
                     || update.len() > crate::condition::MOST_QUERY_BYTES)

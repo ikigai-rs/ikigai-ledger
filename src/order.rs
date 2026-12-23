@@ -455,12 +455,21 @@ fn insert(
 /// ★ **Why 2.** The store refuses an update past 1,024 algebra nodes
 /// (`ikigai_store::budget::MAX_ALGEBRA_NODES`). Measured with the store's own counter, one
 /// item's maintenance is at most 154 nodes (an open, keyed item, with the canonical checks of
-/// rework 5 point 6), and the largest whole update of a common writer is a close's, 700 nodes
-/// with its one item maintained. Two items keep that writer at 854, leaving more than 100
-/// spare; three would take it to 1,008. A `blocks` link names two items (399 nodes). The wait
-/// sweep (up to 128 items) and the closedAt migration (up to 400) name more, and clear the
-/// marker. Pinned by `tests/ordered_listing.rs`,
-/// `the_writers_whole_updates_fit_the_stores_algebra_bound`.
+/// rework 5 point 6). The close measured beside it is a PLAIN close of an open keyed item with
+/// no close condition, no `if_digest` and no waiter: 700 nodes with its one item maintained.
+/// Two items keep that writer at 854, leaving more than 100 spare; three would take it to
+/// 1,008. A `blocks` link names two items (399 nodes). The wait sweep (up to 128 items) and the
+/// closedAt migration (up to 400) name more, and clear the marker. Pinned by
+/// `tests/ordered_listing.rs`, `the_writers_whole_updates_fit_the_stores_algebra_bound`.
+///
+/// ⚠ **The cap counts items, not size.** A writer's own operations can be much larger: a `done`
+/// close of a claimed item with a close condition, sent with `if_digest` and a waiter in its
+/// queue, is 1,011 nodes WITH its maintenance (`a_conditioned_close_with_if_digest_and_a_waiter_lands`),
+/// and an `about` Sink takes any number of targets, one operation each. Past the store's
+/// algebra or text bound the maintained update is refused before anything is written, and
+/// `sparql::update_in` sends the writer's own update again with the marker's clear in place
+/// of the maintenance: the write lands and the listing falls back
+/// (`an_about_sink_too_large_to_maintain_lands_and_clears_the_marker`).
 pub const MAINTAINED_ITEMS: usize = 2;
 
 /// The clause a writer appends to its update so the marker goes in the same transaction.

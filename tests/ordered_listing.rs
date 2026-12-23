@@ -1815,3 +1815,133 @@ fn a_sole_member_prunes_its_leaf_and_a_shared_leaf_keeps_its_edges() {
         .iter()
         .all(|(leaf, _)| *leaf != c_leaf));
 }
+
+/// The marker's clear, as `update_in` appends it in place of the maintenance: its algebra nodes.
+fn invalidation_nodes() -> usize {
+    let text = format!(
+        "DELETE WHERE {{ GRAPH <{G}> {{ <{}> <{}> ?o }} }}",
+        order::marker("default"),
+        order::VALID
+    );
+    update_cost(&text).0
+}
+
+/// After a write, either the marker stayed and the sets equal a backfill, or it was cleared.
+fn consistent_or_cleared(kernel: &Kernel, name: &str) {
+    if marker_present(kernel) {
+        let after = projection(kernel);
+        assert!(backfill(kernel), "{name}: re-backfill");
+        assert_eq!(after, projection(kernel), "{name}: differs from a backfill");
+    }
+}
+
+/// Rework 6, point 2 (a): a `done` close of an open, claimed item that has a close condition,
+/// sent with `if_digest`, with a waiter in its claim queue: one of the largest updates a common
+/// writer sends. It lands with the switch on and the marker present; `--nocapture` prints its
+/// whole update's algebra nodes (the PR's table).
+#[test]
+fn a_conditioned_close_with_if_digest_and_a_waiter_lands() {
+    let kernel = fixture(6);
+    // Item 7 waits on its child 8, which is done.
+    append(&kernel, "Parent", &[]);
+    append(&kernel, "Child", &[]);
+    let condition = "@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .\n\
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+         [] a ledger:Condition ;\n   ledger:requires [ rdfs:label \"each child is done\" ; \
+         ledger:partyLink ledger:parent ] .";
+    sink(
+        &kernel,
+        "urn:iki:ledger:item:7:condition",
+        &[("content", condition)],
+    );
+    sink(
+        &kernel,
+        "urn:iki:ledger:link",
+        &[("item", "8"), ("content", "7"), ("type", "parent")],
+    );
+    sink(&kernel, "urn:iki:ledger:close", &[("item", "8")]);
+    sink(
+        &kernel,
+        "urn:iki:ledger:claim",
+        &[("item", "7"), ("content", "lane-a")],
+    );
+    sink(
+        &kernel,
+        "urn:iki:ledger:wait:item:7",
+        &[("content", "lane-b")],
+    );
+    assert!(backfill(&kernel));
+    let item: serde_json::Value = serde_json::from_str(&source(
+        &kernel,
+        "urn:iki:ledger:item:7",
+        &[("as", "application/json")],
+    ))
+    .unwrap();
+    let digest = item["item"]["digest"]
+        .as_str()
+        .expect("a digest")
+        .to_string();
+    order::test_hooks::record_updates();
+    sink(
+        &kernel,
+        "urn:iki:ledger:close",
+        &[("item", "7"), ("reason", "done"), ("if_digest", &digest)],
+    );
+    let sent = order::test_hooks::recorded();
+    let first = update_cost(sent.first().expect("the close sent an update"));
+    eprintln!(
+        "conditioned close with if_digest and a waiter: {} algebra nodes, {} operations, {} bytes \
+         (maintenance included; {} sends)",
+        first.0,
+        first.1,
+        first.2,
+        sent.len()
+    );
+    let status = source(&kernel, "urn:iki:ledger:item:7", &[]);
+    assert!(status.lines().next().unwrap().contains("done"), "{status}");
+    consistent_or_cleared(&kernel, "conditioned close");
+}
+
+/// The `about` Sink's targets for the test below: enough that its own update (without the
+/// maintenance) is between 871 and 1,022 algebra nodes, so the maintenance takes it past the
+/// store's 1,024.
+const ABOUT_TARGETS: usize = 110;
+
+/// Rework 6, point 2 (b): an `about` Sink with many targets (one operation each) whose own
+/// update fits the store's bound but not beside one item's maintenance. It lands today; with
+/// the switch on it lands too, and clears the marker: the store refused the maintained update
+/// before executing it, and `update_in` sent the writer's own update again with the clear.
+#[test]
+fn an_about_sink_too_large_to_maintain_lands_and_clears_the_marker() {
+    let kernel = fixture(6);
+    assert!(backfill(&kernel));
+    let targets: Vec<String> = (0..ABOUT_TARGETS)
+        .map(|i| format!("urn:test:about:{i}"))
+        .collect();
+    order::test_hooks::record_updates();
+    sink(
+        &kernel,
+        "urn:iki:ledger:item:1:about",
+        &[("content", &targets.join(" "))],
+    );
+    let sent = order::test_hooks::recorded();
+    let costs: Vec<_> = sent.iter().map(|u| update_cost(u)).collect();
+    eprintln!("about with {ABOUT_TARGETS} targets: {costs:?}");
+    let own = costs.last().unwrap().0 - invalidation_nodes();
+    assert!(
+        (871..=1_022).contains(&own),
+        "its own update is {own} nodes"
+    );
+    assert_eq!(sent.len(), 2, "maintained first, then cleared");
+    assert!(costs[0].0 > ikigai_store::budget::MAX_ALGEBRA_NODES);
+    assert!(!marker_present(&kernel), "the marker is cleared");
+    let q = format!(
+        "SELECT (COUNT(*) AS ?n) WHERE {{ GRAPH <{G}> {{ ?i <{}> ?t }} }}",
+        ikigai_ledger::vocabulary::ABOUT
+    );
+    let answer = select(&kernel, &q);
+    assert!(
+        answer.contains(&format!("\"{ABOUT_TARGETS}\"")),
+        "every target landed: {answer}"
+    );
+}

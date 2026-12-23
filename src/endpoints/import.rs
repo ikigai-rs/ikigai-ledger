@@ -575,6 +575,10 @@ impl Endpoint for ImportEndpoint {
             .collect();
         let recorded = if !new.is_empty() {
             let update = update(&client, &item.iri, &new);
+            // This checks the import's OWN update, before `sparql::update_in` appends the
+            // ordered sets' maintenance (ledger #4995). An update that fits here but not with
+            // the maintenance is refused by the store before it writes anything, and
+            // `update_in` sends it again with only the marker's clear: it still lands.
             if update.len() > ikigai_store::limits::MAX_SPARQL_BYTES {
                 return Err(refused_batch(format!(
                     "these {} events make a store update of {} bytes, and the store takes at \

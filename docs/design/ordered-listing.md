@@ -218,11 +218,33 @@ The last two are what maintaining every item they name would cost; past the cap 
 marker instead, so they send their own operations and one `DELETE WHERE` on the marker.
 
 **The cap: `order::MAINTAINED_ITEMS` = 2.** An item's maintenance is at most 154 nodes, and the
-largest common writer, a close, is 700 nodes with its one item. Two items keep it at 854, more
-than 100 under the bound; three would be 1,008. A write that names more items than the cap (the
-wait sweep, the closedAt migration) clears the marker and lands; it is never refused
+close measured in the table, a PLAIN close of an open keyed item (no close condition, no
+`if_digest`, no waiter), is 700 nodes with its one item. Two items keep it at 854, more than 100
+under the bound; three would be 1,008. A write that names more items than the cap (the wait
+sweep, the closedAt migration) clears the marker and lands; it is never refused
 (`the_closed_at_migration_at_the_cap_maintains_the_sets`,
 `the_closed_at_migration_over_the_cap_lands_and_clears_the_marker`).
+
+**Past the bound (rework 6).** The cap counts items, not size, and "100 spare" holds for the plain
+close only:
+
+| Update | Nodes | Operations | Bytes | Outcome |
+|---|---|---|---|---|
+| `done` close of a claimed item with a close condition, `if_digest` and a waiter, whole | 1,011 | 33 | 68,245 | lands, maintained (`a_conditioned_close_with_if_digest_and_a_waiter_lands`) |
+| `about` Sink of 110 targets, with maintenance | 1,107 | 229 | 124,098 | refused by the store, nothing written |
+| the same, sent again with the marker's clear | 955 | 225 | 105,764 | lands, marker cleared (`an_about_sink_too_large_to_maintain_lands_and_clears_the_marker`) |
+
+When the store refuses the update that carries maintenance for its algebra bound
+(`MAX_ALGEBRA_NODES`) or its text bound (`MAX_SPARQL_BYTES`; this one is also checked in the crate
+before sending), `sparql::update_in` sends the writer's own update again with `order::invalidation`
+in place of the maintenance. The store refuses on both bounds before it executes anything, so
+nothing was written the first time; the write lands as it does with the switch off, and the next
+listing takes today's query. No other error is retried. The store's own counter
+(`ikigai_store::budget::measure_update`) would let the crate measure first and send once, but it
+takes a parsed `spargebra::Update`, and `spargebra` is a dependency of this crate only in tests;
+adding it to the library was not wanted, so the resend matches the refusal's bound name instead.
+The byte checks in the import and in a conditioned close measure the writer's own update, before
+the tail is appended; the fallback covers what the tail adds.
 
 **What a write copies** through the scoped door, per named item: the item's own quads (the
 insert's and the uniqueness check's patterns), its `orderAt` and guard quads, and, for each old

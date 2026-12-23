@@ -1320,7 +1320,11 @@ lands. Request-token records and their sweep touch only `replay:` nodes and leav
 alone. **With the switch off every write that names items, or none, clears the marker**, so
 turning the switch on later never serves a stale projection; a raw `urn:iki:store:update` cannot
 be covered. One maintained item costs at most 154 of the store's 1,024 algebra nodes per update
-(`docs/design/ordered-listing.md`, "What a write costs and copies"). The switch is process-wide
+(`docs/design/ordered-listing.md`, "What a write costs and copies"); the cap of two was measured
+against a plain close (700 nodes). A larger write (a close with a condition, `if_digest` and a
+waiter is 1,011 nodes with its maintenance; an `about` Sink with many targets) that the store
+refuses with its maintenance, for the algebra bound or the text bound, is sent again with only
+the marker's clear: it lands as it does today, and the listing falls back. The switch is process-wide
 (the write door that clears the marker has no space to ask): a space that sets `ordered_listing`
 decides, and a space that never sets it leaves it as it is, so a second default space does not
 turn it off (`a_second_default_space_leaves_the_switch_on`). A `cursor=` over a key whose item is

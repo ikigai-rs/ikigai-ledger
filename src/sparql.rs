@@ -393,7 +393,6 @@ pub(crate) async fn update_in(
     // operations (`crate::order::maintenance`); a write that names no item, or more than
     // `crate::order::MAINTAINED_ITEMS`, clears the validity marker instead. With the switch OFF every write clears the
     // marker, so a process with the switch off cannot write past a backfilled marker.
-    let extended;
     let update = match crate::order::live_ledger(graph) {
         Some(ledger) => {
             // An IRI under this ledger's item names that is not a legal item cannot be
@@ -431,23 +430,54 @@ pub(crate) async fn update_in(
             };
             #[cfg(feature = "test-hooks")]
             crate::order::test_hooks::fire(update);
-            let tail = match places {
-                None => crate::order::invalidation(graph, ledger),
-                Some(places) => items
-                    .iter()
-                    .map(|id| {
-                        let old = places.get(id).map(Vec::as_slice).unwrap_or(&[]);
-                        crate::order::maintenance(graph, ledger, id, old)
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ;\n"),
+            let own = update.trim_end().trim_end_matches(';');
+            let cleared = format!("{own} ;\n{}", crate::order::invalidation(graph, ledger));
+            let Some(places) = places else {
+                return send_update(inv, graph, &cleared).await;
             };
-            extended = format!("{} ;\n{tail}", update.trim_end().trim_end_matches(';'));
-            extended.as_str()
+            let tail = items
+                .iter()
+                .map(|id| {
+                    let old = places.get(id).map(Vec::as_slice).unwrap_or(&[]);
+                    crate::order::maintenance(graph, ledger, id, old)
+                })
+                .collect::<Vec<_>>()
+                .join(" ;\n");
+            let extended = format!("{own} ;\n{tail}");
+            // ★ A write that lands today must still land with the switch on (rework 6 point
+            // 2). `MAINTAINED_ITEMS` counts items, not size: a writer's own operations may be
+            // large (a conditioned close with `if_digest` and a waiter, an `about` Sink with many
+            // targets), and the maintenance may then push the whole update past the store's
+            // text bound (`MAX_SPARQL_BYTES`, checked here before sending) or its algebra bound
+            // (`MAX_ALGEBRA_NODES`, which only the store counts: its counter needs a parsed
+            // `spargebra::Update`, and `spargebra` is not a dependency of this crate outside
+            // tests). Either way the writer's own update is sent again with the marker's clear
+            // in place of the maintenance: the store refuses on those bounds BEFORE it executes
+            // anything, so nothing was written the first time. Any other error is the write's
+            // own and is returned as it is.
+            if extended.len() > ikigai_store::limits::MAX_SPARQL_BYTES {
+                return send_update(inv, graph, &cleared).await;
+            }
+            return match send_update(inv, graph, &extended).await {
+                Err(e) if over_a_bound(&e) => send_update(inv, graph, &cleared).await,
+                other => other,
+            };
         }
         None => update,
     };
     send_update(inv, graph, update).await
+}
+
+/// Whether the store refused an update for its size alone, before executing it: past its
+/// algebra bound (`ikigai_store::budget::MAX_ALGEBRA_NODES`) or its text bound
+/// (`ikigai_store::limits::MAX_SPARQL_BYTES`). Both refusals are `InvalidArgument` and name
+/// their bound's constant in the detail (ikigai-store 0.7, `budget::check_update` and
+/// `limits::check_text`).
+fn over_a_bound(e: &Error) -> bool {
+    matches!(e, Error::InvalidArgument { .. }) && {
+        let text = e.to_string();
+        text.contains("(MAX_ALGEBRA_NODES)") || text.contains("(MAX_SPARQL_BYTES)")
+    }
 }
 
 /// Apply an update that writes and removes only a request token's record: quads whose
