@@ -1,6 +1,15 @@
 # Changelog
 
-## Unreleased (0.28.0)
+## Unreleased (0.28.1)
+
+### Fixed
+
+- Version 0.28.0 refused item deletes from the command line because it sends an empty
+  `content` argument (ledger #5212). Version 0.28.1 accepts these deletes again.
+  Nonempty content and other undeclared arguments are still refused. Stored data is
+  unchanged and no migration is needed.
+
+## 0.28.0
 
 ### Added
 
