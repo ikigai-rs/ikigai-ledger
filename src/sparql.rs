@@ -429,10 +429,21 @@ async fn read_places(
     ids: &[String],
 ) -> Option<std::collections::HashMap<String, Vec<String>>> {
     let query = crate::order::place_query(graph, ledger, ids);
-    let bytes = query_in(inv, STORE_GRAPH_SELECT, graph, &query)
-        .await
-        .ok()?;
-    let rows = parse_results(&bytes).ok()?;
+    // The fallback stays (no place read, so the write clears the marker); say so once on
+    // stderr, naming the ledger, so an operator can see why the fast path went off.
+    let rows = match query_in(inv, STORE_GRAPH_SELECT, graph, &query).await {
+        Ok(bytes) => match parse_results(&bytes) {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("ikigai-ledger: ledger {ledger}: could not parse the ordered listing's place read ({e}); the write clears the order marker");
+                return None;
+            }
+        },
+        Err(e) => {
+            eprintln!("ikigai-ledger: ledger {ledger}: could not read the ordered listing's place ({e}); the write clears the order marker");
+            return None;
+        }
+    };
     let prefix = crate::order::item_subject(ledger, "");
     let mut out: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
     for row in rows {

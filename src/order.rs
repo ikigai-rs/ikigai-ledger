@@ -173,34 +173,54 @@ fn literal(text: &str) -> String {
 /// member string, and the `orderAt` literal that names both.
 struct Place {
     at: String,
-    leaf: String,
+    /// The leaf's set node prefix, `urn:iki:ledger:{ledger}:order:set:{set}:node:`.
+    base: String,
+    /// The leaf's 12 key digits.
+    digits: String,
     rest: String,
 }
 
 impl Place {
-    fn parse(at: &str) -> Option<Place> {
+    /// An `orderAt` value this crate wrote for `ledger`: a leaf of one of its sets (its
+    /// `order:set:` prefix, then exactly [`LEAF`] ASCII digits), a space, the member string.
+    /// The prefix is matched whole, so a ledger whose name holds `:node:` (a ledger named
+    /// `node`, say) parses like any other; anything else is `None`.
+    fn parse(ledger: &str, at: &str) -> Option<Place> {
         let (leaf, rest) = at.split_once(' ')?;
-        let (_, prefix) = leaf.split_once(":node:")?;
-        if prefix.len() != LEAF || !prefix.is_ascii() || leaf.contains(['<', '>', '"', ' ']) {
+        let base = [
+            Set::AllModified,
+            Set::OpenModified,
+            Set::AllCreated,
+            Set::OpenCreated,
+        ]
+        .into_iter()
+        .map(|set| node(ledger, set, ""))
+        .find(|base| leaf.starts_with(base.as_str()))?;
+        let digits = &leaf[base.len()..];
+        if digits.len() != LEAF || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         Some(Place {
             at: at.to_string(),
-            leaf: leaf.to_string(),
+            base,
+            digits: digits.to_string(),
             rest: rest.to_string(),
         })
     }
 
+    fn leaf(&self) -> String {
+        format!("{}{}", self.base, self.digits)
+    }
+
     /// The trie edges on this entry's path, deepest first: (parent node, segment, child node).
     fn edges(&self) -> Vec<(String, String, String)> {
-        let (base, prefix) = self.leaf.split_once(":node:").expect("parsed");
         let mut out = Vec::new();
         for level in (1..CUTS.len()).rev() {
             let (from, to) = (CUTS[level - 1], CUTS[level]);
             out.push((
-                format!("{base}:node:{}", &prefix[..from]),
-                prefix[from..to].to_string(),
-                format!("{base}:node:{}", &prefix[..to]),
+                format!("{}{}", self.base, &self.digits[..from]),
+                self.digits[from..to].to_string(),
+                format!("{}{}", self.base, &self.digits[..to]),
             ));
         }
         out
@@ -241,7 +261,7 @@ pub fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> Strin
     let item = format!("urn:iki:ledger:{ledger}:item:{id}");
     let subject = item_subject(ledger, id);
     let g = |body: &str| format!("GRAPH <{graph}> {{ {body} }}");
-    let places: Option<Vec<Place>> = old.iter().map(|at| Place::parse(at)).collect();
+    let places: Option<Vec<Place>> = old.iter().map(|at| Place::parse(ledger, at)).collect();
     let mut ops = Vec::new();
     let flag = "<SUBJECT> <GUARD> true";
     // 0. The guard: exactly the place read, no more and no less. An entry this crate did not
@@ -269,7 +289,7 @@ pub fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> Strin
             // 1. The old members.
             let members: String = places
                 .iter()
-                .map(|p| format!("<{}> <MEMBER> {} . ", p.leaf, literal(&p.rest)))
+                .map(|p| format!("<{}> <MEMBER> {} . ", p.leaf(), literal(&p.rest)))
                 .collect();
             ops.push(format!(
                 "DELETE {{ {} }} WHERE {{ {} }}",
@@ -584,6 +604,42 @@ pub fn key_iri(key: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+
+    /// Rework 5, point 3b: a ledger named `node` holds `:node:` twice in its node IRIs; the
+    /// place still parses, its edges are its own, and a foreign or malformed leaf does not.
+    #[test]
+    fn a_ledger_named_node_parses_its_places() {
+        let leaf = node("node", Set::OpenModified, "202609150000");
+        let place = Place::parse("node", &format!("{leaf} 123|x")).expect("parses");
+        assert_eq!(place.leaf(), leaf);
+        let edges = place.edges();
+        assert_eq!(
+            edges[0],
+            (
+                node("node", Set::OpenModified, "2026091500"),
+                "00".to_string(),
+                leaf.clone()
+            )
+        );
+        assert_eq!(edges[4].0, node("node", Set::OpenModified, ""));
+        assert_eq!(edges[4].1, "2026");
+        // Another ledger's leaf, a short or non-digit key, or no member: refused.
+        assert!(Place::parse("default", &format!("{leaf} 123|x")).is_none());
+        let short = node("node", Set::OpenModified, "20260915000");
+        assert!(Place::parse("node", &format!("{short} 1|x")).is_none());
+        let letters = node("node", Set::OpenModified, "2026091500ab");
+        assert!(Place::parse("node", &format!("{letters} 1|x")).is_none());
+        assert!(Place::parse("node", &leaf).is_none());
+        // And the maintenance names the old member as a constant, so the ledger is maintained.
+        let ops = maintenance(
+            "urn:iki:ledger:graph:node",
+            "node",
+            "a",
+            &[format!("{leaf} 123|x")],
+        );
+        assert!(ops.contains(&format!("<{leaf}> <{MEMBER}> \"123|x\"")));
+    }
+
     use super::*;
 
     #[test]

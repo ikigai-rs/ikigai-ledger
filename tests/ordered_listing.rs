@@ -1076,3 +1076,55 @@ fn a_place_changed_between_the_read_and_the_write_clears_the_marker() {
         );
     }
 }
+
+/// A clock that advances one millisecond per reading, from a minute boundary: many items land
+/// in one minute leaf.
+struct MilliClock(std::sync::atomic::AtomicU64);
+
+impl ikigai_core::Clock for MilliClock {
+    fn now(&self) -> ikigai_core::Time {
+        ikigai_core::Time::from_millis(self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// Rework 5, point 3a, pinned as it stands: the prune of step 2 tests whether an old minute
+/// leaf still holds any member (`FILTER NOT EXISTS { <leaf> <orderMember> ?anyMember }`), and
+/// the store's scoped door copies every quad agreeing with `<leaf> <orderMember>`, so a write
+/// still copies every member of the item's old leaves. 60 items created in one minute hold
+/// 120 members in each created leaf; a comment on one of them is refused under a copy bound of
+/// 200. The remedy is a choice for the hub (PR 185, `## Choices for the hub`): this test
+/// records the defect until it is chosen, and flips when it is fixed.
+#[test]
+fn a_full_minute_leaf_is_still_copied_whole_by_a_write() {
+    const BOUND: usize = 200;
+    let space = Fallback::new(vec![
+        Arc::new(ikigai_store::space(
+            DurableStore::in_memory()
+                .unwrap()
+                .with_max_scoped_copy_quads(BOUND),
+        )) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space_with(
+            SpaceConfig::default().ordered_listing(true),
+        )) as Arc<dyn Space>,
+    ]);
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(MilliClock(std::sync::atomic::AtomicU64::new(
+                1_789_430_400_000,
+            ))));
+    for i in 1..=60 {
+        append(&kernel, &format!("Item {i}\n\nbody"), &[]);
+    }
+    assert!(backfill(&kernel));
+    let refused = try_verb(
+        &kernel,
+        Verb::Sink,
+        "urn:iki:ledger:comment",
+        &[("item", "30"), ("content", "c"), ("author", "a")],
+    );
+    let message = format!("{refused:?}");
+    assert!(
+        refused.is_err() && message.contains("copy"),
+        "{message}: the write no longer copies the whole leaf: flip this test and close point 3a"
+    );
+}
