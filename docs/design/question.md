@@ -97,7 +97,7 @@ it first runs `git fetch` and tells the agent how long the wait was.
 A lease is "work in flight" (`src/claim.rs`). While a person is deciding, nothing is in flight,
 and an expired lease must not make a question look like a stalled claim.
 
-What already holds: `next` checks `awaiting` before the lease (`src/select.rs:618`). The stalled
+What already holds: `next` checks `awaiting` before the lease (`src/select.rs:619`). The stalled
 view and the lapse sweep skip any awaiting item (`src/endpoints/lapse.rs:107`), and so does the
 doctor's `abandoned` check. Only the doctor's `lease-expired` check
 (`src/doctor/lease_expired.rq`) still reports it.
