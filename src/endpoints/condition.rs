@@ -2969,7 +2969,7 @@ impl StuckItem<'_> {
         let requirement = self
             .binding
             .get("requirementLabel")
-            .map_or_else(|| self.first.requirement.as_str(), |b| &b.value);
+            .map_or(self.first.requirement.as_str(), |b| &b.value);
         match self.first.why.as_str() {
             "too few parties" => format!("Requirement \"{requirement}\" has too few parties."),
             "closed, not done" => format!("{who} is closed, but not done."),
