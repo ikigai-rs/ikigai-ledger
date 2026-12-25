@@ -7,7 +7,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}   # never cancel main
 jobs:
   ci:
-    uses: ikigai-rs/.github/.github/workflows/rust.yml@main
+    uses: ikigai-rs/.github/.github/workflows/rust.yml@oxsdatatypes-wasm
     with:
       # The lib has wasm-only code since 0.6.1: the id nonce draws from `getrandom` on
       # wasm32-unknown-unknown, because `std`'s `RandomState` is seeded identically in
