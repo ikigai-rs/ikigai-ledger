@@ -704,6 +704,10 @@ ledger:awaiting a rdf:Property ;
     rdfs:label "dispatcher" ;
     rdfs:comment "The value of ledger:awaiting for an item handed back to whoever dispatched it, to check the evidence and close it, or reject it." .
 
+<urn:iki:ledger:awaiting:person>
+    rdfs:label "person" ;
+    rdfs:comment "The value of ledger:awaiting for an item whose holder asked a question (comment asks=true epoch=) and waits, still holding its claim and epoch, for a person to answer it. Written in the same update as the question. An ordinary comment, even a dispatcher's, leaves it standing; a hand-back, release, takeover, close or reopen ends it (since 0.29.0)." .
+
 ledger:awaitingAt a rdf:Property ;
     rdfs:domain ledger:Item ;
     rdfs:range xsd:dateTime ;
@@ -779,6 +783,29 @@ ledger:handBack a rdf:Property ;
     rdfs:range xsd:boolean ;
     rdfs:label "hand-back" ;
     rdfs:comment "True on a hand-back comment (comment handback=true), written in the same update, whether or not anybody held the item. A hand-back written before this term has none; one with a ledger:handedBackBy is a hand-back all the same." .
+
+ledger:question a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "question" ;
+    rdfs:comment "True on a question comment (comment asks=true epoch=), written by the ledger in the same update that sets ledger:awaiting to <urn:iki:ledger:awaiting:person>, never taken from the caller's text (since 0.29.0)." .
+
+ledger:questionEpoch a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:range xsd:integer ;
+    rdfs:label "question epoch" ;
+    rdfs:comment "On a question: the claim epoch it was asked at, read from the claim in the update that writes it. A claim may ask a limited number of questions per epoch (2 unless the host changes it)." .
+
+ledger:questionHolder a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:range xsd:string ;
+    rdfs:label "question holder" ;
+    rdfs:comment "On a question: the holder label of the claim that asked it, read from the claim in the update that writes it." .
+
+ledger:questionChoice a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:label "question choice" ;
+    rdfs:comment "Reserved: an ordered list of short answers a person may pick from. Not written by this version." .
 
 ledger:rejects a rdf:Property ;
     rdfs:domain ledger:Comment ;

@@ -38,6 +38,10 @@ pub mod iri {
     /// the evidence and close it. An IRI rather than a boolean so a later "awaiting whom" is
     /// additive (ledger #1199).
     pub const AWAITING_DISPATCHER: &str = "urn:iki:ledger:awaiting:dispatcher";
+    /// `urn:iki:ledger:awaiting:person` — the item's holder asked a question
+    /// (`comment asks=true`) and waits, still holding its claim, for a person to answer it
+    /// (ledger #5261).
+    pub const AWAITING_PERSON: &str = "urn:iki:ledger:awaiting:person";
 }
 
 /// External terms, reused rather than reinvented.
@@ -155,6 +159,14 @@ term! {
     HANDED_BACK_BY => "handedBackBy";
     /// `ledger:handBack` — marks a comment as a hand-back (ledger #3071).
     HAND_BACK => "handBack";
+    /// `ledger:question` — marks a comment as a question its holder asked (ledger #5261).
+    QUESTION => "question";
+    /// `ledger:questionEpoch` — on a question, the claim epoch it was asked at.
+    QUESTION_EPOCH => "questionEpoch";
+    /// `ledger:questionHolder` — on a question, the holder label of the claim that asked it.
+    QUESTION_HOLDER => "questionHolder";
+    /// `ledger:questionChoice` — reserved for a question's choices; not written yet.
+    QUESTION_CHOICE => "questionChoice";
     /// `ledger:rejects` — on a comment that answered a hand-back, the hand-back (ledger #3071).
     REJECTS => "rejects";
     /// `ledger:noteTo` — on a dispatch note, the claim's principal, or its holder label.

@@ -252,19 +252,28 @@ pub struct Comment {
     /// other comment. Added for ledger #3071.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejects: Vec<String>,
-    /// `note` for a dispatch note, `decision` for a decision, or `comment`.
+    /// `note` for a dispatch note, `decision` for a decision, `question` for a question its
+    /// holder asked (since 0.29.0, ledger #5261), or `comment`.
     #[serde(default = "comment_kind")]
     pub kind: String,
     /// Who a dispatch note is for: the holder label and, when the claim had one, its
     /// principal. Missing on any other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<NoteTo>,
-    /// The claim epoch a dispatch note was sent at. Missing on any other comment.
+    /// The claim epoch a dispatch note was sent at, or a question asked at. Missing on any
+    /// other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
     /// The grant a dispatch note was admitted under. Missing on any other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
+    /// The holder label of the claim that asked a question. Missing on any other comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// Where a question stands: `waiting`, `answered` or `withdrawn`. Missing on any other
+    /// comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
     /// The actor the filer claims made the decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
@@ -1308,6 +1317,8 @@ pub(crate) fn comment(comment: &model::Comment) -> Comment {
         rejects: comment.rejects.clone(),
         kind: if comment.note.is_some() {
             "note"
+        } else if comment.question.is_some() {
+            "question"
         } else if facts.is_some() {
             "decision"
         } else {
@@ -1318,8 +1329,17 @@ pub(crate) fn comment(comment: &model::Comment) -> Comment {
             holder: note.holder.clone(),
             principal: note.principal.clone(),
         }),
-        epoch: comment.note.as_ref().map(|note| note.epoch),
+        epoch: comment
+            .note
+            .as_ref()
+            .map(|note| note.epoch)
+            .or(comment.question.as_ref().map(|question| question.epoch)),
         grant: comment.note.as_ref().map(|note| note.grant.clone()),
+        holder: comment.question.as_ref().and_then(|q| q.holder.clone()),
+        state: comment
+            .question
+            .as_ref()
+            .map(|q| q.state.as_str().to_string()),
         decided_by_status: decided_by.as_ref().map(|_| "claimed".to_string()),
         decided_at_status: decided_at.as_ref().map(|_| "claimed".to_string()),
         decided_by,

@@ -786,6 +786,9 @@ impl Item {
 /// [`AWAITING_DISPATCHER`](crate::vocabulary::iri::AWAITING_DISPATCHER), the value as stored
 /// for anything else (an out-of-band write).
 pub fn awaiting_name(value: &str) -> &str {
+    if value == v::iri::AWAITING_PERSON {
+        return "person";
+    }
     if value == v::iri::AWAITING_DISPATCHER {
         "dispatcher"
     } else {
@@ -819,6 +822,8 @@ pub struct Comment {
     /// What makes it a dispatch note, when it is one (ledger #3718): who it is for and at
     /// which claim epoch, and the grant that admitted it, as the write recorded them.
     pub note: Option<Note>,
+    /// What makes it a question, when it is one (ledger #5261).
+    pub question: Option<Question>,
     /// The claimed decision facts, when the comment has the explicit decision type.
     pub decision: Option<Decision>,
     /// The dispatch notes this comment acknowledges (`ledger:acks`, ledger #3718), sorted.
@@ -922,13 +927,95 @@ impl Note {
 pub(crate) fn note_optional(var: &str) -> String {
     format!(
         "OPTIONAL {{ {var} <{epoch}> ?noteEpoch ; <{holder}> ?noteHolder ; <{to}> ?noteTo ; \
-         <{grant}> ?noteGrant }}\nOPTIONAL {{ {var} <{acks}> ?acks }}",
+         <{grant}> ?noteGrant }}\nOPTIONAL {{ {var} <{acks}> ?acks }}\n{question}",
+        question = question_optional(var),
         epoch = v::NOTE_EPOCH,
         holder = v::NOTE_HOLDER,
         to = v::NOTE_TO,
         grant = v::NOTE_GRANT,
         acks = v::ACKS,
     )
+}
+
+/// The OPTIONAL that reads a comment's question facts (ledger #5261) over `var`, and whether
+/// the question still waits: its item awaits a person under the claim epoch it was asked at.
+pub(crate) fn question_optional(var: &str) -> String {
+    format!(
+        "OPTIONAL {{ {var} <{question}> true ; <{epoch}> ?questionEpoch ; <{on}> ?questionItem . \
+         OPTIONAL {{ {var} <{holder}> ?questionHolder }} \
+         OPTIONAL {{ ?questionItem <{awaiting}> <{person}> ; <{claim_epoch}> ?questionEpoch . \
+         BIND(true AS ?questionWaiting) }} }}",
+        question = v::QUESTION,
+        epoch = v::QUESTION_EPOCH,
+        on = v::ON_ITEM,
+        holder = v::QUESTION_HOLDER,
+        awaiting = v::AWAITING,
+        person = v::iri::AWAITING_PERSON,
+        claim_epoch = v::CLAIM_EPOCH,
+    )
+}
+
+/// The question facts in a row [`question_optional`] read, when the comment is a question.
+pub(crate) fn question_of(row: &sparql::Row) -> Option<Question> {
+    Some(Question {
+        epoch: row.get("questionEpoch")?.value.parse().ok()?,
+        holder: row.get("questionHolder").map(|b| b.value.clone()),
+        state: if row.contains_key("questionWaiting") {
+            QuestionState::Waiting
+        } else {
+            QuestionState::Withdrawn
+        },
+    })
+}
+
+/// What makes a comment a question (ledger #5261): the claim that asked it, as the write
+/// recorded it, and whether it still waits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Question {
+    /// The claim epoch it was asked at.
+    pub epoch: u64,
+    /// The holder label of the claim that asked it.
+    pub holder: Option<String>,
+    /// Whether it still waits.
+    pub state: QuestionState,
+}
+
+/// Where a question stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuestionState {
+    /// Its item awaits a person under the epoch it was asked at.
+    Waiting,
+    /// Answered by a note (written from the next step on).
+    Answered,
+    /// Ended without an answer: a hand-back, release, takeover, close or reopen.
+    Withdrawn,
+}
+
+impl QuestionState {
+    /// The JSON word: `waiting`, `answered` or `withdrawn`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Answered => "answered",
+            Self::Withdrawn => "withdrawn",
+        }
+    }
+}
+
+impl Question {
+    /// `question from worker-1 at epoch 3, waiting for an answer`.
+    pub fn line(&self) -> String {
+        let state = match self.state {
+            QuestionState::Waiting => "waiting for an answer",
+            QuestionState::Answered => "answered",
+            QuestionState::Withdrawn => "withdrawn, no longer waiting for an answer",
+        };
+        format!(
+            "question from {} at epoch {}, {state}",
+            self.holder.as_deref().unwrap_or("the holder"),
+            self.epoch
+        )
+    }
 }
 
 /// The dispatch-note facts in a row [`note_optional`] read, when the comment is a note.
@@ -978,6 +1065,12 @@ impl Comment {
             .as_ref()
             .map(|note| format!("    {}\n", note.line()))
             .unwrap_or_default();
+        let question = self
+            .question
+            .as_ref()
+            .map(|question| format!("    {}\n", question.line()))
+            .unwrap_or_default();
+        let note = format!("{note}{question}");
         let acks: String = self
             .acks
             .iter()
@@ -1055,6 +1148,16 @@ impl Comment {
             );
             if let Ok(grant) = NamedNode::new(&note.grant) {
                 push(v::NOTE_GRANT, grant.into());
+            }
+        }
+        if let Some(question) = &self.question {
+            push(v::QUESTION, typed("true", v::ext::XSD_BOOLEAN));
+            push(
+                v::QUESTION_EPOCH,
+                typed(&question.epoch.to_string(), v::ext::XSD_INTEGER),
+            );
+            if let Some(holder) = &question.holder {
+                push(v::QUESTION_HOLDER, plain(holder));
             }
         }
         if let Some(facts) = &self.decision {
@@ -3071,12 +3174,13 @@ pub async fn find_comment_by_key(
     key: &str,
 ) -> Result<Option<Comment>> {
     let query = format!(
-        "SELECT ?c ?item ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?noteEpoch ?noteHolder ?noteTo ?noteGrant {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?c LIMIT 1",
+        "SELECT ?c ?item ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?questionEpoch ?questionHolder ?questionWaiting {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?c LIMIT 1",
         client.in_graph(&format!(
             "?c <{key_p}> {key} ; <{type_}> <{class}> ; <{on}> ?item ; <{body}> ?body ; \
              <{created}> ?created .\nOPTIONAL {{ ?c <{author}> ?author }}\n{provenance}\n\
              OPTIONAL {{ ?c <{note_epoch}> ?noteEpoch ; <{note_holder}> ?noteHolder ; \
-             <{note_to}> ?noteTo ; <{note_grant}> ?noteGrant }}\n{decision}",
+             <{note_to}> ?noteTo ; <{note_grant}> ?noteGrant }}\n{question}\n{decision}",
+            question = question_optional("?c"),
             decision = decision_optional("?c"),
             note_epoch = v::NOTE_EPOCH,
             note_holder = v::NOTE_HOLDER,
@@ -3106,6 +3210,7 @@ pub async fn find_comment_by_key(
             created_claimed: row.contains_key("createdSource"),
             rejects: Vec::new(),
             note: note_of(row),
+            question: question_of(row),
             decision: decision_of(row),
             acks: Vec::new(),
             revision: revision_of(row),
@@ -3203,7 +3308,7 @@ pub async fn load_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
             client.in_graph(&format!(
                 "VALUES ?item {{ {values} }}\n\
                  ?comment <{on_item}> ?item ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
@@ -3250,6 +3355,7 @@ fn comment_on_item(row: &sparql::Row) -> Option<Comment> {
             .into_iter()
             .collect(),
         note: note_of(row),
+        question: question_of(row),
         decision: decision_of(row),
         acks: acks_of(row),
         revision: revision_of(row),
@@ -3282,7 +3388,7 @@ pub async fn load_last_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?count {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?count {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
             client.in_graph(&format!(
                 "{{ SELECT ?item ?count ?top (MAX(STR(?atLatest)) AS ?latest) WHERE {{\n\
                  {{ SELECT ?item (MAX(?stamp) AS ?created) (MAX(?revision) AS ?top) \
@@ -3503,7 +3609,7 @@ pub async fn find_tombstone(
 /// `load_comments_for` breaks the tie the same way.
 pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<Comment>> {
     let query = format!(
-        "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
+        "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
         client.in_graph(&format!(
             "?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
              OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\
@@ -3538,6 +3644,7 @@ pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<V
                 .into_iter()
                 .collect(),
             note: note_of(row),
+            question: question_of(row),
             decision: decision_of(row),
             acks: acks_of(row),
             revision: revision_of(row),

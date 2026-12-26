@@ -2,6 +2,29 @@
 
 ## Unreleased (0.28.1)
 
+### Added
+
+- An agent can ask a person a question and keep its claim (ledger #5261, step 1 of
+  `docs/design/question.md`). `comment asks=true epoch=<n>` writes the question comment
+  (`ledger:question`, `ledger:questionEpoch`, `ledger:questionHolder`) and sets
+  `ledger:awaiting <urn:iki:ledger:awaiting:person>` in one update. The claim, its epoch and
+  its lease do not change. Only the holder at the current epoch may ask, never on a closed or
+  handed-back item, and at most 2 times per claim epoch, counted in the update's own `WHERE`
+  (`SpaceConfig::questions_per_epoch` changes the number). JSON `item.awaiting` gains
+  `"person"`; a comment gains `"kind": "question"` with `epoch`, `holder` and `state`
+  (`waiting`, `answered`, `withdrawn`). `ledger:questionChoice` is reserved and not written.
+  Answering (`note answers=`) is the next step.
+- **Upgrade every host that serves the ledger before any worker asks.** A host at 0.28.1 or
+  older that reads a question shows the raw IRI, reports the item in `next` as handed back,
+  and clears the question on any dispatcher comment. Redeploy the vocabulary at
+  `/ns/ledger`.
+
+### Changed
+
+- A dispatcher's ordinary comment, and `rejects=true`, still clear a hand-back but leave a
+  question waiting; the answer says the question is still waiting and how to answer it. A
+  hand-back, release, takeover, close or reopen ends a waiting question.
+
 ### Fixed
 
 - Version 0.28.0 refused item deletes from the command line because it sends an empty
