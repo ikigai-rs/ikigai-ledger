@@ -450,7 +450,19 @@ pub struct SpaceConfig {
     resend_window: std::time::Duration,
     evidence_kinds: Vec<crate::condition::EvidenceKind>,
     condition_query_bytes: usize,
+    questions_per_epoch: u64,
 }
+
+/// What a comment that leaves a question waiting says about it (ledger #5261): true of this
+/// version, which cannot record an answer yet.
+const QUESTION_STILL_WAITING: &str = "the question is still waiting: a comment does not answer \
+                                      it, and a release, close or hand-back ends it";
+/// [`QUESTION_STILL_WAITING`] as the plain answer's suffix.
+const QUESTION_STILL_WAITING_PLAIN: &str = "; the question is still waiting: a comment does not \
+                                            answer it, and a release, close or hand-back ends it";
+
+/// How many questions a claim may ask at one epoch by default (ledger #5261).
+pub const DEFAULT_QUESTIONS_PER_EPOCH: u64 = 2;
 
 impl Default for SpaceConfig {
     fn default() -> Self {
@@ -464,6 +476,7 @@ impl Default for SpaceConfig {
             resend_window: replay::DEFAULT_WINDOW,
             evidence_kinds: Vec::new(),
             condition_query_bytes: crate::condition::DEFAULT_QUERY_BYTES,
+            questions_per_epoch: DEFAULT_QUESTIONS_PER_EPOCH,
         }
     }
 }
@@ -500,6 +513,14 @@ impl SpaceConfig {
     /// the host also raises the store's query budget.
     pub fn condition_query_bytes(mut self, bytes: usize) -> Self {
         self.condition_query_bytes = bytes.min(crate::condition::MOST_QUERY_BYTES);
+        self
+    }
+
+    /// The most questions (`comment asks=true`) a claim may ask at one epoch (ledger #5261):
+    /// [`DEFAULT_QUESTIONS_PER_EPOCH`] (2) by default. Counted inside the asking write, so two
+    /// asks racing cannot both pass it. 0 turns asking off.
+    pub fn questions_per_epoch(mut self, most: u64) -> Self {
+        self.questions_per_epoch = most;
         self
     }
 
@@ -805,6 +826,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
                 shapes: Arc::clone(&shapes),
                 decision: false,
                 tokens: tokens.clone(),
+                questions: config.questions_per_epoch,
             },
         )
         .bind(
@@ -814,6 +836,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
                 shapes: Arc::clone(&shapes),
                 decision: true,
                 tokens: tokens.clone(),
+                questions: config.questions_per_epoch,
             },
         )
         .bind(
@@ -1603,8 +1626,17 @@ enum Handback {
     /// `handback=true`: the item now awaits its dispatcher.
     Set,
     /// `rejects=true`, or any comment from a caller holding the close grant: the item no
-    /// longer awaits anyone.
+    /// longer awaits its dispatcher. A question waiting on a person is left standing
+    /// (ledger #5261): only an answer, a hand-back, release, takeover, close or reopen ends it.
     Clear,
+    /// `asks=true` (ledger #5261): the comment is a question from the holder at `epoch`, and
+    /// the item now awaits a person. The claim and its epoch do not change.
+    Ask {
+        /// The claim epoch the question is asked at.
+        epoch: u64,
+        /// The most questions a claim may ask at one epoch.
+        most: u64,
+    },
 }
 
 /// Whether this caller is the ledger's DISPATCHER: holds `close:{ledger}` or
@@ -1644,8 +1676,23 @@ fn handback_update(
         v::AWAITING_AT
     ));
     let stamp = format!("<{item}> <{}> {}", v::AWAITING_AT, datetime(now));
+    // ★ A question really waiting on a person is not the dispatcher's to clear with a remark
+    // (ledger #5261). A wait with no such question (one an older host left after a release or
+    // a takeover) is cleared as before.
+    let not_a_question = client.in_graph(&format!(
+        "FILTER NOT EXISTS {{ {} }}",
+        model::question_waiting("?waitingQuestion", &format!("<{item}>"))
+    ));
     match handback {
         Handback::Unchanged => String::new(),
+        Handback::Ask { .. } => format!(
+            "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {guard} }}",
+            client.in_graph(&format!(
+                "<{item}> <{}> <{}> . {stamp}",
+                v::AWAITING,
+                v::iri::AWAITING_PERSON
+            )),
+        ),
         Handback::Set => format!(
             "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {guard} }}",
             client.in_graph(&format!(
@@ -1656,7 +1703,7 @@ fn handback_update(
         ),
         Handback::Clear => batch(&[
             format!(
-                "INSERT {{ {} }} WHERE {{ {} {guard} }}",
+                "INSERT {{ {} }} WHERE {{ {} {not_a_question} {guard} }}",
                 client.in_graph(&format!("<{comment}> <{}> ?handback", v::REJECTS)),
                 client.in_graph(&format!(
                     "<{item}> <{awaiting}> ?awaiting . ?handback <{on}> <{item}> . \
@@ -1670,7 +1717,7 @@ fn handback_update(
                 )),
             ),
             format!(
-                "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {guard} }}",
+                "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {not_a_question} {guard} }}",
                 client.in_graph(&stamp),
             ),
         ]),
@@ -1809,10 +1856,39 @@ async fn write_keyed_comment(
     // ★ A hand-back lands only on an OPEN item (ledger #1418): the endpoint refuses a closed
     // one before writing, and this clause holds against a close that lands between that read
     // and this write, so the comment and its `awaiting` are both written or neither is.
-    let open = if handback == Handback::Set {
-        client.in_graph(&format!("<{item}> <{}> <{}>", v::STATUS, v::OPEN))
-    } else {
-        String::new()
+    let open = match handback {
+        Handback::Set => client.in_graph(&format!("<{item}> <{}> <{}>", v::STATUS, v::OPEN)),
+        // ★ A question (ledger #5261) lands only on an open item that is not handed back,
+        // and only while the claim has asked fewer than `most` at this epoch: counted HERE,
+        // in the update's own WHERE, so two asks racing cannot both pass the limit. The
+        // fence (the holder at `epoch`) and the asker's principal are clauses beside it.
+        Handback::Ask { epoch, most } => {
+            triples.push_str(&format!(
+                "\n<{comment}> <{}> true ; <{}> {epoch} ; <{}> ?fenceHolder .",
+                v::QUESTION,
+                v::QUESTION_EPOCH,
+                v::QUESTION_HOLDER
+            ));
+            format!(
+                "{} {}",
+                client.in_graph(&format!(
+                    "<{item}> <{status}> <{open}> \
+                     FILTER NOT EXISTS {{ <{item}> <{awaiting}> <{dispatcher}> }} \
+                     {{ SELECT (COUNT(?asked) AS ?questionsAsked) WHERE {{ \
+                     ?asked <{question}> true ; <{on}> <{item}> ; <{qepoch}> {epoch} }} }} \
+                     FILTER(?questionsAsked < {most})",
+                    status = v::STATUS,
+                    open = v::OPEN,
+                    awaiting = v::AWAITING,
+                    dispatcher = v::iri::AWAITING_DISPATCHER,
+                    question = v::QUESTION,
+                    on = v::ON_ITEM,
+                    qepoch = v::QUESTION_EPOCH,
+                )),
+                client.in_graph(&extra.acker.clause(item)?)
+            )
+        }
+        _ => String::new(),
     };
     let free = match key {
         Some(key) => {
@@ -1906,6 +1982,7 @@ fn written(iri: &str, item: &str, text: &str, who: &Attribution, now: u64) -> mo
         created: who.created_or(now),
         rejects: Vec::new(),
         note: None,
+        question: None,
         decision: None,
         acks: Vec::new(),
         // The store allocates it in the write, after this answer is rendered.
@@ -5207,6 +5284,8 @@ struct CommentEndpoint {
     decision: bool,
     /// The request tokens' window and in-flight set (ledger #4059).
     tokens: replay::Tokens,
+    /// The most questions a claim may ask at one epoch (ledger #5261).
+    questions: u64,
 }
 
 #[async_trait]
@@ -5270,8 +5349,26 @@ impl CommentEndpoint {
                     .to_string(),
             });
         }
+        let asks = !self.decision && parse_flag(inv, "asks")?;
+        if asks && (handback || rejects) {
+            return Err(Error::InvalidArgument {
+                name: "asks".to_string(),
+                detail: "`asks=true` asks a person a question and keeps the claim working; \
+                         `handback=true` and `rejects=true` end or answer a hand-back. A \
+                         comment is one or the other"
+                    .to_string(),
+            });
+        }
         let key = inv.optional_str("key")?.map(model::parse_key).transpose()?;
         let epoch = parse_epoch(inv)?;
+        if asks && epoch.is_none() {
+            return Err(Error::InvalidArgument {
+                name: "epoch".to_string(),
+                detail: "a question is asked by the claim's holder at its epoch: send \
+                         `epoch=<n>` with `asks=true`, and nothing was written"
+                    .to_string(),
+            });
+        }
         let acks = if self.decision {
             Vec::new()
         } else {
@@ -5334,6 +5431,10 @@ impl CommentEndpoint {
         }
         // A fenced comment or hand-back (ledger #3205) lands only under the claim it names.
         check_fence(&item, epoch)?;
+        // ★ A question (ledger #5261) is the holder's, on a working claim, within the limit.
+        if let (true, Some(epoch)) = (asks, epoch) {
+            check_ask(inv, client, &item, epoch, self.questions).await?;
+        }
         // The configured write shapes (ledger #3724), on the would-be comment.
         let kinds: &[crate::shapes::WriteKind] = if handback {
             &[
@@ -5376,7 +5477,12 @@ impl CommentEndpoint {
         // ★ The dispatcher (the close grant) speaking on a handed-back item is the answer to
         // it, whatever the words: any comment of theirs clears it. A worker clears it only by
         // saying so (`rejects=true`); its ordinary comment leaves the hand-back standing.
-        let change = if handback {
+        let change = if let (true, Some(epoch)) = (asks, epoch) {
+            Handback::Ask {
+                epoch,
+                most: self.questions,
+            }
+        } else if handback {
             Handback::Set
         } else if rejects || is_dispatcher(inv, client.ledger()) {
             Handback::Clear
@@ -5388,6 +5494,20 @@ impl CommentEndpoint {
         // hand-backs a clearing comment rejected are known after it, and only the store can say
         // them; the record is settled with them once they are read.
         let comment = client.ledger().comment(&mint_id(now)?);
+        // What a clearing comment ends: a hand-back, never a question really waiting on a
+        // person. A wait on a person with no such question (an older host's leftover) clears.
+        let question_waits = change == Handback::Clear
+            && item.awaiting.as_deref() == Some(v::iri::AWAITING_PERSON)
+            && client
+                .ask(&format!(
+                    "ASK {{ {} }}",
+                    client.in_graph(&model::question_waiting(
+                        "?waitingQuestion",
+                        &format!("<{}>", item.iri)
+                    ))
+                ))
+                .await?;
+        let clears = item.awaiting.is_some() && !question_waits;
         let render = |comment: &str, rejects: Vec<String>| -> Result<Representation> {
             if want == JSON {
                 let ledger = client.ledger();
@@ -5402,11 +5522,22 @@ impl CommentEndpoint {
                     decided_at: Some(input.time.clone()),
                 });
                 said.rejects = rejects;
+                if let Handback::Ask { epoch, .. } = change {
+                    said.question = Some(model::Question {
+                        epoch,
+                        holder: item.claimed_by.clone(),
+                        state: model::QuestionState::Waiting,
+                    });
+                }
                 answer.comment = Some(json::comment(&said));
                 answer.key = key.clone();
+                // ★ Missing on every other comment's answer (ledger #5261).
+                if question_waits {
+                    answer.question = Some(QUESTION_STILL_WAITING.to_string());
+                }
                 answer.handback = match change {
                     Handback::Set => Some("set".to_string()),
-                    Handback::Clear if item.awaiting.is_some() => Some("cleared".to_string()),
+                    Handback::Clear if clears => Some("cleared".to_string()),
                     _ => None,
                 };
                 return Ok(json_repr(json::render(&answer)?));
@@ -5415,11 +5546,17 @@ impl CommentEndpoint {
             // matching `commented on #N (<iri>)` still matches.
             let suffix = match change {
                 Handback::Set => " awaiting-dispatcher",
-                Handback::Clear if item.awaiting.is_some() => " cleared-awaiting",
+                Handback::Clear if clears => " cleared-awaiting",
+                // ★ The dispatcher's remark does not end a question (ledger #5261), and the
+                // answer says so, and how to answer it.
+                Handback::Clear if question_waits => QUESTION_STILL_WAITING_PLAIN,
+                Handback::Ask { .. } => " awaiting-person",
                 _ => "",
             };
             let action = if self.decision {
                 "recorded decision"
+            } else if asks {
+                "asked a question"
             } else {
                 "commented"
             };
@@ -5468,6 +5605,18 @@ impl CommentEndpoint {
                 // The claim changed principals under the same epoch: not the caller's to
                 // acknowledge.
                 note::check_acker(inv, &now, &acks)?;
+                // A question the update's guard refused: say which of its rules failed.
+                if let Handback::Ask { epoch, most } = change {
+                    if now.open {
+                        check_fence(&now, Some(epoch))?;
+                        check_ask(inv, client, &now, epoch, most).await?;
+                        return Err(Error::Conflict(format!(
+                            "{} changed while the question was being written, so nothing was \
+                             written; read the item and ask again if the claim is still working",
+                            now.short()
+                        )));
+                    }
+                }
                 if let Some(epoch) = epoch {
                     if now.open || change != Handback::Set {
                         return Err(fence_refusal(&now, epoch));
@@ -5496,7 +5645,7 @@ impl CommentEndpoint {
             }
         }
         // What it rejected is what the update found, so only the store can say.
-        let rejects = if want == JSON && change == Handback::Clear && item.awaiting.is_some() {
+        let rejects = if want == JSON && change == Handback::Clear && clears {
             model::load_rejects(client, &comment).await?
         } else {
             Vec::new()
@@ -5629,6 +5778,28 @@ impl CommentEndpoint {
                                  comment with `rejects=true`, or any comment from a caller \
                                  holding the close grant. The answer ends ` awaiting-dispatcher` \
                                  (`\"handback\": \"set\"` in JSON).",
+                            )
+                            .class(v::ext::XSD_BOOLEAN)
+                            .one_of(["true", "false"])
+                            .default_value("false")
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("asks")
+                            .summary(
+                                "`true` to ask a person a question with this comment, keeping \
+                                 the claim (since 0.28.2, ledger #5261). Needs `epoch=`: only \
+                                 the claim's holder at its current epoch asks. In one store \
+                                 update the comment is marked `ledger:question` with its epoch \
+                                 and holder, and the item `ledger:awaiting \
+                                 <urn:iki:ledger:awaiting:person>`; the claim, its epoch and \
+                                 its lease are left as they are. Refused (Conflict) on a closed \
+                                 or handed-back item and past the host's limit of questions \
+                                 per claim epoch (2 by default), counted inside the write. An \
+                                 ordinary comment, even a dispatcher's, leaves the question \
+                                 waiting; a hand-back, release, takeover, close or reopen ends \
+                                 it. The answer ends ` awaiting-person`. Not with \
+                                 `handback=true` or `rejects=true`.",
                             )
                             .class(v::ext::XSD_BOOLEAN)
                             .one_of(["true", "false"])
@@ -6625,7 +6796,25 @@ fn release_update(client: &StoreClient<'_, '_>, item: &str, guard: &str, now: u6
         .enumerate()
         .map(|(n, p)| format!("OPTIONAL {{ <{item}> <{p}> ?o{n} }}\n"))
         .collect();
-    format!(
+    // ★ A release ends a question its claim asked (ledger #5261): the answer is a note at
+    // the claim's epoch, and with no claim there is nothing to address. First, while the
+    // guard still finds the claim.
+    let question = format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> .",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON
+        )),
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> ; <{}> <{}> .\n{guard}",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON,
+            v::ext::TYPE,
+            v::ITEM_CLASS
+        )),
+    );
+    let release = format!(
         "DELETE {{ {} }}\nINSERT {{ {} }}\nWHERE {{ {} }}",
         client.in_graph(&delete),
         client.in_graph(&format!(
@@ -6638,7 +6827,8 @@ fn release_update(client: &StoreClient<'_, '_>, item: &str, guard: &str, now: u6
             v::ext::TYPE,
             v::ITEM_CLASS
         )),
-    )
+    );
+    batch(&[question, release])
 }
 
 /// Every field a claim writes on its item — what a release retracts, and what a close
@@ -7047,6 +7237,78 @@ fn epoch_arg(what: &str) -> ArgSpec {
         .optional()
 }
 
+/// Refuse a question (`comment asks=true`, ledger #5261) that its write would not land: on a
+/// closed or handed-back item, from a caller that is not the claim's holder, or past the
+/// limit of questions per claim epoch. The write's own guard holds the same rules against a
+/// change between this read and it.
+async fn check_ask(
+    inv: &Invocation<'_>,
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    epoch: u64,
+    most: u64,
+) -> Result<()> {
+    let short = item.short();
+    if !item.open {
+        return Err(closed_refusal(
+            item,
+            client.ledger(),
+            "a question asks a person about work that is still open; nothing was written",
+        ));
+    }
+    if item.awaiting.as_deref() == Some(v::iri::AWAITING_DISPATCHER) {
+        return Err(Error::Conflict(format!(
+            "{short} is handed back, awaiting the dispatcher; a question needs a claim that is \
+             still working, so nothing was written. Wait for the dispatcher to answer the \
+             hand-back, then ask if the claim is still working"
+        )));
+    }
+    if let Some(principal) = item.claim_principal.as_deref() {
+        if !inv.capability.acts_as(principal) {
+            return Err(Error::Denied(
+                format!(
+                    "{short} is held by {} as {principal}, and this capability does not act as \
+                     that principal: a question is asked by the claim's holder, so nothing was \
+                     written. Write an ordinary comment instead, or claim the item once it is \
+                     free and ask then",
+                    item.claimed_by.as_deref().unwrap_or("nobody"),
+                )
+                .into(),
+            ));
+        }
+    }
+    let asked = client
+        .select(&format!(
+            "SELECT (COUNT(?asked) AS ?n) WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "?asked <{}> true ; <{}> <{}> ; <{}> {epoch} .",
+                v::QUESTION,
+                v::ON_ITEM,
+                item.iri,
+                v::QUESTION_EPOCH
+            ))
+        ))
+        .await?
+        .first()
+        .and_then(|row| row.get("n"))
+        .and_then(|n| n.value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if most == 0 {
+        return Err(Error::Conflict(format!(
+            "this host does not take questions, so nothing was written on {short}; hand the \
+             item back instead"
+        )));
+    }
+    if asked >= most {
+        let questions = if asked == 1 { "question" } else { "questions" };
+        return Err(Error::Conflict(format!(
+            "{short} has already asked {asked} {questions} at epoch {epoch}, the most a claim \
+             may ask ({most}); hand the item back instead, so nothing was written"
+        )));
+    }
+    Ok(())
+}
+
 /// The clause that holds only while `item` is claimed at `epoch`, for the `WHERE` of every
 /// operation of a fenced write; empty for an unfenced one.
 ///
@@ -7279,6 +7541,32 @@ fn claim_update(
         v::CLAIM_EPOCH
     );
     let mut ops = Vec::new();
+    // ★ A takeover ends a question the old claim asked (ledger #5261): it was asked at the
+    // old epoch, and the answer would be a note to a claim that no longer exists. A first
+    // claim of a free item clears a wait on a person an older host left behind (a release or
+    // takeover at 0.28.1 keeps it), so the new claim does not start out waiting. A renewal
+    // finds the item claimed and keeps a question waiting.
+    let first = if takeover {
+        String::new()
+    } else {
+        format!(
+            "FILTER NOT EXISTS {{ <{item}> <{}> ?anyHolder }}",
+            v::CLAIMED_BY
+        )
+    };
+    ops.push(format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> .",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON
+        )),
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> .\n{open}\n{first}",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON
+        )),
+    ));
     if takeover {
         ops.push(release_event(
             client,

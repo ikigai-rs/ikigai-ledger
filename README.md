@@ -906,6 +906,41 @@ commented on #12 (urn:iki:ledger:default:comment:01m4…) cleared-awaiting
   awaiting its dispatcher can still be claimed (the dispatcher may, to review it); `next` simply
   does not offer it.
 
+### Asking a person: a question that keeps the claim
+
+Since 0.28.2 (ledger #5261, step 1 of [`docs/design/question.md`](docs/design/question.md)) the
+holder of a claim can ask a person a question and keep its claim:
+
+```text
+sink urn:iki:ledger:acme:comment item=12 epoch=1 asks=true content="Keep the old column for one release?"
+asked a question on acme#12 (urn:iki:ledger:acme:comment:01m4…) awaiting-person
+```
+
+- **One update.** The comment is marked `ledger:question` with `ledger:questionEpoch` and
+  `ledger:questionHolder`, read from the claim, and the item gets `ledger:awaiting
+  <urn:iki:ledger:awaiting:person>`. The claim, its epoch and its lease are left as they are.
+- **Only the holder, at the current epoch, on a working claim.** A caller that does not act as
+  the claim's principal is refused (`Denied`); an old epoch, a closed item and a handed-back item
+  are refused (`Conflict`), and nothing is written.
+- **At most 2 questions per claim epoch**, counted inside the update, so two racing asks cannot
+  both pass. `SpaceConfig::questions_per_epoch` changes the number; 0 turns asking off.
+- **On every face**: `awaiting: person` in the item's text (`awaiting-person` at the end of its
+  line), `"awaiting": "person"` in JSON; the question's stamp is followed by `question from
+  worker-1 at epoch 1, waiting for an answer` (or `withdrawn, no longer waiting for an answer`),
+  and in JSON it has `"kind": "question"`, `"epoch"`, `"holder"` and `"state"` (`waiting`,
+  `answered` or `withdrawn`).
+- **What ends it.** A hand-back, a release, a takeover, a close and a reopen. A comment, even a
+  dispatcher's, leaves it waiting, and its answer says so (`; the question is still waiting …` in
+  text, `"question"` in JSON); it still clears a hand-back.
+- ⚠ **What this version does not do yet.** A question cannot be answered: `note answers=` is
+  refused until the next step. `next` reports the item as `handed back, awaiting the dispatcher`
+  (`why: "awaiting-dispatcher"`), and once the lease runs out the doctor's `lease-expired` advises
+  a takeover or a release, either of which ends the question. **No worker should ask yet.**
+- ⚠ **Upgrade every host that serves the ledger first.** A host at 0.28.1 or older shows the raw
+  IRI, reports the item in `next` as handed back, clears the question on any dispatcher comment,
+  and leaves `awaiting person` behind on a release or takeover (this version clears that leftover
+  on the next first claim or comment).
+
 ## Dispatch notes: the dispatcher speaking to the holder, on the record
 
 A worker treats every comment as data, because anyone holding the comment grant can comment. A
@@ -930,7 +965,8 @@ note to worker-1 at epoch 2, sent under the dispatcher grant on acme#12 (urn:iki
   to an epoch that is not current is refused and nothing is written:
   `Conflict: acme#12 is held by worker-2 at epoch 3, not epoch 2, so the note was not sent`.
 - **Recorded facts.** `ledger:noteEpoch` and `ledger:noteGrant` (the grant IRI that admitted
-  it) beside the committer, the verified principal. In JSON a comment has `"kind": "note"` or
+  it) beside the committer, the verified principal. In JSON a comment has `"kind": "note"`,
+  `"kind": "decision"`, `"kind": "question"` (since 0.28.2, see "Asking a person") or
   `"kind": "comment"`, and a note also has `"to": {"holder", "principal"}`, `"epoch"` and
   `"grant"`; in text a note's stamp is followed by `note to worker-1 at epoch 2, sent under the
   dispatcher grant`.
@@ -1209,7 +1245,8 @@ object is the same wherever it appears:
 
 `state` is the item's lifecycle state: `filed` when it holds none, and `null` only when an
 out-of-band write left it holding several (see "Lifecycle state"). `awaiting` is `dispatcher`
-while the item is handed back (see "Handing back"), and a claim also carries `kind`, `expires`,
+while the item is handed back (see "Handing back"), `person` while its holder's question waits
+(since 0.28.2, see "Asking a person"), and `null` otherwise; and a claim also carries `kind`, `expires`,
 `lease` and, since 0.8.0, `principal`: the principal it was taken as, or `null`.
 
 `defects` is empty for every item written through a ledger Sink. When an out-of-band write

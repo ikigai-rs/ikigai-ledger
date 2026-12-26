@@ -109,6 +109,17 @@ impl NoteEndpoint {
     ) -> Result<Representation> {
         let grant = grant.to_string();
         let want = wanted_face(inv, &WRITE_FACES)?;
+        // ★ An answer to a question (ledger #5261) is the next step's: refused here rather
+        // than dropped, so no one believes a question was answered when it still waits.
+        if inv.optional_str("answers")?.is_some() {
+            return Err(Error::InvalidArgument {
+                name: "answers".to_string(),
+                detail: "this version of the ledger cannot record an answer to a question, so \
+                         nothing was written; the question is still waiting, and a release, \
+                         close or hand-back ends it"
+                    .to_string(),
+            });
+        }
         // The sender is the verified principal, never someone it names.
         for name in ["author", "created"] {
             if inv.optional_str(name)?.is_some() {
