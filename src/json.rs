@@ -253,7 +253,7 @@ pub struct Comment {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejects: Vec<String>,
     /// `note` for a dispatch note, `decision` for a decision, `question` for a question its
-    /// holder asked (since 0.29.0, ledger #5261), or `comment`.
+    /// holder asked (since 0.28.2, ledger #5261), or `comment`.
     #[serde(default = "comment_kind")]
     pub kind: String,
     /// Who a dispatch note is for: the holder label and, when the claim had one, its
@@ -867,6 +867,11 @@ pub struct Answer {
     /// grant. Added in 0.8.0 (ledger #1199).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handback: Option<String>,
+    /// On a comment that left a question waiting on a person (`commented` only): that the
+    /// question is still waiting, that a comment does not answer it, and what ends it. Missing
+    /// on every other answer. Added in 0.28.2 (ledger #5261).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// What closed it, as stored: item IRIs and other IRIs (`close` with `evidence=` only).
     /// Added in 0.18.0 (ledger #2842).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1694,6 +1699,7 @@ pub(crate) fn answer(ledger: &Ledger, outcome: &str, item: ItemRef) -> Answer {
         released: None,
         already_closed: None,
         handback: None,
+        question: None,
         evidence: Vec::new(),
         caused_by: Vec::new(),
         targets: Vec::new(),

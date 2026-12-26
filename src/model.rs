@@ -332,9 +332,11 @@ pub struct Item {
     /// lowered, also across a release and a close. While [`claimed_by`](Item::claimed_by) is
     /// set it is the current claim's; `None` on an item never claimed since 0.20.0.
     pub claim_epoch: Option<u64>,
-    /// Who the item waits on after a hand-back (`ledger:awaiting`), as stored:
+    /// Who the item waits on (`ledger:awaiting`), as stored:
     /// [`AWAITING_DISPATCHER`](crate::vocabulary::iri::AWAITING_DISPATCHER) after
-    /// `comment handback=true`. `next` does not offer an item that has one (ledger #1199).
+    /// `comment handback=true`, or [`AWAITING_PERSON`](crate::vocabulary::iri::AWAITING_PERSON)
+    /// after the holder asked a question (`comment asks=true`, since 0.28.2, ledger #5261).
+    /// `next` does not offer an item that has one (ledger #1199).
     pub awaiting: Option<String>,
     /// How [`author`](Item::author) was admitted (`ledger:authorSource`, ledger #2827):
     /// `committer` (verified), `delegate` or `import` (claimed). `None` for a free-text
@@ -938,20 +940,41 @@ pub(crate) fn note_optional(var: &str) -> String {
 }
 
 /// The OPTIONAL that reads a comment's question facts (ledger #5261) over `var`, and whether
-/// the question still waits: its item awaits a person under the claim epoch it was asked at.
+/// the question still waits ([`question_waiting`]).
 pub(crate) fn question_optional(var: &str) -> String {
     format!(
         "OPTIONAL {{ {var} <{question}> true ; <{epoch}> ?questionEpoch ; <{on}> ?questionItem . \
          OPTIONAL {{ {var} <{holder}> ?questionHolder }} \
-         OPTIONAL {{ ?questionItem <{awaiting}> <{person}> ; <{claim_epoch}> ?questionEpoch . \
-         BIND(true AS ?questionWaiting) }} }}",
+         OPTIONAL {{ {waiting} BIND(true AS ?questionWaiting) }} }}",
+        waiting = question_waiting(var, "?questionItem"),
         question = v::QUESTION,
         epoch = v::QUESTION_EPOCH,
         on = v::ON_ITEM,
         holder = v::QUESTION_HOLDER,
+    )
+}
+
+/// The pattern that holds while the question `question` on `item` (each a SPARQL variable or
+/// `<iri>`) still waits (ledger #5261): its item awaits a person, is claimed, at the claim
+/// epoch the question was asked at, and no hand-back on the item came after it. A hand-back
+/// keeps the epoch, so without the last rule a question it withdrew would wait again once a
+/// later question set `awaiting person` back. A wait left by an older host (a release or a
+/// takeover at 0.28.1 keeps `awaiting person`) matches no question here.
+pub(crate) fn question_waiting(question: &str, item: &str) -> String {
+    format!(
+        "{question} <{q}> true ; <{on}> {item} ; <{qepoch}> ?qwEpoch ; <{rev}> ?qwRevision . \
+         {item} <{awaiting}> <{person}> ; <{claim_epoch}> ?qwEpoch ; <{by}> ?qwHolder . \
+         FILTER NOT EXISTS {{ ?qwBack <{back}> true ; <{on}> {item} ; <{rev}> ?qwBackRevision . \
+         FILTER(?qwBackRevision > ?qwRevision) }}",
+        q = v::QUESTION,
+        on = v::ON_ITEM,
+        qepoch = v::QUESTION_EPOCH,
+        rev = v::ITEM_REVISION,
         awaiting = v::AWAITING,
         person = v::iri::AWAITING_PERSON,
         claim_epoch = v::CLAIM_EPOCH,
+        by = v::CLAIMED_BY,
+        back = v::HAND_BACK,
     )
 }
 

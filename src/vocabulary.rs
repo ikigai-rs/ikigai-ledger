@@ -33,7 +33,8 @@ pub mod iri {
     /// `urn:iki:ledger:lifecycle:{name}` — host configuration like a policy, and every state
     /// of one is `{that}:{state}`. See [`crate::lifecycle`].
     pub const LIFECYCLE: &str = crate::lifecycle::PREFIX;
-    /// `urn:iki:ledger:awaiting:dispatcher` — the one value `ledger:awaiting` takes: the item
+    /// `urn:iki:ledger:awaiting:dispatcher` — one of the two values `ledger:awaiting` takes
+    /// (the other is [`AWAITING_PERSON`], since 0.28.2): the item
     /// was handed back (`comment handback=true`) and waits for whoever dispatched it to check
     /// the evidence and close it. An IRI rather than a boolean so a later "awaiting whom" is
     /// additive (ledger #1199).

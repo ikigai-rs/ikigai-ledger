@@ -453,6 +453,14 @@ pub struct SpaceConfig {
     questions_per_epoch: u64,
 }
 
+/// What a comment that leaves a question waiting says about it (ledger #5261): true of this
+/// version, which cannot record an answer yet.
+const QUESTION_STILL_WAITING: &str = "the question is still waiting: a comment does not answer \
+                                      it, and a release, close or hand-back ends it";
+/// [`QUESTION_STILL_WAITING`] as the plain answer's suffix.
+const QUESTION_STILL_WAITING_PLAIN: &str = "; the question is still waiting: a comment does not \
+                                            answer it, and a release, close or hand-back ends it";
+
 /// How many questions a claim may ask at one epoch by default (ledger #5261).
 pub const DEFAULT_QUESTIONS_PER_EPOCH: u64 = 2;
 
@@ -1668,11 +1676,12 @@ fn handback_update(
         v::AWAITING_AT
     ));
     let stamp = format!("<{item}> <{}> {}", v::AWAITING_AT, datetime(now));
-    // A question waiting on a person is not the dispatcher's to clear with a remark.
+    // ★ A question really waiting on a person is not the dispatcher's to clear with a remark
+    // (ledger #5261). A wait with no such question (one an older host left after a release or
+    // a takeover) is cleared as before.
     let not_a_question = client.in_graph(&format!(
-        "FILTER NOT EXISTS {{ <{item}> <{}> <{}> }}",
-        v::AWAITING,
-        v::iri::AWAITING_PERSON
+        "FILTER NOT EXISTS {{ {} }}",
+        model::question_waiting("?waitingQuestion", &format!("<{item}>"))
     ));
     match handback {
         Handback::Unchanged => String::new(),
@@ -5485,8 +5494,19 @@ impl CommentEndpoint {
         // hand-backs a clearing comment rejected are known after it, and only the store can say
         // them; the record is settled with them once they are read.
         let comment = client.ledger().comment(&mint_id(now)?);
-        // What a clearing comment ends: a hand-back, never a question waiting on a person.
-        let question_waits = item.awaiting.as_deref() == Some(v::iri::AWAITING_PERSON);
+        // What a clearing comment ends: a hand-back, never a question really waiting on a
+        // person. A wait on a person with no such question (an older host's leftover) clears.
+        let question_waits = change == Handback::Clear
+            && item.awaiting.as_deref() == Some(v::iri::AWAITING_PERSON)
+            && client
+                .ask(&format!(
+                    "ASK {{ {} }}",
+                    client.in_graph(&model::question_waiting(
+                        "?waitingQuestion",
+                        &format!("<{}>", item.iri)
+                    ))
+                ))
+                .await?;
         let clears = item.awaiting.is_some() && !question_waits;
         let render = |comment: &str, rejects: Vec<String>| -> Result<Representation> {
             if want == JSON {
@@ -5511,6 +5531,10 @@ impl CommentEndpoint {
                 }
                 answer.comment = Some(json::comment(&said));
                 answer.key = key.clone();
+                // ★ Missing on every other comment's answer (ledger #5261).
+                if question_waits {
+                    answer.question = Some(QUESTION_STILL_WAITING.to_string());
+                }
                 answer.handback = match change {
                     Handback::Set => Some("set".to_string()),
                     Handback::Clear if clears => Some("cleared".to_string()),
@@ -5525,10 +5549,7 @@ impl CommentEndpoint {
                 Handback::Clear if clears => " cleared-awaiting",
                 // ★ The dispatcher's remark does not end a question (ledger #5261), and the
                 // answer says so, and how to answer it.
-                Handback::Clear if question_waits => {
-                    "; the question is still waiting: answer it with a note naming the question \
-                     in `answers=`"
-                }
+                Handback::Clear if question_waits => QUESTION_STILL_WAITING_PLAIN,
                 Handback::Ask { .. } => " awaiting-person",
                 _ => "",
             };
@@ -5767,7 +5788,7 @@ impl CommentEndpoint {
                         ArgSpec::new("asks")
                             .summary(
                                 "`true` to ask a person a question with this comment, keeping \
-                                 the claim (since 0.29.0, ledger #5261). Needs `epoch=`: only \
+                                 the claim (since 0.28.2, ledger #5261). Needs `epoch=`: only \
                                  the claim's holder at its current epoch asks. In one store \
                                  update the comment is marked `ledger:question` with its epoch \
                                  and holder, and the item `ledger:awaiting \
@@ -7216,11 +7237,6 @@ fn epoch_arg(what: &str) -> ArgSpec {
         .optional()
 }
 
-/// The clause that holds only while `item` is claimed at `epoch`, for the `WHERE` of every
-/// operation of a fenced write; empty for an unfenced one.
-///
-/// ★ It names the claim, not only the number: an epoch outlives its claim (a release keeps
-/// it), so a fenced write after a release is refused rather than landing on a free item.
 /// Refuse a question (`comment asks=true`, ledger #5261) that its write would not land: on a
 /// closed or handed-back item, from a caller that is not the claim's holder, or past the
 /// limit of questions per claim epoch. The write's own guard holds the same rules against a
@@ -7243,7 +7259,8 @@ async fn check_ask(
     if item.awaiting.as_deref() == Some(v::iri::AWAITING_DISPATCHER) {
         return Err(Error::Conflict(format!(
             "{short} is handed back, awaiting the dispatcher; a question needs a claim that is \
-             still working, so nothing was written"
+             still working, so nothing was written. Wait for the dispatcher to answer the \
+             hand-back, then ask if the claim is still working"
         )));
     }
     if let Some(principal) = item.claim_principal.as_deref() {
@@ -7252,7 +7269,8 @@ async fn check_ask(
                 format!(
                     "{short} is held by {} as {principal}, and this capability does not act as \
                      that principal: a question is asked by the claim's holder, so nothing was \
-                     written",
+                     written. Write an ordinary comment instead, or claim the item once it is \
+                     free and ask then",
                     item.claimed_by.as_deref().unwrap_or("nobody"),
                 )
                 .into(),
@@ -7275,6 +7293,12 @@ async fn check_ask(
         .and_then(|row| row.get("n"))
         .and_then(|n| n.value.parse::<u64>().ok())
         .unwrap_or(0);
+    if most == 0 {
+        return Err(Error::Conflict(format!(
+            "this host does not take questions, so nothing was written on {short}; hand the \
+             item back instead"
+        )));
+    }
     if asked >= most {
         let questions = if asked == 1 { "question" } else { "questions" };
         return Err(Error::Conflict(format!(
@@ -7285,6 +7309,11 @@ async fn check_ask(
     Ok(())
 }
 
+/// The clause that holds only while `item` is claimed at `epoch`, for the `WHERE` of every
+/// operation of a fenced write; empty for an unfenced one.
+///
+/// ★ It names the claim, not only the number: an epoch outlives its claim (a release keeps
+/// it), so a fenced write after a release is refused rather than landing on a free item.
 fn fence_clause(item: &str, epoch: Option<u64>) -> String {
     match epoch {
         None => String::new(),
@@ -7513,22 +7542,31 @@ fn claim_update(
     );
     let mut ops = Vec::new();
     // ★ A takeover ends a question the old claim asked (ledger #5261): it was asked at the
-    // old epoch, and the answer would be a note to a claim that no longer exists.
-    if takeover {
-        ops.push(format!(
-            "DELETE {{ {} }} WHERE {{ {} }}",
-            client.in_graph(&format!(
-                "<{item}> <{}> <{}> .",
-                v::AWAITING,
-                v::iri::AWAITING_PERSON
-            )),
-            client.in_graph(&format!(
-                "<{item}> <{}> <{}> .\n{open}",
-                v::AWAITING,
-                v::iri::AWAITING_PERSON
-            )),
-        ));
-    }
+    // old epoch, and the answer would be a note to a claim that no longer exists. A first
+    // claim of a free item clears a wait on a person an older host left behind (a release or
+    // takeover at 0.28.1 keeps it), so the new claim does not start out waiting. A renewal
+    // finds the item claimed and keeps a question waiting.
+    let first = if takeover {
+        String::new()
+    } else {
+        format!(
+            "FILTER NOT EXISTS {{ <{item}> <{}> ?anyHolder }}",
+            v::CLAIMED_BY
+        )
+    };
+    ops.push(format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> .",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON
+        )),
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> .\n{open}\n{first}",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON
+        )),
+    ));
     if takeover {
         ops.push(release_event(
             client,

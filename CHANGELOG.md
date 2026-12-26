@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.28.1)
+## Unreleased (0.28.2)
 
 ### Added
 
@@ -10,20 +10,41 @@
   `ledger:awaiting <urn:iki:ledger:awaiting:person>` in one update. The claim, its epoch and
   its lease do not change. Only the holder at the current epoch may ask, never on a closed or
   handed-back item, and at most 2 times per claim epoch, counted in the update's own `WHERE`
-  (`SpaceConfig::questions_per_epoch` changes the number). JSON `item.awaiting` gains
-  `"person"`; a comment gains `"kind": "question"` with `epoch`, `holder` and `state`
-  (`waiting`, `answered`, `withdrawn`). `ledger:questionChoice` is reserved and not written.
-  Answering (`note answers=`) is the next step.
-- **Upgrade every host that serves the ledger before any worker asks.** A host at 0.28.1 or
-  older that reads a question shows the raw IRI, reports the item in `next` as handed back,
-  and clears the question on any dispatcher comment. Redeploy the vocabulary at
-  `/ns/ledger`.
+  (`SpaceConfig::questions_per_epoch` changes the number; 0 turns asking off). JSON
+  `item.awaiting` gains `"person"`; a comment gains `"kind": "question"` with `epoch`, `holder`
+  and `state` (`waiting`, `answered`, `withdrawn`). A comment's write answer gains `question`
+  when the comment left a question waiting. `ledger:questionChoice` is reserved and not written.
+- The public struct `model::Comment` gains the field `question` (`Option<model::Question>`), and
+  `json::Answer` the field `question`: code that builds either literally adds them.
 
 ### Changed
 
 - A dispatcher's ordinary comment, and `rejects=true`, still clear a hand-back but leave a
-  question waiting; the answer says the question is still waiting and how to answer it. A
-  hand-back, release, takeover, close or reopen ends a waiting question.
+  question waiting; the answer says the question is still waiting, that a comment does not
+  answer it, and that a release, close or hand-back ends it. A hand-back, release, takeover,
+  close or reopen ends a waiting question, and a question a hand-back ended stays withdrawn when
+  a later question at the same epoch waits.
+- `note answers=` is refused (`InvalidArgument`, nothing written): this version cannot record
+  an answer. Before, the argument was dropped and the note written.
+- A wait on a person with no question really waiting (what a 0.28.1 release or takeover leaves)
+  is cleared by a first claim, in the claim's own update, and by a dispatcher's comment.
+
+### Not yet: no worker should ask
+
+- A question cannot be answered until the next step (`note answers=`).
+- `next` reports an item awaiting a person as handed back, awaiting the dispatcher
+  (`why: "awaiting-dispatcher"`), on this version too, not only on older hosts.
+- Once the lease runs out, the doctor's `lease-expired` advises a takeover or a release, and
+  either ends the question.
+
+### Upgrade
+
+- **Upgrade every host that serves the ledger before any worker asks.** A host at 0.28.1 or
+  older that reads a question shows the raw IRI, reports the item in `next` as handed back,
+  clears the question on any dispatcher comment, and leaves `awaiting person` behind when it
+  releases or takes over the claim. Redeploy the vocabulary at `/ns/ledger`.
+
+## 0.28.1
 
 ### Fixed
 
