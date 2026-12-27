@@ -2485,6 +2485,7 @@ impl AcknowledgmentEndpoint {
                 acker: note::Acker::of(inv),
                 iri: Some(&comment),
                 replay: Some(&triples),
+                answers: None,
             },
         )
         .await?;

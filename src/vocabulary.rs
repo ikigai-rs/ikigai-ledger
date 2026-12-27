@@ -168,6 +168,8 @@ term! {
     QUESTION_HOLDER => "questionHolder";
     /// `ledger:questionChoice` — reserved for a question's choices; not written yet.
     QUESTION_CHOICE => "questionChoice";
+    /// `ledger:answers` — on a dispatch note, the question it answers (ledger #5262).
+    ANSWERS => "answers";
     /// `ledger:rejects` — on a comment that answered a hand-back, the hand-back (ledger #3071).
     REJECTS => "rejects";
     /// `ledger:noteTo` — on a dispatch note, the claim's principal, or its holder label.

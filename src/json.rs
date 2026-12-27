@@ -274,6 +274,14 @@ pub struct Comment {
     /// comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+    /// On an answered question: the note that answered it, who sent it, when and under which
+    /// grant. Missing on any other comment. Added in 0.28.2 (ledger #5262).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<QuestionAnswer>,
+    /// On a note that answers a question (`note answers=`): the question's IRI. Missing on any
+    /// other comment. Added in 0.28.2 (ledger #5262).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
     /// The actor the filer claims made the decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
@@ -304,6 +312,21 @@ pub struct Comment {
 
 fn comment_kind() -> String {
     "comment".to_string()
+}
+
+/// The note that answered a question (ledger #5262).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct QuestionAnswer {
+    /// The note's IRI.
+    pub note: String,
+    /// The verified principal that sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// When it was written.
+    pub at: String,
+    /// The grant it was admitted under (`urn:cap:ledger:close:…` or `urn:cap:ledger:write:…`).
+    pub grant: String,
 }
 
 /// Who a dispatch note is for (ledger #3718).
@@ -1345,6 +1368,17 @@ pub(crate) fn comment(comment: &model::Comment) -> Comment {
             .question
             .as_ref()
             .map(|q| q.state.as_str().to_string()),
+        answer: comment
+            .question
+            .as_ref()
+            .and_then(|q| q.answer.as_ref())
+            .map(|a| QuestionAnswer {
+                note: a.note.clone(),
+                by: a.by.clone(),
+                at: sparql::iso8601(a.at),
+                grant: a.grant.clone(),
+            }),
+        answers: comment.answers.clone(),
         decided_by_status: decided_by.as_ref().map(|_| "claimed".to_string()),
         decided_at_status: decided_at.as_ref().map(|_| "claimed".to_string()),
         decided_by,

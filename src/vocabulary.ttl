@@ -698,7 +698,7 @@ ledger:awaiting a rdf:Property ;
     rdfs:domain ledger:Item ;
     rdfs:range rdfs:Resource ;
     rdfs:label "awaiting" ;
-    rdfs:comment "Who an open item waits on: <urn:iki:ledger:awaiting:dispatcher> after a worker hands it back (`comment handback=true`, under the comment grant, in the same update as the comment), or <urn:iki:ledger:awaiting:person> after its holder asks a question (`comment asks=true epoch=`, since 0.28.2). `next` does not offer an awaiting item. The dispatcher value is cleared by close, by reopen, by a later comment with `rejects=true`, and by any comment from a caller holding the ledger's close grant. The person value is cleared by a hand-back (which replaces it), a release, a takeover, a close and a reopen; a comment, even a dispatcher's or one with `rejects=true`, leaves it standing while a question at the current claim epoch waits, and clears it otherwise. A state rather than a comment-text convention, because a worker cannot label (that needs the write grant) and `next` cannot read prose." .
+    rdfs:comment "Who an open item waits on: <urn:iki:ledger:awaiting:dispatcher> after a worker hands it back (`comment handback=true`, under the comment grant, in the same update as the comment), or <urn:iki:ledger:awaiting:person> after its holder asks a question (`comment asks=true epoch=`, since 0.28.2). `next` does not offer an awaiting item. The dispatcher value is cleared by close, by reopen, by a later comment with `rejects=true`, and by any comment from a caller holding the ledger's close grant. The person value is cleared by the answer to the last question still waiting (note answers=<question>, since 0.28.2, ledger #5262), by a hand-back (which replaces it), a release, a takeover, a close and a reopen; a comment, even a dispatcher's or one with `rejects=true`, leaves it standing while a question at the current claim epoch waits, and clears it otherwise. A state rather than a comment-text convention, because a worker cannot label (that needs the write grant) and `next` cannot read prose." .
 
 <urn:iki:ledger:awaiting:dispatcher>
     rdfs:label "dispatcher" ;
@@ -706,7 +706,7 @@ ledger:awaiting a rdf:Property ;
 
 <urn:iki:ledger:awaiting:person>
     rdfs:label "person" ;
-    rdfs:comment "The value of ledger:awaiting for an item whose holder asked a question (comment asks=true epoch=) and waits, still holding its claim and epoch, for a person to answer it. Written in the same update as the question. An ordinary comment, even a dispatcher's, leaves it standing; a hand-back, release, takeover, close or reopen ends it (since 0.28.2)." .
+    rdfs:comment "The value of ledger:awaiting for an item whose holder asked a question (comment asks=true epoch=) and waits, still holding its claim and epoch, for a person to answer it. Written in the same update as the question. An answer (note answers=<question>) clears it in its own update once no other question waits; an ordinary comment, even a dispatcher's, leaves it standing; a hand-back, release, takeover, close or reopen ends it (since 0.28.2)." .
 
 ledger:awaitingAt a rdf:Property ;
     rdfs:domain ledger:Item ;
@@ -806,6 +806,12 @@ ledger:questionChoice a rdf:Property ;
     rdfs:domain ledger:Comment ;
     rdfs:label "question choice" ;
     rdfs:comment "Reserved: an ordered list of short answers a person may pick from. Not written by this version." .
+
+ledger:answers a rdf:Property ;
+    rdfs:domain ledger:DispatchNote ;
+    rdfs:range ledger:Comment ;
+    rdfs:label "answers" ;
+    rdfs:comment "On a dispatch note (note answers=<question>), the question it answers, written by the ledger in the same update as the note, and only while that question waits and has no answer: the first answer wins. The same update ends the item's wait on a person once no other question waits (since 0.28.2, ledger #5262)." .
 
 ledger:rejects a rdf:Property ;
     rdfs:domain ledger:Comment ;
@@ -976,7 +982,7 @@ ledger:transitionHead a rdf:Property ;
 
 ledger:transitionKind a rdf:Property ;
     rdfs:label "transition kind" ;
-    rdfs:comment "What an entry records, as a literal: filed, claimed, released, handed back, lapsed, closed or reopened." .
+    rdfs:comment "What an entry records, as a literal: filed, claimed, released, handed back, lapsed, closed, reopened, asked (a question, since 0.28.2) or answered (a question's answer, since 0.28.2)." .
 
 ledger:transitionItem a rdf:Property ;
     rdfs:label "transition item" ;

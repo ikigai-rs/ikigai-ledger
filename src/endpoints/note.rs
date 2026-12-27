@@ -109,17 +109,15 @@ impl NoteEndpoint {
     ) -> Result<Representation> {
         let grant = grant.to_string();
         let want = wanted_face(inv, &WRITE_FACES)?;
-        // ★ An answer to a question (ledger #5261) is the next step's: refused here rather
-        // than dropped, so no one believes a question was answered when it still waits.
-        if inv.optional_str("answers")?.is_some() {
-            return Err(Error::InvalidArgument {
-                name: "answers".to_string(),
-                detail: "this version of the ledger cannot record an answer to a question, so \
-                         nothing was written; the question is still waiting, and a release, \
-                         close or hand-back ends it"
-                    .to_string(),
-            });
-        }
+        // ★ An answer to a question (ledger #5262): the question's IRI, checked below against
+        // the item and again inside the write.
+        let answers = match inv.optional_str("answers")?.map(str::trim) {
+            Some(question) => {
+                sparql::iri(question, "answers")?;
+                Some(question.to_string())
+            }
+            None => None,
+        };
         // The sender is the verified principal, never someone it names.
         for name in ["author", "created"] {
             if inv.optional_str(name)?.is_some() {
@@ -171,6 +169,9 @@ impl NoteEndpoint {
         if !epoch_is_current(&item, epoch) {
             return Err(note_refusal(&item, epoch));
         }
+        if let Some(question) = &answers {
+            check_answer(client, &item, question).await?;
+        }
         // The recipient is the claim the fence holds at this epoch: the label and principal as
         // read, which a renewal keeps and anything else would have refused the write.
         let holder = item.claimed_by.clone().unwrap_or_default();
@@ -192,11 +193,22 @@ impl NoteEndpoint {
             );
             let mut said = written(&comment, &item.iri, text.trim(), &who, now);
             said.note = Some(note.clone());
+            said.answers = answers.clone();
             answer.comment = Some(json::comment(&said));
             answer.key = key.clone();
             json_repr(json::render(&answer)?)
         } else {
-            plain(format!("{} on {} ({comment})\n", note.line(), item.short()))
+            // ★ What the note answers, in words (ledger #5262). Whether the wait ends is the
+            // store's to settle in the write, so the answer does not claim it: the item says.
+            let answering = answers
+                .as_deref()
+                .map(|question| format!(", answering the question {question}"))
+                .unwrap_or_default();
+            plain(format!(
+                "{} on {} ({comment}){answering}\n",
+                note.line(),
+                item.short()
+            ))
         };
         let record = token.map(|token| token.triples(&answer, now));
         let comment = write_keyed_comment(
@@ -212,6 +224,7 @@ impl NoteEndpoint {
                 note: Some((epoch, &grant)),
                 iri: Some(&comment),
                 replay: record.as_deref(),
+                answers: answers.as_deref(),
                 ..CommentExtra::default()
             },
         )
@@ -223,6 +236,16 @@ impl NoteEndpoint {
                 }
             }
             let now = model::load_item(client, &item.iri).await?.unwrap_or(item);
+            // ★ An answer the write's guard refused (ledger #5262): another answer, a hand-back,
+            // release, takeover or close landed between the read and the write. Say which.
+            if let (Some(question), true) = (&answers, epoch_is_current(&now, epoch)) {
+                check_answer(client, &now, question).await?;
+                return Err(Error::Conflict(format!(
+                    "{} changed while the answer was being written, so nothing was written; \
+                     read the item and answer again if the question still waits",
+                    now.short()
+                )));
+            }
             return Err(note_refusal(&now, epoch));
         }
         Ok(answer)
@@ -266,6 +289,22 @@ impl NoteEndpoint {
                         .class(v::ext::XSD_INTEGER),
                 )
                 .input(
+                    ArgSpec::new("answers")
+                        .summary(
+                            "The IRI of a question on this item that still waits (since \
+                             0.28.2, ledger #5262): the note is its answer. In one store \
+                             update the note is written to the holder at `epoch=` with \
+                             `ledger:answers`, and once no other question on the item waits, \
+                             the item stops awaiting a person. The first answer wins: a \
+                             question already answered is a Conflict naming who answered and \
+                             when, and a withdrawn question is a Conflict; a comment that is \
+                             not a question, or another item's question, is refused \
+                             (InvalidArgument). Nothing is written when refused.",
+                        )
+                        .class(v::ext::XSD_ANY_URI)
+                        .optional(),
+                )
+                .input(
                     ArgSpec::new("key")
                         .summary(
                             "Your own name for this note, as `comment key=`: if a comment \
@@ -281,6 +320,75 @@ impl NoteEndpoint {
                 .output(JSON),
                 CAP_ANY,
             ))
+    }
+}
+
+/// Refuse an answer (`note answers=`, ledger #5262) its write would not land: to something that
+/// is not a question on `item`, or to a question that no longer waits because it was answered
+/// or withdrawn. The write's own guard holds the same rules against a change between this read
+/// and it.
+pub(super) async fn check_answer(
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    question: &str,
+) -> Result<()> {
+    let short = item.short();
+    let comments = model::load_comments(client, &item.iri).await?;
+    let Some(found) = comments.iter().find(|c| c.iri == question) else {
+        let elsewhere = client
+            .ask(&format!(
+                "ASK {{ {} }}",
+                client.in_graph(&format!(
+                    "<{question}> <{}> true ; <{}> ?elsewhere .",
+                    v::QUESTION,
+                    v::ON_ITEM
+                ))
+            ))
+            .await?;
+        let detail = if elsewhere {
+            format!(
+                "`{question}` is a question on another item, not on {short}, so nothing was \
+                 written; answer it with a note on its own item"
+            )
+        } else {
+            format!(
+                "`{question}` is not a question on {short}, so nothing was written; \
+                 `answers=` takes the IRI of a question on the item, as its detail lists it"
+            )
+        };
+        return Err(Error::InvalidArgument {
+            name: "answers".to_string(),
+            detail,
+        });
+    };
+    let Some(asked) = &found.question else {
+        return Err(Error::InvalidArgument {
+            name: "answers".to_string(),
+            detail: format!(
+                "`{question}` is a comment on {short} but not a question, so nothing was \
+                 written; send the note without `answers=` to add to the record"
+            ),
+        });
+    };
+    match (asked.state, &asked.answer) {
+        (model::QuestionState::Waiting, _) => Ok(()),
+        (model::QuestionState::Answered, answer) => Err(Error::Conflict(format!(
+            "{short}'s question {question} was already answered{}, so nothing was written; \
+             the first answer stands. Send a note without `answers=` to add to it",
+            answer
+                .as_ref()
+                .map(|a| format!(
+                    " by {} at {}",
+                    a.by.as_deref().unwrap_or("an unrecorded principal"),
+                    sparql::iso8601(a.at)
+                ))
+                .unwrap_or_default()
+        ))),
+        (model::QuestionState::Withdrawn, _) => Err(Error::Conflict(format!(
+            "{short}'s question {question} was withdrawn and no longer waits for an answer: a \
+             hand-back, release, takeover, close or reopen ended it, so nothing was written. \
+             Send a note without `answers=` to add to the record"
+        ))),
     }
 }
 
