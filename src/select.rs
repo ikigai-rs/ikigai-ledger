@@ -298,6 +298,10 @@ pub struct ReadySet {
     pub excluded: Vec<(Item, Excluded)>,
     /// Leverage per item IRI: how many open items it transitively unblocks.
     pub leverage: BTreeMap<String, (usize, usize)>,
+    /// For each claimed item whose lease has run out but which is inside the grace after an
+    /// answer (ledger #5301), when that grace ends: it is excluded as
+    /// [`Excluded::Claimed`] until then. Added after 0.28.1.
+    pub grace: BTreeMap<String, u64>,
 }
 
 impl ReadySet {
@@ -314,6 +318,8 @@ impl ReadySet {
         let keep = |item: &Item| current_state(lifecycle, item).is_some_and(&admits);
         self.ready.retain(keep);
         self.excluded.retain(|(item, _)| keep(item));
+        let excluded: BTreeSet<&str> = self.excluded.iter().map(|(i, _)| i.iri.as_str()).collect();
+        self.grace.retain(|iri, _| excluded.contains(iri.as_str()));
         self
     }
 }
@@ -361,14 +367,18 @@ pub async fn ready_full_at(
     ready_inner(client, filter, Some(now), true, &[]).await
 }
 
-/// The earliest lease, among the items `set` excluded as claimed, that is still running at
-/// `now` — the moment a ranking of `set` stops being true even if nothing is written,
-/// because that exclusion's reason turns into `lease-expired`.
+/// The earliest moment, among the items `set` excluded as claimed, that a claim runs out
+/// after `now` — the moment a ranking of `set` stops being true even if nothing is written,
+/// because that exclusion's reason turns into `lease-expired`. A claim runs out at the later
+/// of its lease and the grace after an answer ([`ReadySet::grace`], ledger #5301).
 pub fn next_lease_expiry(set: &ReadySet, now: u64) -> Option<u64> {
     set.excluded
         .iter()
         .filter(|(_, why)| matches!(why, Excluded::Claimed(_)))
-        .filter_map(|(item, _)| item.lease_expires)
+        .filter_map(|(item, _)| {
+            let grace = set.grace.get(&item.iri).copied();
+            item.lease_expires.map(|ends| ends.max(grace.unwrap_or(0)))
+        })
         .filter(|expires| *expires > now)
         .min()
 }
@@ -619,6 +629,34 @@ async fn ready_inner(
     drop(edges);
     drop(open_iris);
 
+    // ★ The grace after an answer (ledger #5301), read only for the claims whose lease has run
+    // out and that wait on nobody, so a ledger with none pays no query. The rule is
+    // `model::answer_grace`, shared with the stalled view, the sweep and the doctor.
+    let grace: BTreeMap<String, u64> = match now {
+        Some(now) => {
+            let run_out: Vec<&str> = open
+                .iter()
+                .filter(|item| {
+                    item.awaiting.is_none()
+                        && item.claimed_by.is_some()
+                        && item.lease_expires.is_some_and(|ends| ends <= now)
+                        && admitted
+                            .as_ref()
+                            .is_none_or(|admitted| admitted.contains(&item.iri))
+                })
+                .map(|item| item.iri.as_str())
+                .collect();
+            if run_out.is_empty() {
+                BTreeMap::new()
+            } else {
+                let mut ends = model::grace_ends(client, run_out).await?;
+                ends.retain(|_, ends| *ends > now);
+                ends
+            }
+        }
+        None => BTreeMap::new(),
+    };
+
     let mut ready = Vec::new();
     let mut excluded = Vec::new();
     for item in open {
@@ -649,7 +687,8 @@ async fn ready_inner(
             Some(Excluded::AwaitingDispatcher)
         } else if let Some(holder) = item.claimed_by.clone() {
             match (now, item.lease_expires) {
-                (Some(now), Some(expires)) if expires <= now => {
+                // Inside the grace after an answer it is still `claimed` (ledger #5301).
+                (Some(now), Some(expires)) if expires <= now && !grace.contains_key(&item.iri) => {
                     Some(Excluded::LeaseExpired { holder, expires })
                 }
                 _ => Some(Excluded::Claimed(holder)),
@@ -683,6 +722,7 @@ async fn ready_inner(
         ready,
         excluded,
         leverage,
+        grace,
     })
 }
 

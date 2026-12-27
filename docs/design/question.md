@@ -117,6 +117,17 @@ Recommended.
 - Rejected: a lease that pauses itself, or a much longer "question lease". Either one adds a
   second clock to every lease reader, and these readers already have the rule they need: an
   awaiting item is not stalled.
+- **After the answer: one claim period to resume** (decided by Brian on 2026-12-27, ledger
+  #5301). Once the answer to the last waiting question clears the wait, the holder has one full
+  claim period to resume: the claim's own lease length (`ledger:lease`), counted from the time
+  of that answer (the note that `ledger:answers` a question of the item asked at the claim's
+  current epoch, never `ledger:awaitingAt`, which other comments also write). The claim counts
+  as run out at the later of that and `ledger:leaseExpires`. Until then the item is not stalled;
+  after it, it is stalled as any claim is. Nothing is stored and no lease is extended: the rule
+  is `model::answer_grace`, read by `next`, the stalled view, the lapse sweep and the doctor's
+  `lease-expired`, so the four agree. A withdrawn question, a wait that ended with no answer
+  and a claim with no lease give no grace. Before this, an item answered after its lease ran out
+  was stalled the moment it was answered, before its holder could renew.
 
 ### 3. Who may answer, and an answerer who did not dispatch
 
@@ -246,7 +257,7 @@ Whether the routing is a gonk notification, mail or #5257's page alone is for go
 | # | Decision | Recommendation |
 |---|---|---|
 | 1 | What the agent does while it waits | End the run, keep the claim, resume the same session with the answer |
-| 2 | The lease during a wait | Leave it as it is. An item awaiting a person is not stalled. Add the doctor check `question-stale`. Renew on resume |
+| 2 | The lease during a wait | Leave it as it is. An item awaiting a person is not stalled. Add the doctor check `question-stale`. Renew on resume. After the answer, one claim period to resume before it counts as stalled (ledger #5301) |
 | 3a | Who may answer | Anyone with `close:` or `write:` and a principal, through `note answers=`. The answerer is recorded and shown |
 | 3b | An ordinary dispatcher comment on a question | Does not clear it (a change from today's rule for any `awaiting` value) |
 | 3c | Two answers | The first wins. The second is a Conflict and writes nothing |

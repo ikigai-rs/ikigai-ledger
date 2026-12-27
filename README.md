@@ -939,9 +939,20 @@ asked a question on acme#12 (urn:iki:ledger:acme:comment:01m4…) awaiting-perso
   is refused. `next` leaves a question's item out as `waiting on a person to answer a question
   from worker-1` (`why: "awaiting-person"`, with `holder`). While the question waits, the item is
   in neither `stalled` nor the doctor's `lease-expired`, whatever its lease says; the doctor's
-  `question-stale` reports a question that has waited longer than `question-age`. ⚠ Once the last
-  question is answered the item is a claimed item like any other, so a lease that ran out during
-  the wait shows it as stalled until its holder renews.
+  `question-stale` reports a question that has waited longer than `question-age`.
+- **One claim period to resume after the answer** (since 0.28.2, ledger #5301). Once the answer
+  to the last waiting question clears the wait, the holder has the claim's own lease length
+  (`ledger:lease`), counted from that answer's time, to resume. Until then the item is not
+  stalled: `next` leaves it out as `claimed` with its holder, and it is in neither `stalled`
+  nor the doctor's `lease-expired`, and `lapse` records nothing for it. After that it is stalled
+  as any claim is. The claim runs out at the later of that and `ledger:leaseExpires`, so a
+  lease that ends later is not shortened. Only an answer to a question asked at the claim's
+  current epoch counts, the latest of them if several: an ordinary comment does not extend it,
+  a takeover's new claim gets no grace from the old answer, and a withdrawn question, or one
+  whose wait ended with no answer, gives none. A claim with no lease never runs out, as before.
+  Nothing is stored: no lease is written or extended, the item's JSON still shows the lease's
+  own end, and renewing, taking over, releasing and claiming accept and refuse what they did. A
+  cached `next`, `stalled` or doctor answer expires when the grace ends.
 
 ### Answering a question
 

@@ -936,7 +936,8 @@ impl Endpoint for LifecycleEndpoint {
 // -------------------------------------------------------------------------- doctor
 
 /// The doctor's stored queries, in the order they run and report. Each is a SELECT over one
-/// ledger's graph with `$GRAPH`, `$IN_FLIGHT`, `$STATES` and `$NOW` filled in as RDF terms.
+/// ledger's graph with `$GRAPH`, `$IN_FLIGHT`, `$STATES` and `$NOW` filled in as RDF terms, and
+/// `$IN_GRACE` and `$GRACE_ENDS` with the grace after an answer (ledger #5301).
 const CHECKS: [(&str, &str); 8] = [
     ("orphaned", include_str!("../doctor/orphaned.rq")),
     ("abandoned", include_str!("../doctor/abandoned.rq")),
@@ -978,7 +979,11 @@ fn fill(
             .collect::<Vec<_>>()
             .join(", ")
     };
+    // The grace after an answer (ledger #5301) first: its pattern is the shared rule, and it
+    // carries `$NOW`, filled below.
     let filled = query
+        .replace("$IN_GRACE", &model::in_answer_grace("?item", "$NOW"))
+        .replace("$GRACE_ENDS", &model::answer_grace("?item", "?expires"))
         .replace("$GRAPH", &format!("<{}>", client.ledger().graph()))
         .replace(
             "$IN_FLIGHT",
@@ -986,7 +991,14 @@ fn fill(
         )
         .replace("$STATES", &list(lifecycle.states().iter().collect()))
         .replace("$NOW", &datetime(now));
-    for placeholder in ["$GRAPH", "$IN_FLIGHT", "$STATES", "$NOW"] {
+    for placeholder in [
+        "$GRAPH",
+        "$IN_FLIGHT",
+        "$STATES",
+        "$NOW",
+        "$IN_GRACE",
+        "$GRACE_ENDS",
+    ] {
         if filled.contains(placeholder) {
             return Err(Error::Endpoint(format!(
                 "a doctor query still carries `{placeholder}` after filling"
