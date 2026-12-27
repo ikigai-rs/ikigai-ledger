@@ -2849,6 +2849,16 @@ fn filter_inputs(desc: Description) -> Description {
             .optional(),
     )
     .input(
+        ArgSpec::new("awaiting")
+            .summary(
+                "`person` for the items whose holder asked a question that waits for an \
+                 answer, or `dispatcher` for the items handed back and waiting for a check \
+                 (ledger #5263). Absent: no constraint. Any other value is refused.",
+            )
+            .class(v::ext::XSD_STRING)
+            .optional(),
+    )
+    .input(
         ArgSpec::new("deferred")
             .summary(
                 "include (default), exclude, or only; or a review mode over open deferred \
@@ -2972,6 +2982,23 @@ async fn revisit_candidates(
     Ok(out.join(" "))
 }
 
+/// `awaiting=person|dispatcher` (ledger #5263): the IRI the item must wait on. Any other value
+/// is refused in one sentence naming the two it takes, never read as "any".
+fn awaiting_filter(inv: &Invocation<'_>) -> Result<Option<String>> {
+    match inv.optional_str("awaiting")? {
+        None => Ok(None),
+        Some("person") => Ok(Some(v::iri::AWAITING_PERSON.to_string())),
+        Some("dispatcher") => Ok(Some(v::iri::AWAITING_DISPATCHER.to_string())),
+        Some(other) => Err(Error::InvalidArgument {
+            name: "awaiting".to_string(),
+            detail: format!(
+                "`{other}` is not a party an item waits on: awaiting= takes person (a question \
+                 waiting for an answer) or dispatcher (a hand-back waiting for a check)"
+            ),
+        }),
+    }
+}
+
 /// Validate filters even when no selected ledger is readable, without querying it.
 fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
     // Validate even if the selected ledgers contain no readable graph.
@@ -3003,6 +3030,7 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
             Some("none") => Holder::None,
             Some(name) => Holder::Named(name.to_string()),
         },
+        awaiting: awaiting_filter(inv)?,
         deferred: match inv.optional_str("deferred")?.unwrap_or("include") {
             "include" => Deferred::Include,
             "exclude" => Deferred::Exclude,

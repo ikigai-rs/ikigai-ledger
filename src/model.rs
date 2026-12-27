@@ -51,6 +51,11 @@ pub struct Filter {
     pub key: Option<String>,
     /// `any` (no constraint), `none` (unclaimed only), or a holder's name.
     pub holder: Holder,
+    /// Must wait on this party (`ledger:awaiting`), as its IRI:
+    /// [`AWAITING_PERSON`](crate::vocabulary::iri::AWAITING_PERSON) for `items awaiting=person`,
+    /// [`AWAITING_DISPATCHER`](crate::vocabulary::iri::AWAITING_DISPATCHER) for
+    /// `awaiting=dispatcher` (ledger #5263). `None` imposes no constraint.
+    pub awaiting: Option<String>,
     /// Whether deferred items are included.
     pub deferred: Deferred,
     /// The caller's calendar date for [`Deferred::Due`], `YYYY-MM-DD`, never a clock.
@@ -965,10 +970,12 @@ pub(crate) fn question_optional(var: &str) -> String {
         "OPTIONAL {{ {var} <{question}> true ; <{epoch}> ?questionEpoch ; <{on}> ?questionItem . \
          OPTIONAL {{ {var} <{holder}> ?questionHolder }} \
          OPTIONAL {{ {waiting} BIND(true AS ?questionWaiting) }} \
+         OPTIONAL {{ {ended} BIND(true AS ?questionEnded) }} \
          OPTIONAL {{ ?answerNote <{answers}> {var} ; <{grant}> ?answerGrant ; \
          <{created}> ?answeredAt . OPTIONAL {{ ?answerNote <{committer}> ?answeredBy }} }} }}\n\
          OPTIONAL {{ {var} <{answers}> ?answers }}",
         waiting = question_waiting(var, "?questionItem"),
+        ended = question_ended_unexplained(var, "?questionItem"),
         question = v::QUESTION,
         epoch = v::QUESTION_EPOCH,
         on = v::ON_ITEM,
@@ -1004,6 +1011,35 @@ pub(crate) fn question_waiting(question: &str, item: &str) -> String {
         claim_epoch = v::CLAIM_EPOCH,
         by = v::CLAIMED_BY,
         back = v::HAND_BACK,
+    )
+}
+
+/// The pattern that holds when the question `question` on `item` stopped waiting with nothing
+/// on the ledger to say what ended it (ledger #5263): its item is open and still claimed at
+/// the epoch the question was asked at, no longer awaits a person, no hand-back came after it
+/// and no note answers it. This host never leaves that shape (a remark leaves a waiting
+/// question standing); a host at 0.28.1 or older does, clearing the wait on any dispatcher
+/// comment. So the question is said to have ended with no answer, never to have been
+/// answered or withdrawn.
+pub(crate) fn question_ended_unexplained(question: &str, item: &str) -> String {
+    format!(
+        "{question} <{qepoch}> ?qeEpoch ; <{rev}> ?qeRevision . \
+         {item} <{status}> <{open}> ; <{claim_epoch}> ?qeEpoch ; <{by}> ?qeHolder . \
+         FILTER NOT EXISTS {{ {item} <{awaiting}> <{person}> }} \
+         FILTER NOT EXISTS {{ ?qeBack <{back}> true ; <{on}> {item} ; <{rev}> ?qeBackRevision . \
+         FILTER(?qeBackRevision > ?qeRevision) }} \
+         FILTER NOT EXISTS {{ ?qeAnswer <{answers}> {question} }}",
+        qepoch = v::QUESTION_EPOCH,
+        rev = v::ITEM_REVISION,
+        status = v::STATUS,
+        open = v::OPEN,
+        claim_epoch = v::CLAIM_EPOCH,
+        by = v::CLAIMED_BY,
+        awaiting = v::AWAITING,
+        person = v::iri::AWAITING_PERSON,
+        back = v::HAND_BACK,
+        on = v::ON_ITEM,
+        answers = v::ANSWERS,
     )
 }
 
@@ -1145,6 +1181,8 @@ pub(crate) fn question_of(row: &sparql::Row) -> Option<Question> {
             QuestionState::Answered
         } else if row.contains_key("questionWaiting") {
             QuestionState::Waiting
+        } else if row.contains_key("questionEnded") {
+            QuestionState::Ended
         } else {
             QuestionState::Withdrawn
         },
@@ -1216,15 +1254,20 @@ pub enum QuestionState {
     Answered,
     /// Ended without an answer: a hand-back, release, takeover, close or reopen.
     Withdrawn,
+    /// No longer waiting, with no answer and nothing on the ledger that says what ended it:
+    /// the shape a host at 0.28.1 or older leaves when a dispatcher's comment cleared the
+    /// wait (ledger #5263). Added after 0.28.1.
+    Ended,
 }
 
 impl QuestionState {
-    /// The JSON word: `waiting`, `answered` or `withdrawn`.
+    /// The JSON word: `waiting`, `answered`, `withdrawn` or `ended` (after 0.28.1).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Waiting => "waiting",
             Self::Answered => "answered",
             Self::Withdrawn => "withdrawn",
+            Self::Ended => "ended",
         }
     }
 }
@@ -1239,6 +1282,9 @@ impl Question {
             (QuestionState::Withdrawn, _) => {
                 "withdrawn, no longer waiting for an answer".to_string()
             }
+            (QuestionState::Ended, _) => "no longer waiting: the wait ended with no answer, \
+                 and nothing on the ledger says what ended it"
+                .to_string(),
         };
         format!(
             "question from {} at epoch {}, {state}",
@@ -1694,6 +1740,13 @@ fn filter_clauses(filter: &Filter) -> Result<String> {
         Holder::Named(name) => {
             clauses.push_str(&format!("?item <{}> {} .\n", v::CLAIMED_BY, literal(name)))
         }
+    }
+    if let Some(whom) = &filter.awaiting {
+        clauses.push_str(&format!(
+            "?item <{}> {} .\n",
+            v::AWAITING,
+            sparql::iri(whom, "awaiting")?
+        ));
     }
     match filter.deferred {
         Deferred::Include => {}
@@ -2812,6 +2865,74 @@ pub(crate) async fn blocks_edges(
     Ok(edges)
 }
 
+/// For each of `iris`, how many open items of this ledger it blocks (`ledger:blocks`), for
+/// the `blocking` count on `items` and `next` rows (ledger #5263). Read from the edges, so a
+/// blocked item counts however `next` excludes it (claimed, awaiting, deferred). Only the
+/// ledger's own graph is read, so another ledger's item never counts. An item that blocks
+/// no open item is absent.
+pub(crate) async fn blocking_counts<S: AsRef<str>>(
+    client: &StoreClient<'_, '_>,
+    iris: impl IntoIterator<Item = S>,
+) -> Result<BTreeMap<String, u64>> {
+    let mut counts: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for list in values_lists(iris)? {
+        let query = format!(
+            "SELECT DISTINCT ?item ?blocked WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "VALUES ?item {{ {list} }}\n?item <{blocks}> ?blocked .\n\
+                 ?blocked <{type_}> <{class}> ; <{status}> <{open}> .",
+                blocks = v::BLOCKS,
+                type_ = v::ext::TYPE,
+                class = v::ITEM_CLASS,
+                status = v::STATUS,
+                open = v::OPEN,
+            ))
+        );
+        for row in client.select(&query).await? {
+            if let (Some(item), Some(blocked)) = (row.get("item"), row.get("blocked")) {
+                counts
+                    .entry(item.value.clone())
+                    .or_default()
+                    .insert(blocked.value.clone());
+            }
+        }
+    }
+    Ok(counts
+        .into_iter()
+        .map(|(item, blocked)| (item, blocked.len() as u64))
+        .collect())
+}
+
+/// For each of `iris` that waits on someone, its `ledger:awaitingAt` as stored: when the
+/// question or hand-back began to wait (ledger #5263). The latest, should an out-of-band
+/// write leave several; an unreadable value reads as none.
+pub(crate) async fn awaiting_at_of<S: AsRef<str>>(
+    client: &StoreClient<'_, '_>,
+    iris: impl IntoIterator<Item = S>,
+) -> Result<BTreeMap<String, u64>> {
+    let mut at: BTreeMap<String, u64> = BTreeMap::new();
+    for list in values_lists(iris)? {
+        let query = format!(
+            "SELECT ?item ?at WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "VALUES ?item {{ {list} }}\n?item <{awaiting}> ?whom ; <{stamp}> ?at .",
+                awaiting = v::AWAITING,
+                stamp = v::AWAITING_AT,
+            ))
+        );
+        for row in client.select(&query).await? {
+            if let (Some(item), Some(when)) = (
+                row.get("item"),
+                row.get("at").and_then(|b| millis(&b.value)),
+            ) {
+                let entry = at.entry(item.value.clone()).or_insert(when);
+                *entry = (*entry).max(when);
+            }
+        }
+    }
+    Ok(at)
+}
+
 /// Which of `iris` are open items: only their status is read.
 pub(crate) async fn open_among<S: AsRef<str>>(
     client: &StoreClient<'_, '_>,
@@ -3422,7 +3543,7 @@ pub async fn find_comment_by_key(
     key: &str,
 ) -> Result<Option<Comment>> {
     let query = format!(
-        "SELECT ?c ?item ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?questionEpoch ?questionHolder ?questionWaiting ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?c LIMIT 1",
+        "SELECT ?c ?item ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?c LIMIT 1",
         client.in_graph(&format!(
             "?c <{key_p}> {key} ; <{type_}> <{class}> ; <{on}> ?item ; <{body}> ?body ; \
              <{created}> ?created .\nOPTIONAL {{ ?c <{author}> ?author }}\n{provenance}\n\
@@ -3557,7 +3678,7 @@ pub async fn load_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
             client.in_graph(&format!(
                 "VALUES ?item {{ {values} }}\n\
                  ?comment <{on_item}> ?item ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
@@ -3638,7 +3759,7 @@ pub async fn load_last_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers ?count {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers ?count {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
             client.in_graph(&format!(
                 "{{ SELECT ?item ?count ?top (MAX(STR(?atLatest)) AS ?latest) WHERE {{\n\
                  {{ SELECT ?item (MAX(?stamp) AS ?created) (MAX(?revision) AS ?top) \
@@ -3859,7 +3980,7 @@ pub async fn find_tombstone(
 /// `load_comments_for` breaks the tie the same way.
 pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<Comment>> {
     let query = format!(
-        "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
+        "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
         client.in_graph(&format!(
             "?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
              OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\

@@ -629,7 +629,8 @@ fn a_clean_ledger_has_a_clean_bill() {
             "unknown-state",
             "two-states",
             "awaiting-closed",
-            "awaiting-stale"
+            "awaiting-stale",
+            "question-stale"
         ])
     );
     let plain = source(&kernel, "urn:iki:ledger:doctor", &[]);

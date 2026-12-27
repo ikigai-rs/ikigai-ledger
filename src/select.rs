@@ -182,6 +182,14 @@ pub enum Excluded {
     /// Handed back by its worker (`comment handback=true`) and waiting for the dispatcher to
     /// check the evidence and close it, or reject it (ledger #1199). Added in 0.8.0.
     AwaitingDispatcher,
+    /// Its holder asked a question (`comment asks=true`) and waits, still holding its claim,
+    /// for a person to answer it (ledger #5263): never "stalled", whatever its lease says.
+    /// `holder` is the claim's holder, who asked. Added after 0.28.1; before, such an item
+    /// was excluded as [`Excluded::AwaitingDispatcher`].
+    AwaitingPerson {
+        /// Who holds the claim and asked.
+        holder: String,
+    },
     /// Deliberately not now.
     Deferred,
     /// One or more open items block it.
@@ -221,6 +229,7 @@ impl Excluded {
             Self::Claimed(_) => "claimed",
             Self::LeaseExpired { .. } => "lease-expired",
             Self::AwaitingDispatcher => "awaiting-dispatcher",
+            Self::AwaitingPerson { .. } => "awaiting-person",
             Self::Deferred => "deferred",
             Self::Blocked(_) | Self::BlockedAcross { .. } => "blocked",
             Self::ReadyCondition { .. } => "ready-condition",
@@ -247,6 +256,9 @@ impl Excluded {
                 sparql::iso8601(*expires)
             ),
             Excluded::AwaitingDispatcher => "handed back, awaiting the dispatcher".to_string(),
+            Excluded::AwaitingPerson { holder } => {
+                format!("waiting on a person to answer a question from {holder}")
+            }
             Excluded::Offered { waiter, ends } => {
                 format!("offered to {waiter} until {}", sparql::iso8601(*ends))
             }
@@ -621,9 +633,19 @@ async fn ready_inner(
         // "claimed by" the worker: true, and not what anyone should act on. Awaiting the
         // dispatcher is the state the dispatcher acts on, and it outlasts the claim (a
         // release leaves it), so the reason does not change when the worker lets go.
-        let why = if item.awaiting.is_some() {
-            // ★ Any `ledger:awaiting` value, not only the dispatcher's: an item waiting on
-            // someone is not ready for a worker, whoever the out-of-band write named.
+        let why = if let (Some(crate::vocabulary::iri::AWAITING_PERSON), Some(holder)) =
+            (item.awaiting.as_deref(), item.claimed_by.as_ref())
+        {
+            // A question waits for a person (ledger #5263), whatever the lease says: the
+            // holder ended its run and renews on resume, so it is neither claimed-and-working
+            // nor lease-expired. Without a holder (a wait an older host's release left) it
+            // falls through to the reason below.
+            Some(Excluded::AwaitingPerson {
+                holder: holder.clone(),
+            })
+        } else if item.awaiting.is_some() {
+            // ★ Any other `ledger:awaiting` value: an item waiting on someone is not ready
+            // for a worker, whoever the out-of-band write named.
             Some(Excluded::AwaitingDispatcher)
         } else if let Some(holder) = item.claimed_by.clone() {
             match (now, item.lease_expires) {

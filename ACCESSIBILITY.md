@@ -56,6 +56,21 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   that leaves a question waiting now says how to answer it: `; the question is still waiting: a
   comment does not answer it, a note with answers=<question> does, and a release, close or
   hand-back ends it`.
+- **Waiting on a person** (ledger #5263): `next` says why it left out a question's item in
+  words, `acme#1 waiting on a person to answer a question from worker-1`
+  (`tests/question.rs::a_question_is_listed_not_stalled`). The doctor's `question-stale`
+  says `acme#1's question <iri> from worker-1 has waited for an answer for 0h 3m 44s (since
+  <time>)` with a remedy naming the note to send (same test). A question whose wait an older
+  host ended says `question from worker-1 at epoch 1, no longer waiting: the wait ended with no
+  answer, and nothing on the ledger says what ended it`, and an answer to it is refused with
+  `acme#1's question <iri> no longer waits for an answer: its wait ended with no answer, and
+  nothing on the ledger says what ended it, so nothing was written. Send a note without
+  `answers=` to add to the record`
+  (`tests/question.rs::upgrade_a_wait_an_older_host_ended_says_only_what_the_ledger_proves`).
+  `items awaiting=` with another value is refused with `` `anyone` is not a party an item waits
+  on: awaiting= takes person (a question waiting for an answer) or dispatcher (a hand-back
+  waiting for a check) `` (`tests/question.rs::an_unknown_awaiting_value_is_refused`). Every
+  state is a word; none is a color or a sign alone.
 - **Listings** (`items`, `ledgers`, `count`): item lines and a total (`3 item(s)`); `count`
   answers a bare number. `items ledgers=alpha,beta` combines readable selected ledgers
   into one filtered page, keeping each row's existing `alpha#12` display (`#12` for

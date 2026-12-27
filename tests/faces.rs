@@ -330,7 +330,8 @@ fn the_json_item_document_is_schema_1() {
       "claimed_dates": []
     },
     "omitted": [],
-    "closed_at": null
+    "closed_at": null,
+    "blocking": 1
   }
 }"##
     );
@@ -634,7 +635,8 @@ fn the_json_next_document_is_schema_1() {
           "claimed_dates": []
         },
         "omitted": [],
-        "closed_at": null
+        "closed_at": null,
+        "blocking": 1
       }
     }
   ]
@@ -905,7 +907,7 @@ fn plain_readability_doctor_remedies_name_the_finding_without_indentation() {
         "doctor: default (lifecycle kata-flight): 1 problem(s)\n\n\
          \x20 orphaned       #1 is held by satellite (a machine claim) in `filed`, which is not in flight\n\
          \x20 remedy for orphaned on #1: release it (`delete urn:iki:ledger:claim item=1`), or move it into flight (`sink urn:iki:ledger:default::item:1:state from=filed to=<an in-flight state>`)\n\n\
-         checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale at 2026-09-15T00:00:00.000Z\n"
+         checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale, question-stale at 2026-09-15T00:00:00.000Z\n"
     );
     assert!(doctor
         .lines()

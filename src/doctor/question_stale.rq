@@ -1,0 +1,21 @@
+# Candidates for QUESTION-STALE (ledger #5263): each question still waiting for an answer,
+# with when it was asked. Rust compares its age to the requested duration and uses younger
+# candidates to bound the cache at the moment they become stale. Waiting is
+# model::question_waiting: the item awaits a person and is claimed at the epoch the question
+# was asked at, no hand-back came after it and no note answers it. Oldest question first.
+PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
+PREFIX dcterms: <http://purl.org/dc/terms/>
+SELECT ?item ?number ?holder ?question ?since WHERE {
+  GRAPH $GRAPH {
+    ?item a ledger:Item ; ledger:number ?number ; ledger:status ledger:open ;
+          ledger:awaiting <urn:iki:ledger:awaiting:person> ;
+          ledger:claimEpoch ?epoch ; ledger:claimedBy ?holder .
+    ?question ledger:question true ; ledger:onItem ?item ; ledger:questionEpoch ?epoch ;
+              ledger:itemRevision ?revision ; dcterms:created ?since .
+    FILTER NOT EXISTS {
+      ?back ledger:handBack true ; ledger:onItem ?item ; ledger:itemRevision ?backRevision .
+      FILTER(?backRevision > ?revision)
+    }
+    FILTER NOT EXISTS { ?answer ledger:answers ?question }
+  }
+} ORDER BY ?number ?since

@@ -461,6 +461,19 @@ pub struct Item {
     /// (`ledger:closedAtSource`); absent otherwise. Added with `closed_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at_source: Option<String>,
+    /// When the item began to wait (`ledger:awaitingAt`), in the format of `created`: the time
+    /// its question set it awaiting a person, or its hand-back awaiting the dispatcher. Absent
+    /// from an item that waits for nobody, and from one whose wait has no stored time (a
+    /// hand-back from before 0.13.1). Added after 0.28.1 (ledger #5263); `#[serde(default)]`,
+    /// so an earlier document reads with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_at: Option<String>,
+    /// How many open items of this ledger this one blocks (`ledger:blocks`), counted however
+    /// `next` excludes them: a blocked item that is also claimed counts. Absent when it is 0,
+    /// so a row that blocks nothing is byte for byte what it was. Added after 0.28.1 (ledger
+    /// #5263); `#[serde(default)]`, so an earlier document reads with 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub blocking: u64,
     /// Where this row matched the read's text search (`text=`, `search=`, over the fields
     /// `match=` names): one [`Match`] per field that holds a term, in the order title, body,
     /// comments (ledger #3803). Found from the item's own text, so it is there when `omit=`
@@ -799,13 +812,14 @@ pub struct Ranking {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Exclusion {
-    /// `claimed`, `lease-expired`, `awaiting-dispatcher` (since 0.8.0), `deferred`,
+    /// `claimed`, `lease-expired`, `awaiting-dispatcher` (since 0.8.0), `awaiting-person`
+    /// (after 0.28.1, ledger #5263: a question waits for a person), `deferred`,
     /// `blocked`, `ready-condition`, or `offered` (since 0.26.4: released to a waiter in its claim queue).
     pub why: String,
     /// The plain face's sentence (`blocked by #3`).
     pub reason: String,
-    /// The holder, when `why` is `claimed` or `lease-expired`; the waiter it is offered to,
-    /// when `why` is `offered`.
+    /// The holder, when `why` is `claimed`, `lease-expired` or `awaiting-person` (who asked);
+    /// the waiter it is offered to, when `why` is `offered`.
     pub holder: Option<String>,
     /// When the lease ran out, when `why` is `lease-expired` (added in 0.5.0); when the offer
     /// ends, when `why` is `offered`.
@@ -1557,6 +1571,8 @@ pub(crate) fn item(
         closed_at: item.closed_at.map(sparql::iso8601),
         closed_at_source: (item.closed_at.is_some() && item.closed_at_claimed)
             .then(|| crate::attribution::IMPORT.to_string()),
+        awaiting_at: None,
+        blocking: 0,
         matches: matches
             .into_iter()
             .map(|hit| Match {
@@ -1647,15 +1663,40 @@ pub(crate) async fn items(
         Comments::None => BTreeMap::new(),
     };
     let mut matches = model::matches_for(client, filter, items).await?;
+    // ★ Two small reads (ledger #5263): the open items each row blocks, and when each waiting
+    // row began to wait. The second runs only over rows that wait.
+    let blocking = model::blocking_counts(client, &iris).await?;
+    let waiting: Vec<&str> = items
+        .iter()
+        .filter(|i| i.awaiting.is_some())
+        .map(|i| i.iri.as_str())
+        .collect();
+    let since = if waiting.is_empty() {
+        BTreeMap::new()
+    } else {
+        model::awaiting_at_of(client, waiting).await?
+    };
     Ok(items
         .iter()
         .map(|i| {
             let (carried, more) = comments.remove(&i.iri).unwrap_or_default();
             let more = more || shape.comments == Comments::None;
             let hits = matches.remove(&i.iri).unwrap_or_default();
-            item(i, &numbers, &foreign, &carried, shape, more, hits)
+            let mut row = item(i, &numbers, &foreign, &carried, shape, more, hits);
+            row.blocking = blocking.get(&i.iri).copied().unwrap_or_default();
+            row.awaiting_at = i
+                .awaiting
+                .is_some()
+                .then(|| since.get(&i.iri).copied().map(sparql::iso8601))
+                .flatten();
+            row
         })
         .collect())
+}
+
+/// For `skip_serializing_if`: a count of 0 is left out.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// `next`'s document.
@@ -1696,6 +1737,9 @@ pub(crate) async fn next(
                     Some(sparql::iso8601(*expires)),
                 ),
                 Excluded::AwaitingDispatcher => ("awaiting-dispatcher", None, Vec::new(), None),
+                Excluded::AwaitingPerson { holder } => {
+                    ("awaiting-person", Some(holder.clone()), Vec::new(), None)
+                }
                 Excluded::Deferred => ("deferred", None, Vec::new(), None),
                 Excluded::ReadyCondition { .. } => ("ready-condition", None, Vec::new(), None),
                 Excluded::Blocked(numbers) => ("blocked", None, numbers.clone(), None),

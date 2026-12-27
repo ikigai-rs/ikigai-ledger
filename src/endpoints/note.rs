@@ -413,6 +413,11 @@ pub(super) async fn check_answer(
              hand-back, release, takeover, close or reopen ended it, so nothing was written. \
              Send a note without `answers=` to add to the record"
         ))),
+        (model::QuestionState::Ended, _) => Err(Error::Conflict(format!(
+            "{short}'s question {question} no longer waits for an answer: its wait ended with \
+             no answer, and nothing on the ledger says what ended it, so nothing was written. \
+             Send a note without `answers=` to add to the record"
+        ))),
     }
 }
 
