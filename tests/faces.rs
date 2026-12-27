@@ -329,7 +329,8 @@ fn the_json_item_document_is_schema_1() {
       "committed": "2026-09-15T00:00:00.000Z",
       "claimed_dates": []
     },
-    "omitted": []
+    "omitted": [],
+    "closed_at": null
   }
 }"##
     );
@@ -379,7 +380,8 @@ fn the_json_items_document_is_schema_1() {
       "state": "filed",
       "awaiting": null,
       "raised": null,
-      "omitted": []
+      "omitted": [],
+      "closed_at": null
     },
     {
       "number": 3,
@@ -417,7 +419,8 @@ fn the_json_items_document_is_schema_1() {
       "state": "filed",
       "awaiting": null,
       "raised": null,
-      "omitted": []
+      "omitted": [],
+      "closed_at": "2026-09-15T00:00:00.000Z"
     }
   ],
   "unreadable": []
@@ -505,7 +508,8 @@ fn the_json_next_document_is_schema_1() {
         "state": "filed",
         "awaiting": null,
         "raised": null,
-        "omitted": []
+        "omitted": [],
+        "closed_at": null
       }
     }
   ],
@@ -545,7 +549,8 @@ fn the_json_next_document_is_schema_1() {
         "state": "filed",
         "awaiting": null,
         "raised": null,
-        "omitted": []
+        "omitted": [],
+        "closed_at": null
       }
     },
     {
@@ -628,7 +633,8 @@ fn the_json_next_document_is_schema_1() {
           "committed": "2026-09-15T00:00:00.000Z",
           "claimed_dates": []
         },
-        "omitted": []
+        "omitted": [],
+        "closed_at": null
       }
     }
   ]

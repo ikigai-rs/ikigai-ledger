@@ -14,6 +14,14 @@
   `item.awaiting` gains `"person"`; a comment gains `"kind": "question"` with `epoch`, `holder`
   and `state` (`waiting`, `answered`, `withdrawn`). A comment's write answer gains `question`
   when the comment left a question waiting. `ledger:questionChoice` is reserved and not written.
+- The JSON of an item says when it closed (ledger #5285): `closed_at`, the stored
+  `ledger:closedAt` in the format of `created`, or `null` while open or when no date is stored
+  (never another date in its place), and `closed_at_source: "import"` only for an imported
+  date. On `item:{id}` and on every `items` and `next` row, read in the list's existing query
+  (no measurable cost at 5,000 items). A reopened item shows `null`; closed again, the latest
+  close. The plain face of a closed item gains a `closed:` line after `updated:`. The public
+  struct `model::Item` gains `closed_at` and `closed_at_claimed`, and `json::Item`
+  `closed_at` and `closed_at_source`: code that builds `model::Item` literally adds them.
 - The public struct `model::Comment` gains the field `question` (`Option<model::Question>`), and
   `json::Answer` the field `question`: code that builds either literally adds them.
 

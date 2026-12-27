@@ -352,6 +352,14 @@ pub struct Item {
     /// Whether [`modified`](Item::modified) is still an authored date an import principal
     /// claimed: true only until the next write stamps the kernel's time.
     pub modified_claimed: bool,
+    /// When the item last closed (`ledger:closedAt`), milliseconds since the epoch: `None` while
+    /// it is open, and for a closed item with no readable stored date. Never stood in for by
+    /// another date (ledger #5285). A close replaces it and a reopen retracts it, so the store
+    /// holds at most one; should an out-of-band write leave several, the latest is read.
+    pub closed_at: Option<u64>,
+    /// Whether [`closed_at`](Item::closed_at) is a date an import principal claimed
+    /// (`ledger:closedAtSource "import"`).
+    pub closed_at_claimed: bool,
     /// Milliseconds since the epoch.
     ///
     /// ⚠ **A stand-in when [`defects`](Item::defects) names `dcterms:created`**: the item's
@@ -526,6 +534,15 @@ impl Item {
             sparql::iso8601(self.modified),
             claimed_date(self.modified_claimed)
         ));
+        // Only when the store holds the date, so an open item, and a closed one without the
+        // date, render as before (ledger #5285).
+        if let Some(closed) = self.closed_at {
+            out.push_str(&format!(
+                "  closed:   {}{}\n",
+                sparql::iso8601(closed),
+                claimed_date(self.closed_at_claimed)
+            ));
+        }
         // Who, the git way (ledger #2827): the author verified or claimed, and the committer
         // the door stamped. Each only when there is one, so an item filed without either
         // renders as it did before.
@@ -2451,7 +2468,7 @@ async fn load_counted(
         "SELECT ?item ?kind ?number ?title ?body ?status ?reason ?priority ?deferred ?author \
          ?revision ?raised ?key ?holder ?purpose ?created ?modified ?state ?claimKind ?lease ?expires \
          ?principal ?epoch ?awaiting ?authorSource ?committer ?committedAt ?createdSource \
-         ?modifiedSource ?claimedModified{listed} WHERE {{ {count}{start}{}{end} }}{order}",
+         ?modifiedSource ?claimedModified ?closedAt ?closedAtSource{listed} WHERE {{ {count}{start}{}{end} }}{order}",
         client.in_graph(&format!(
             "{page}{values}{lead}?item <{type_}> <{item_class}> ;\n  <{number}> ?number ;\n  <{title}> ?title ;\n  \
              <{status}> ?status .\n\
@@ -2480,7 +2497,9 @@ async fn load_counted(
              OPTIONAL {{ ?item <{committed_at}> ?committedAt }}\n\
              OPTIONAL {{ ?item <{created_source}> ?createdSource }}\n\
              OPTIONAL {{ ?item <{modified_source}> ?modifiedSource }}\n\
-             OPTIONAL {{ ?item <{claimed_modified}> ?claimedModified }}\n{filters}",
+             OPTIONAL {{ ?item <{claimed_modified}> ?claimedModified }}\n\
+             OPTIONAL {{ ?item <{closed_at}> ?closedAt }}\n\
+             OPTIONAL {{ ?item <{closed_at_source}> ?closedAtSource }}\n{filters}",
             type_ = v::ext::TYPE,
             item_class = v::ITEM_CLASS,
             number = v::NUMBER,
@@ -2511,6 +2530,8 @@ async fn load_counted(
             created_source = v::CREATED_SOURCE,
             modified_source = v::MODIFIED_SOURCE,
             claimed_modified = v::CLAIMED_MODIFIED,
+            closed_at = v::CLOSED_AT,
+            closed_at_source = v::CLOSED_AT_SOURCE,
         ))
         )
     };
@@ -2917,7 +2938,7 @@ pub async fn load_item(client: &StoreClient<'_, '_>, iri: &str) -> Result<Option
         "SELECT ?item ?kind ?number ?title ?body ?status ?reason ?priority ?deferred ?author \
          ?revision ?raised ?key ?holder ?purpose ?created ?modified ?state ?claimKind ?lease ?expires \
          ?principal ?epoch ?awaiting ?authorSource ?committer ?committedAt ?createdSource \
-         ?modifiedSource ?claimedModified WHERE {{ {} }} \
+         ?modifiedSource ?claimedModified ?closedAt ?closedAtSource WHERE {{ {} }} \
          ORDER BY DESC({RECENCY})",
         client.in_graph(&format!(
             "BIND({subject} AS ?item)\n\
@@ -2948,7 +2969,9 @@ pub async fn load_item(client: &StoreClient<'_, '_>, iri: &str) -> Result<Option
              OPTIONAL {{ ?item <{committed_at}> ?committedAt }}\n\
              OPTIONAL {{ ?item <{created_source}> ?createdSource }}\n\
              OPTIONAL {{ ?item <{modified_source}> ?modifiedSource }}\n\
-             OPTIONAL {{ ?item <{claimed_modified}> ?claimedModified }}",
+             OPTIONAL {{ ?item <{claimed_modified}> ?claimedModified }}\n\
+             OPTIONAL {{ ?item <{closed_at}> ?closedAt }}\n\
+             OPTIONAL {{ ?item <{closed_at_source}> ?closedAtSource }}",
             subject = sparql::iri(iri, "item")?,
             type_ = v::ext::TYPE,
             item_class = v::ITEM_CLASS,
@@ -2980,6 +3003,8 @@ pub async fn load_item(client: &StoreClient<'_, '_>, iri: &str) -> Result<Option
             created_source = v::CREATED_SOURCE,
             modified_source = v::MODIFIED_SOURCE,
             claimed_modified = v::CLAIMED_MODIFIED,
+            closed_at = v::CLOSED_AT,
+            closed_at_source = v::CLOSED_AT_SOURCE,
         ))
     );
     let rows = client.select(&query).await?;
@@ -4001,6 +4026,21 @@ fn item_from_rows(rows: &[&Row]) -> Option<Item> {
                 (Some(m), None) => committed_at.is_some_and(|c| m < c),
                 _ => false,
             },
+        // ★ Only while closed, and only the stored date: no other date stands in (ledger
+        // #5285). An unreadable value reads as none.
+        closed_at: if row.get("status")?.value == v::OPEN {
+            None
+        } else {
+            rows.iter()
+                .filter_map(|row| row.get("closedAt"))
+                .filter_map(|b| millis(&b.value))
+                .max()
+        },
+        closed_at_claimed: row.get("status")?.value != v::OPEN
+            && rows.iter().any(|row| {
+                row.get("closedAtSource")
+                    .is_some_and(|b| b.value == crate::attribution::IMPORT)
+            }),
         // Each stands in for the other: created ≤ modified, so a missing `created` is at
         // most the `modified`, and a missing `modified` is at least the `created`. Neither
         // is invented, and with neither readable there is no true time to show.
@@ -4122,6 +4162,8 @@ mod tests {
             committed_at: None,
             created_claimed: false,
             modified_claimed: false,
+            closed_at: None,
+            closed_at_claimed: false,
             created: 1_757_700_000_000,
             modified: 1_757_700_000_000,
             labels: vec!["module".to_string()],

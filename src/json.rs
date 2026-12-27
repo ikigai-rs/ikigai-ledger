@@ -42,7 +42,8 @@
 //!                "iri": "urn:iki:ledger:default:item:01m491qbh6e51p14abcdefh"}}],
 //!     "comments": [{"id": "urn:iki:ledger:default:comment:01m491qbh6e51p14abcdefj",
 //!                   "author": "chris", "time": "2026-09-15T00:00:00.000Z",
-//!                   "text": "looked at it"}]
+//!                   "text": "looked at it"}],
+//!     "closed_at": null
 //!   }
 //! }"##;
 //! let doc: ItemDocument = serde_json::from_str(served).unwrap();
@@ -52,6 +53,9 @@
 //! assert_eq!(doc.item.links[0].kind, "blocks");
 //! assert_eq!(doc.item.links[0].target.number, Some(13));
 //! assert_eq!(doc.item.claim.as_ref().unwrap().holder, "satellite");
+//! // Open, so no close date; `closed_at_source` is absent unless the date was imported.
+//! assert_eq!(doc.item.closed_at, None);
+//! assert_eq!(doc.item.closed_at_source, None);
 //! // A field this version does not know is ignored, which is what makes adding one safe.
 //! let newer = served.replacen("\"schema\": 1,", "\"schema\": 1, \"later\": true,", 1);
 //! assert!(serde_json::from_str::<ItemDocument>(&newer).is_ok());
@@ -99,9 +103,13 @@
 //! let earlier = served.replacen(r#", "omitted": ["attribution", "body", "comments"]"#, "", 1);
 //! let earlier: ItemsDocument = serde_json::from_str(&earlier).unwrap();
 //! assert!(earlier.items[0].omitted.is_empty());
-//! // And the field is serialized last, after every earlier one.
+//! // And the field is serialized after every earlier one; only `closed_at`, added later,
+//! // follows it.
 //! let json = serde_json::to_string(row).unwrap();
-//! assert!(json.ends_with(r#","omitted":["attribution","body","comments"]}"#), "{json}");
+//! assert!(
+//!     json.ends_with(r#","omitted":["attribution","body","comments"],"closed_at":null}"#),
+//!     "{json}"
+//! );
 //! ```
 //!
 //! With `comments=none` or `omit=comments` the comments query is not run at all; with
@@ -418,6 +426,18 @@ pub struct Item {
     /// `[]`.
     #[serde(default)]
     pub omitted: Vec<String>,
+    /// When the item closed: the stored `ledger:closedAt`, in the format of `created`; `null`
+    /// while it is open, and for a closed item with no stored date (one closed before the
+    /// ledger stored it, and never backfilled). Never another date in its place, so unlike
+    /// `modified` a later comment does not move it. After a reopen and a second close it is the
+    /// second close. Added after 0.28.1 (ledger #5285), after `omitted` so every earlier field
+    /// keeps its place; `#[serde(default)]`, so an earlier document reads with `null`.
+    #[serde(default)]
+    pub closed_at: Option<String>,
+    /// `"import"` when `closed_at` is a date an import principal claimed at its source
+    /// (`ledger:closedAtSource`); absent otherwise. Added with `closed_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at_source: Option<String>,
     /// Where this row matched the read's text search (`text=`, `search=`, over the fields
     /// `match=` names): one [`Match`] per field that holds a term, in the order title, body,
     /// comments (ledger #3803). Found from the item's own text, so it is there when `omit=`
@@ -1500,6 +1520,9 @@ pub(crate) fn item(
         .filter(|(_, left_out)| *left_out)
         .map(|(word, _)| word.to_string())
         .collect(),
+        closed_at: item.closed_at.map(sparql::iso8601),
+        closed_at_source: (item.closed_at.is_some() && item.closed_at_claimed)
+            .then(|| crate::attribution::IMPORT.to_string()),
         matches: matches
             .into_iter()
             .map(|hit| Match {

@@ -187,9 +187,14 @@ fn the_default_is_the_whole_item_with_nothing_omitted() {
     for (_, row) in &rows {
         assert_eq!(row["omitted"], json!([]), "{row}");
     }
-    // `omitted` is the last field of every row, in the served bytes.
+    // `omitted` is the last field of every row in the served bytes but for `closed_at`, which
+    // was added after it (ledger #5285); these rows are open, so it is `null`.
     let raw = source(&kernel, "urn:iki:ledger:items", &[JSON]);
-    assert_eq!(raw.matches(r#","omitted":[]}"#).count(), 3, "{raw}");
+    assert_eq!(
+        raw.matches(r#","omitted":[],"closed_at":null}"#).count(),
+        3,
+        "{raw}"
+    );
     // The defaults, named, are the same document.
     assert_eq!(
         read(

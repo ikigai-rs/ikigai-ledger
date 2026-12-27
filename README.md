@@ -1240,8 +1240,18 @@ object is the same wherever it appears:
   "children":[{"number":14,"display":"#14","iri":"urn:iki:ledger:default:item:01m7…"}],
   "comments":[{"id":"urn:iki:ledger:default:comment:01m6…","author":"chris",
                "time":"2026-09-15T00:00:00.000Z","text":"looked at it"}],
-  "defects":[],"state":"filed","awaiting":null}}
+  "defects":[],"state":"filed","awaiting":null,"raised":null,"omitted":[],"closed_at":null}}
 ```
+
+`closed_at` is when the item closed: the stored `ledger:closedAt`, in the format of `created`.
+It is `null` while the item is open, and for a closed item the ledger holds no date for (one
+closed before it stored one, and never backfilled); no other date ever stands in for it, so
+unlike `modified` a later comment does not move it. A reopen removes the date, so a reopened
+item shows `null`, and an item closed, reopened and closed again shows the second close.
+`closed_at_source` is `"import"` when an import principal dated the close at its source
+(`close closed-at=`), and absent otherwise. Both are on `item:{id}` and on every row of `items`
+and `next` (since 0.28.2, ledger #5285). The plain face of a closed item shows the same date in
+a `closed:` line after `updated:`, marked `(claimed)` when it was imported.
 
 `state` is the item's lifecycle state: `filed` when it holds none, and `null` only when an
 out-of-band write left it holding several (see "Lifecycle state"). `awaiting` is `dispatcher`
