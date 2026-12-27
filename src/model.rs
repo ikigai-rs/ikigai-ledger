@@ -1078,8 +1078,8 @@ pub(crate) fn answer_grace(item: &str, ends: &str) -> String {
 }
 
 /// The pattern that holds while `item` is inside the grace after an answer at `now` (a SPARQL
-/// term): [`answer_grace`] ends after it. Used as `FILTER NOT EXISTS { … }` beside a lease
-/// that ran out, it is the rule "run out at the later of the lease and the grace".
+/// term): [`answer_grace`] ends after it. Used as `MINUS { … }` beside a lease that ran out,
+/// with `item` a variable both sides bind, it is the rule "run out at the later of the lease and the grace".
 pub(crate) fn in_answer_grace(item: &str, now: &str) -> String {
     format!(
         "{} FILTER(?graceEnds > {now})",

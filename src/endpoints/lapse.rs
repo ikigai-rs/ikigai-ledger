@@ -140,14 +140,16 @@ fn recorded_pattern(item: &str, event: &str) -> String {
     )
 }
 
-/// The pattern "`item` is stalled at `now`": held on a run-out lease ([`run_out_pattern`]) and
+/// The pattern "`?item` is stalled at `now`": held on a run-out lease ([`run_out_pattern`]) and
 /// not inside the grace after an answer (`model::answer_grace`, ledger #5301), so a claim runs
-/// out at the later of the two. `next` and the doctor read the same rule.
-fn stalled_pattern(item: &str, now: u64) -> String {
+/// out at the later of the two. `next` and the doctor read the same rule. MINUS, never
+/// `FILTER NOT EXISTS`: the store would search every question of the ledger once for each
+/// run-out claim (4 s for 136 claims over 3,000 questions, against 57 ms).
+fn stalled_pattern(now: u64) -> String {
     format!(
-        "{}FILTER NOT EXISTS {{ {} }}\n",
-        run_out_pattern(item, now),
-        model::in_answer_grace(item, &datetime(now))
+        "{}MINUS {{ {} }}\n",
+        run_out_pattern("?item", now),
+        model::in_answer_grace("?item", &datetime(now))
     )
 }
 
@@ -179,7 +181,7 @@ async fn stalled(client: &StoreClient<'_, '_>, now: u64) -> Result<Vec<Found>> {
         client.in_graph(&format!(
             "{}?item <{number}> ?number .\nOPTIONAL {{ ?item <{title}> ?title }}\n\
              OPTIONAL {{ {} }}",
-            stalled_pattern("?item", now),
+            stalled_pattern(now),
             recorded_pattern("?item", "?lapse"),
             number = v::NUMBER,
             title = v::ext::TITLE,
