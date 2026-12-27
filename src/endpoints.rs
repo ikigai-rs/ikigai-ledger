@@ -1963,7 +1963,11 @@ async fn write_keyed_comment(
                 "{open} {}",
                 client.in_graph(&format!(
                     "{} {}",
-                    model::question_waiting_in(&format!("<{question}>"), &format!("<{item}>"), lists),
+                    model::question_waiting_in(
+                        &format!("<{question}>"),
+                        &format!("<{item}>"),
+                        lists
+                    ),
                     lists.unchanged()
                 ))
             )
