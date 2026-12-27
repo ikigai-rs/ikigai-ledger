@@ -1875,3 +1875,344 @@ fn a_dispatchers_comment_clears_a_handback_at_scale() {
     comment(&kernel, &dispatcher(), &[("content", "Not yet")]).unwrap();
     assert_ne!(awaiting(&kernel), "dispatcher");
 }
+
+// ----------------------------------------- step 3 (ledger #5263): listed, never stalled
+
+fn json_of(kernel: &Kernel, resource: &str, args: &[(&str, &str)]) -> serde_json::Value {
+    let mut all = vec![("as", "application/json")];
+    all.extend_from_slice(args);
+    serde_json::from_str(&source(kernel, resource, &all)).expect("JSON")
+}
+
+fn listed(kernel: &Kernel, whom: &str) -> Vec<i64> {
+    json_of(kernel, &at("items"), &[("awaiting", whom)])["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .map(|row| row["number"].as_i64().expect("a number"))
+        .collect()
+}
+
+fn doctor_checks(kernel: &Kernel, args: &[(&str, &str)]) -> Vec<String> {
+    json_of(kernel, &at("doctor"), args)["problems"]
+        .as_array()
+        .expect("problems")
+        .iter()
+        .map(|p| p["check"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// `next`'s exclusion of item 1, as JSON.
+fn excluded_one(kernel: &Kernel) -> serde_json::Value {
+    json_of(kernel, &at("next"), &[])["excluded"]
+        .as_array()
+        .expect("excluded")
+        .iter()
+        .find(|e| e["item"]["number"] == 1)
+        .cloned()
+        .expect("item 1 is excluded")
+}
+
+/// Reads until the one-second lease of [`claimed`] has run out (a second per reading).
+fn let_the_lease_expire(kernel: &Kernel) {
+    for _ in 0..3 {
+        source(kernel, &at("items"), &[]);
+    }
+}
+
+/// ★ The item's "done when": with its lease expired, a question's item is listed by
+/// `items awaiting=person`, excluded by `next` as `awaiting-person`, absent from `stalled`
+/// and from the doctor's `lease-expired`, and in `question-stale` only past the threshold.
+#[test]
+fn a_question_is_listed_not_stalled() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Keep the old column?").unwrap();
+    let_the_lease_expire(&kernel);
+    assert!(item_json(&kernel)["item"]["claim"]["expires"]
+        .as_str()
+        .is_some());
+
+    assert_eq!(listed(&kernel, "person"), [1]);
+    assert!(listed(&kernel, "dispatcher").is_empty());
+
+    let excluded = excluded_one(&kernel);
+    assert_eq!(excluded["why"], "awaiting-person", "{excluded}");
+    assert_eq!(excluded["holder"], "worker-1", "{excluded}");
+    assert_eq!(
+        excluded["reason"],
+        "waiting on a person to answer a question from worker-1"
+    );
+    let plain = source(&kernel, &at("next"), &[]);
+    assert!(
+        plain.contains("acme#1 waiting on a person to answer a question from worker-1"),
+        "{plain}"
+    );
+
+    let stalled = json_of(&kernel, &at("stalled"), &[]);
+    assert_eq!(stalled["stalled"], serde_json::json!([]), "{stalled}");
+
+    let checks = doctor_checks(&kernel, &[("question-age", "1h")]);
+    assert!(!checks.contains(&"lease-expired".to_string()), "{checks:?}");
+    assert!(
+        !checks.contains(&"question-stale".to_string()),
+        "{checks:?}"
+    );
+    let report = json_of(&kernel, &at("doctor"), &[("question-age", "1s")]);
+    // (`orphaned` is this test's lifecycle: the item was never moved into flight.)
+    let problems: Vec<_> = report["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["check"] != "orphaned")
+        .cloned()
+        .collect();
+    assert_eq!(problems.len(), 1, "{report}");
+    assert_eq!(problems[0]["check"], "question-stale");
+    let detail = problems[0]["detail"].as_str().unwrap();
+    let question = question_iris(&kernel).remove(0);
+    assert!(
+        detail.starts_with(&format!(
+            "acme#1's question {question} from worker-1 has waited for an answer for "
+        )),
+        "{detail}"
+    );
+    assert!(report["checks"]
+        .as_array()
+        .unwrap()
+        .contains(&serde_json::json!("question-stale")));
+    let plain = source(&kernel, &at("doctor"), &[("question-age", "1s")]);
+    assert!(plain.contains("question-stale"), "{plain}");
+    assert!(plain.contains("has waited for an answer for"), "{plain}");
+}
+
+/// A handed-back item is reported exactly as before: `awaiting-dispatcher` in `next`, no
+/// holder, and the old sentence; and it is what `items awaiting=dispatcher` lists.
+#[test]
+fn a_handed_back_item_is_reported_as_before() {
+    let kernel = claimed();
+    comment(
+        &kernel,
+        &worker(A),
+        &[("content", "Evidence: CI green"), ("handback", "true")],
+    )
+    .unwrap();
+    let excluded = excluded_one(&kernel);
+    assert_eq!(excluded["why"], "awaiting-dispatcher", "{excluded}");
+    assert_eq!(excluded["reason"], "handed back, awaiting the dispatcher");
+    assert!(excluded.get("holder").is_none_or(|h| h.is_null()));
+    assert_eq!(listed(&kernel, "dispatcher"), [1]);
+    assert!(listed(&kernel, "person").is_empty());
+    assert_eq!(
+        item_json(&kernel)["item"]["awaiting_at"]
+            .as_str()
+            .unwrap()
+            .replace(".000Z", "Z"),
+        awaiting_at(&kernel)
+    );
+}
+
+/// `awaiting_at` is the stored `ledger:awaitingAt`, on the item and on its rows, and absent
+/// from an item that waits for nobody.
+#[test]
+fn awaiting_at_is_the_stored_stamp_and_absent_without_a_wait() {
+    let kernel = claimed();
+    let item = item_json(&kernel)["item"].clone();
+    assert!(item.get("awaiting_at").is_none(), "{item}");
+    let raw = source(&kernel, &at("items"), &[("as", "application/json")]);
+    assert!(!raw.contains("awaiting_at"), "{raw}");
+
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let stored = awaiting_at(&kernel);
+    let served = item_json(&kernel)["item"]["awaiting_at"]
+        .as_str()
+        .expect("awaiting_at")
+        .replace(".000Z", "Z");
+    assert_eq!(served, stored);
+    let row = &json_of(&kernel, &at("items"), &[("awaiting", "person")])["items"][0];
+    assert_eq!(
+        row["awaiting_at"].as_str().unwrap().replace(".000Z", "Z"),
+        stored
+    );
+
+    // Answered: the item waits for nobody again, and the field is gone.
+    let question = question_iris(&kernel).remove(0);
+    answer(&kernel, &dispatcher(), "1", &question, "This one.").unwrap();
+    assert!(item_json(&kernel)["item"].get("awaiting_at").is_none());
+}
+
+/// A claimed item that is also blocked counts toward its blocker's `blocking`, on `items`
+/// and on `next`, though `next` excludes it as claimed.
+#[test]
+fn a_claimed_blocked_item_counts_toward_blocking() {
+    let kernel = claimed(); // #1, claimed by worker-1
+    sink(&kernel, &at("append"), &[("content", "The blocker")]); // #2
+    sink(&kernel, &at("append"), &[("content", "Closed one")]); // #3
+    sink(
+        &kernel,
+        &at("link"),
+        &[("item", "2"), ("content", "1"), ("type", "blocks")],
+    );
+    sink(
+        &kernel,
+        &at("link"),
+        &[("item", "2"), ("content", "3"), ("type", "blocks")],
+    );
+    sink(&kernel, &at("close"), &[("item", "3")]);
+
+    let rows = json_of(&kernel, &at("items"), &[("status", "all")]);
+    let by_number = |n: i64| {
+        rows["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["number"] == n)
+            .cloned()
+            .unwrap()
+    };
+    // Only the open blocked item counts; a row that blocks nothing has no field.
+    assert_eq!(by_number(2)["blocking"], 1, "{rows}");
+    assert!(by_number(1).get("blocking").is_none());
+
+    let next = json_of(&kernel, &at("next"), &[]);
+    let blocker = next["ranking"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["item"])
+        .chain(
+            next["excluded"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| &e["item"]),
+        )
+        .find(|i| i["number"] == 2)
+        .cloned()
+        .expect("#2 in next");
+    assert_eq!(blocker["blocking"], 1, "{next}");
+    // Excluded as claimed (or lease-expired, its lease being a second long), not blocked.
+    assert_ne!(excluded_one(&kernel)["why"], "blocked");
+}
+
+/// A client written for 0.28 still reads the new JSON: it ignores the fields it does not
+/// know, and a `why` it does not know is a string like any other.
+#[test]
+fn a_client_for_0_28_reads_the_new_json() {
+    #[derive(serde::Deserialize)]
+    struct Ref {
+        number: i64,
+        awaiting: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Exclusion {
+        why: String,
+        reason: String,
+        item: Ref,
+    }
+    #[derive(serde::Deserialize)]
+    struct Next {
+        excluded: Vec<Exclusion>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Items {
+        items: Vec<Ref>,
+    }
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let next: Next =
+        serde_json::from_str(&source(&kernel, &at("next"), &[("as", "application/json")]))
+            .expect("a 0.28 client reads next");
+    assert_eq!(next.excluded[0].item.number, 1);
+    assert_eq!(next.excluded[0].item.awaiting.as_deref(), Some("person"));
+    assert_eq!(next.excluded[0].why, "awaiting-person");
+    assert!(!next.excluded[0].reason.is_empty());
+    let items: Items = serde_json::from_str(&source(
+        &kernel,
+        &at("items"),
+        &[("as", "application/json"), ("awaiting", "person")],
+    ))
+    .expect("a 0.28 client reads items");
+    assert_eq!(items.items.len(), 1);
+    // And this crate's own types read a row with the new fields, and one without them.
+    let raw = source(&kernel, &at("item:1"), &[("as", "application/json")]);
+    let doc: ikigai_ledger::json::ItemDocument = serde_json::from_str(&raw).unwrap();
+    assert!(doc.item.awaiting_at.is_some());
+    assert_eq!(doc.item.blocking, 0);
+}
+
+/// An unknown `awaiting=` is refused in one sentence naming the two values it takes.
+#[test]
+fn an_unknown_awaiting_value_is_refused() {
+    let kernel = claimed();
+    let result = try_as(
+        &kernel,
+        &dispatcher(),
+        Verb::Source,
+        &at("items"),
+        &[("awaiting", "anyone")],
+    );
+    match result {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "awaiting");
+            assert_eq!(
+                detail,
+                "`anyone` is not a party an item waits on: awaiting= takes person (a question \
+                 waiting for an answer) or dispatcher (a hand-back waiting for a check)"
+            );
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// ★ Not changed here (found while reviewing step 2): once the answer clears the wait, the
+/// item is any claimed item again, so a lease long past makes it stalled and lease-expired the
+/// moment it is answered, before its holder can resume and renew.
+#[test]
+fn an_answered_item_with_a_past_lease_is_stalled_as_any_claim_is() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let_the_lease_expire(&kernel);
+    let question = question_iris(&kernel).remove(0);
+    answer(&kernel, &dispatcher(), "1", &question, "This one.").unwrap();
+    assert_eq!(excluded_one(&kernel)["why"], "lease-expired");
+    let stalled = json_of(&kernel, &at("stalled"), &[]);
+    assert_eq!(stalled["stalled"].as_array().unwrap().len(), 1, "{stalled}");
+    assert!(doctor_checks(&kernel, &[]).contains(&"lease-expired".to_string()));
+}
+
+/// ★ Upgrade: a host at 0.28.1 or older cleared a waiting question's wait on any dispatcher
+/// comment, leaving an unanswered question, the claim and its epoch, and no `awaiting`. The
+/// question is said to have ended with no answer: never answered, never withdrawn.
+#[test]
+fn upgrade_a_wait_an_older_host_ended_says_only_what_the_ledger_proves() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let item = item_iri(&kernel);
+    // What a 0.28.1 dispatcher comment leaves: the comment, and `awaiting` gone.
+    raw_update(
+        &kernel,
+        &format!("DELETE WHERE {{ GRAPH <{LIVE}> {{ <{item}> <{NS}awaiting> ?o }} }}"),
+    );
+    assert!(awaiting(&kernel).is_null());
+    let q = &questions(&kernel)[0];
+    assert_eq!(q["state"], "ended", "{q}");
+    let detail = source(&kernel, &at("item:1"), &[]);
+    assert!(
+        detail.contains(
+            "question from worker-1 at epoch 1, no longer waiting: the wait ended with no \
+             answer, and nothing on the ledger says what ended it"
+        ),
+        "{detail}"
+    );
+    assert!(!detail.contains("withdrawn"), "{detail}");
+    assert!(!detail.contains("answered by"), "{detail}");
+    // Not listed as waiting, and an answer to it is refused, writing nothing.
+    assert!(listed(&kernel, "person").is_empty());
+    let question = question_iris(&kernel).remove(0);
+    let before = comment_count(&kernel);
+    conflict(
+        answer(&kernel, &dispatcher(), "1", &question, "Late."),
+        "its wait ended with no answer, and nothing on the ledger says what ended it",
+    );
+    assert_eq!(comment_count(&kernel), before);
+}

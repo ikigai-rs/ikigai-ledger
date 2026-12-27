@@ -1,10 +1,13 @@
 # LEASE EXPIRED: a claim whose lease ran out at or before $NOW (the kernel's clock).
 # Still a claim: an expired lease is never silently free.
+# Not an item awaiting a person (ledger #5263): its holder asked a question, ended its run
+# and renews on resume, so its lease is left to run out; question-stale reports it instead.
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
 SELECT ?item ?number ?holder ?expires WHERE {
   GRAPH $GRAPH {
     ?item a ledger:Item ; ledger:number ?number ;
           ledger:claimedBy ?holder ; ledger:leaseExpires ?expires .
     FILTER(?expires <= $NOW)
+    FILTER NOT EXISTS { ?item ledger:awaiting <urn:iki:ledger:awaiting:person> }
   }
 } ORDER BY ?number

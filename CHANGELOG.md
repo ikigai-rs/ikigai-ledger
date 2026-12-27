@@ -4,6 +4,26 @@
 
 ### Added
 
+- What waits for a person is listed, and no longer called stalled (ledger #5263, step 3 of
+  `docs/design/question.md`). `items awaiting=person|dispatcher` lists the items waiting on a
+  question or a hand-back; any other value is refused in one sentence naming the two it takes.
+  `next` excludes an item whose holder asked a question as `why: "awaiting-person"` with
+  `holder` and the reason "waiting on a person to answer a question from <holder>" (it was
+  `awaiting-dispatcher`); a handed-back item reads as before. Every item JSON gains
+  `awaiting_at` (the stored `ledger:awaitingAt`; absent when the item waits for nobody) and
+  `blocking` (how many open items of this ledger it blocks, a claimed one included; absent
+  when 0). The doctor's `lease-expired` skips an item awaiting a person, and the new check
+  `question-stale` reports a question waiting longer than `question-age` (default 24h), by the
+  question's age. A question whose wait ended with no answer and nothing on the ledger to say
+  why (the shape a 0.28.1 host leaves when a dispatcher's comment cleared it) has the state
+  `ended` and the line "no longer waiting: the wait ended with no answer, and nothing on the
+  ledger says what ended it"; answering it is refused. `QuestionState::Ended` and
+  `Excluded::AwaitingPerson` are new variants. **Upgrade every host that serves the ledger
+  before any worker asks**: a host at 0.28.1 or older shows a question as a raw IRI, reports
+  its item in `next` as handed back, and clears the question on any dispatcher comment.
+  Unchanged on purpose: once the answer clears the wait, the item is any claimed item, so a
+  lease long past shows it in `stalled` and `lease-expired` until its holder renews.
+
 - An agent can ask a person a question and keep its claim (ledger #5261, step 1 of
   `docs/design/question.md`). `comment asks=true epoch=<n>` writes the question comment
   (`ledger:question`, `ledger:questionEpoch`, `ledger:questionHolder`) and sets

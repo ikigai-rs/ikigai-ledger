@@ -937,7 +937,7 @@ impl Endpoint for LifecycleEndpoint {
 
 /// The doctor's stored queries, in the order they run and report. Each is a SELECT over one
 /// ledger's graph with `$GRAPH`, `$IN_FLIGHT`, `$STATES` and `$NOW` filled in as RDF terms.
-const CHECKS: [(&str, &str); 7] = [
+const CHECKS: [(&str, &str); 8] = [
     ("orphaned", include_str!("../doctor/orphaned.rq")),
     ("abandoned", include_str!("../doctor/abandoned.rq")),
     ("lease-expired", include_str!("../doctor/lease_expired.rq")),
@@ -950,6 +950,10 @@ const CHECKS: [(&str, &str); 7] = [
     (
         "awaiting-stale",
         include_str!("../doctor/awaiting_stale.rq"),
+    ),
+    (
+        "question-stale",
+        include_str!("../doctor/question_stale.rq"),
     ),
 ];
 
@@ -1022,6 +1026,16 @@ impl Endpoint for DoctorEndpoint {
                     other => other,
                 })?
                 .millis;
+        let question_age =
+            crate::claim::parse_lease(inv.optional_str("question-age")?.unwrap_or("24h"))
+                .map_err(|error| match error {
+                    Error::InvalidArgument { detail, .. } => Error::InvalidArgument {
+                        name: "question-age".to_string(),
+                        detail,
+                    },
+                    other => other,
+                })?
+                .millis;
         let mut awaiting_deadline: Option<u64> = None;
         let ledger = client.ledger().clone();
         let claim = ledger.resource("claim");
@@ -1038,16 +1052,20 @@ impl Endpoint for DoctorEndpoint {
             // One problem per item: a query row per state, folded.
             let mut by_item: Vec<(String, i64, Vec<sparql::Row>)> = Vec::new();
             for row in rows {
-                if check == "awaiting-stale" {
+                if check == "awaiting-stale" || check == "question-stale" {
+                    let age = if check == "question-stale" {
+                        question_age
+                    } else {
+                        awaiting_age
+                    };
                     let Some(since) = row.get("since").and_then(|b| model::millis(&b.value)) else {
                         continue;
                     };
                     // Strictly older than the threshold. Saturation also keeps future
                     // stamps from becoming overdue through unsigned subtraction.
-                    if now.saturating_sub(since) <= awaiting_age {
-                        if let Some(deadline) = since
-                            .checked_add(awaiting_age)
-                            .and_then(|t| t.checked_add(1))
+                    if now.saturating_sub(since) <= age {
+                        if let Some(deadline) =
+                            since.checked_add(age).and_then(|t| t.checked_add(1))
                         {
                             awaiting_deadline =
                                 Some(awaiting_deadline.map_or(deadline, |was| was.min(deadline)));
@@ -1158,6 +1176,37 @@ impl Endpoint for DoctorEndpoint {
                                 iso8601(since),
                                 if inferred { "; inferred from the newest comment" } else { "" }),
                             format!("check the evidence, then close (`sink {} item={number}`) or reject (`sink {} item={number} rejects=true content=<reason>`)", ledger.resource("close"), ledger.resource("comment")),
+                        )
+                    }
+                    "question-stale" => {
+                        // By the question's age (ledger #5263): the oldest waiting question
+                        // leads, since the query orders by it. Its lease is not mentioned: a
+                        // holder waiting on a person is not expected to renew it.
+                        let since = rows[0]
+                            .get("since")
+                            .and_then(|b| model::millis(&b.value))
+                            .expect("candidate timestamp checked above");
+                        let seconds = now.saturating_sub(since) / 1_000;
+                        let question = rows[0]
+                            .get("question")
+                            .map(|b| b.value.clone())
+                            .unwrap_or_else(|| "?".to_string());
+                        (
+                            format!(
+                                "{short}'s question {question} from {} has waited for an answer \
+                                 for {}h {}m {}s (since {})",
+                                holder.as_deref().unwrap_or("?"),
+                                seconds / 3_600,
+                                seconds / 60 % 60,
+                                seconds % 60,
+                                iso8601(since)
+                            ),
+                            format!(
+                                "answer it (`sink {} item={number} epoch=<the claim's epoch> \
+                                 answers={question} content=<the answer>`), or end the wait \
+                                 by taking the item over or releasing it",
+                                ledger.resource("note")
+                            ),
                         )
                     }
                     "awaiting-closed" => (
@@ -1281,7 +1330,9 @@ impl Endpoint for DoctorEndpoint {
                      awaiting its dispatcher (abandoned), an expired lease, a state the \
                      ledger's lifecycle does not declare, two states, or a closed item still \
                      awaiting someone (awaiting-closed), or an open hand-back waiting longer than \
-                     awaiting-age (awaiting-stale) — all at once, each with a remedy. Each \
+                     awaiting-age (awaiting-stale), or a question waiting for an answer longer \
+                     than question-age (question-stale; an item awaiting a person is never \
+                     lease-expired) — all at once, each with a remedy. Each \
                      check is a stored SPARQL query over the ledger's graph.",
                 )
                 .verb(Verb::Source)
@@ -1291,6 +1342,10 @@ impl Endpoint for DoctorEndpoint {
                     .default_value("24h")
                     .class(v::ext::XSD_STRING)
                     .summary("Report hand-backs waiting strictly longer than this duration: 30m, 24h, 3d or PT24H. Default 24h; positive, at most 366d. Legacy newest Evidence: comments are reported as inferred hand-backs."))
+                .input(ArgSpec::new("question-age")
+                    .default_value("24h")
+                    .class(v::ext::XSD_STRING)
+                    .summary("Report questions waiting for an answer strictly longer than this duration, by the question's age: 30m, 24h, 3d or PT24H. Default 24h; positive, at most 366d (ledger #5263)."))
                 .input(as_arg(&STATE_FACES))
                 .output(PLAIN)
                 .output(JSON),

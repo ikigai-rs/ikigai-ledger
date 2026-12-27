@@ -106,8 +106,14 @@ fn steady(text: &str) -> String {
     });
     // `closed_at` likewise (ledger #5285), pinned in closed_at.rs: `next` lists open items, so
     // it is always null here, and any other value still fails the comparison.
-    let mut text = DIGEST
-        .replace_all(text, "")
+    // `blocking` and `awaiting_at` likewise (ledger #5263), pinned in question.rs and faces.rs:
+    // only a well-formed member is removed, so anything else still fails.
+    static ADDED: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#","blocking":[1-9][0-9]*|,"awaiting_at":"[0-9TZ:.-]+""#).unwrap()
+    });
+    let text = DIGEST.replace_all(text, "");
+    let mut text = ADDED
+        .replace_all(&text, "")
         .replace(r#","closed_at":null"#, "");
     for marker in [":item:", ":condition:ready:"] {
         let mut out = String::new();
