@@ -929,13 +929,43 @@ asked a question on acme#12 (urn:iki:ledger:acme:comment:01m4…) awaiting-perso
   worker-1 at epoch 1, waiting for an answer` (or `withdrawn, no longer waiting for an answer`),
   and in JSON it has `"kind": "question"`, `"epoch"`, `"holder"` and `"state"` (`waiting`,
   `answered` or `withdrawn`).
-- **What ends it.** A hand-back, a release, a takeover, a close and a reopen. A comment, even a
-  dispatcher's, leaves it waiting, and its answer says so (`; the question is still waiting …` in
-  text, `"question"` in JSON); it still clears a hand-back.
-- ⚠ **What this version does not do yet.** A question cannot be answered: `note answers=` is
-  refused until the next step. `next` reports the item as `handed back, awaiting the dispatcher`
-  (`why: "awaiting-dispatcher"`), and once the lease runs out the doctor's `lease-expired` advises
-  a takeover or a release, either of which ends the question. **No worker should ask yet.**
+- **What ends it.** An answer (below), a hand-back, a release, a takeover, a close and a reopen.
+  A comment, even a dispatcher's, leaves it waiting, and its answer says so (`; the question is
+  still waiting …` in text, `"question"` in JSON); it still clears a hand-back.
+- ⚠ **What this version does not do yet.** `next` reports the item as `handed back, awaiting the
+  dispatcher` (`why: "awaiting-dispatcher"`), and once the lease runs out the doctor's
+  `lease-expired` advises a takeover or a release, either of which ends the question. **No worker
+  should ask yet**: the release follows the step that changes `next`.
+
+### Answering a question
+
+Since 0.28.2 (ledger #5262, step 2 of the design) a person answers with a dispatch note that
+names the question:
+
+```text
+sink urn:iki:ledger:acme:note item=12 epoch=1 answers=urn:iki:ledger:acme:comment:01m4… content="Keep it for one release."
+note to worker-1 at epoch 1, sent under the dispatcher grant on acme#12 (urn:iki:ledger:acme:comment:01m5…), answering the question urn:iki:ledger:acme:comment:01m4…
+```
+
+- **Who.** Anyone with `close:{ledger}` or `write:{ledger}` and a principal, as for any note.
+- **One update.** The note is written to the holder at its epoch with `ledger:answers
+  <question>`, its `answered` entry is added to the transition feed, and, once no other question
+  on the item waits, `ledger:awaiting` is cleared. Two questions share the one wait: answering
+  one leaves the item awaiting a person, and the answer to the last one still waiting clears it.
+  A withdrawn question counts as settled. The holder reads every answer in `item:{id}:notes`.
+- **The first answer wins.** The update holds only while the question waits and no note answers
+  it, so of two answers racing to one question exactly one is written. A second answer is a
+  `Conflict` naming who answered and when, and saying to send a note without `answers=` to add
+  to it. A withdrawn question is a `Conflict`; a comment that is not a question, or another
+  item's question, is refused (`InvalidArgument`). Nothing is written when refused.
+- **On every face.** The question's line becomes `question from worker-1 at epoch 1, answered by
+  <principal> at <time> under the dispatcher grant` (or `the write grant`); the note has the line
+  `answers question: <iri>` under its stamp. In JSON the question has `"state": "answered"` and
+  `"answer": {"note", "by", "at", "grant"}`, and the note has `"answers"`; in Turtle the note
+  carries `ledger:answers`.
+- **The feed.** A question writes an `asked` entry and an answer an `answered` entry, each in
+  the same update as its change. A question asked on a host at step 1 has no `asked` entry; it
+  can still be answered, which writes only its `answered` entry. Nothing is back-filled.
 - ⚠ **Upgrade every host that serves the ledger first.** A host at 0.28.1 or older shows the raw
   IRI, reports the item in `next` as handed back, clears the question on any dispatcher comment,
   and leaves `awaiting person` behind on a release or takeover (this version clears that leftover
@@ -986,7 +1016,8 @@ note to worker-1 at epoch 2, sent under the dispatcher grant on acme#12 (urn:iki
 - ⚠ **What a note never does**, each pinned in `tests/dispatch_note_gap.rs`: widen a grant (it
   carries no capability, and no argument on `note` changes a claim, a lease, a label, a state
   or a grant), act on the item (it never claims, releases, renews, closes, reopens or hands
-  back, and it does not clear a hand-back), reach a later epoch (even the same worker's next
+  back, and it does not clear a hand-back; the one exception is that a note with
+  `answers=<question>` ends the item's wait on a person once no other question waits), reach a later epoch (even the same worker's next
   claim), or be edited (comments are append-only). `note` is a reserved ledger name.
 
 ## Agent sessions: a summary on the hand-back

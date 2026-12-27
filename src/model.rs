@@ -826,6 +826,8 @@ pub struct Comment {
     pub note: Option<Note>,
     /// What makes it a question, when it is one (ledger #5261).
     pub question: Option<Question>,
+    /// The question this note answers (`ledger:answers`, ledger #5262), when it answers one.
+    pub answers: Option<String>,
     /// The claimed decision facts, when the comment has the explicit decision type.
     pub decision: Option<Decision>,
     /// The dispatch notes this comment acknowledges (`ledger:acks`, ledger #3718), sorted.
@@ -945,18 +947,26 @@ pub(crate) fn question_optional(var: &str) -> String {
     format!(
         "OPTIONAL {{ {var} <{question}> true ; <{epoch}> ?questionEpoch ; <{on}> ?questionItem . \
          OPTIONAL {{ {var} <{holder}> ?questionHolder }} \
-         OPTIONAL {{ {waiting} BIND(true AS ?questionWaiting) }} }}",
+         OPTIONAL {{ {waiting} BIND(true AS ?questionWaiting) }} \
+         OPTIONAL {{ ?answerNote <{answers}> {var} ; <{grant}> ?answerGrant ; \
+         <{created}> ?answeredAt . OPTIONAL {{ ?answerNote <{committer}> ?answeredBy }} }} }}\n\
+         OPTIONAL {{ {var} <{answers}> ?answers }}",
         waiting = question_waiting(var, "?questionItem"),
         question = v::QUESTION,
         epoch = v::QUESTION_EPOCH,
         on = v::ON_ITEM,
         holder = v::QUESTION_HOLDER,
+        answers = v::ANSWERS,
+        grant = v::NOTE_GRANT,
+        created = v::ext::CREATED,
+        committer = v::COMMITTER,
     )
 }
 
 /// The pattern that holds while the question `question` on `item` (each a SPARQL variable or
 /// `<iri>`) still waits (ledger #5261): its item awaits a person, is claimed, at the claim
-/// epoch the question was asked at, and no hand-back on the item came after it. A hand-back
+/// epoch the question was asked at, no hand-back on the item came after it, and no note
+/// answers it (ledger #5262). A hand-back
 /// keeps the epoch, so without the last rule a question it withdrew would wait again once a
 /// later question set `awaiting person` back. A wait left by an older host (a release or a
 /// takeover at 0.28.1 keeps `awaiting person`) matches no question here.
@@ -965,7 +975,126 @@ pub(crate) fn question_waiting(question: &str, item: &str) -> String {
         "{question} <{q}> true ; <{on}> {item} ; <{qepoch}> ?qwEpoch ; <{rev}> ?qwRevision . \
          {item} <{awaiting}> <{person}> ; <{claim_epoch}> ?qwEpoch ; <{by}> ?qwHolder . \
          FILTER NOT EXISTS {{ ?qwBack <{back}> true ; <{on}> {item} ; <{rev}> ?qwBackRevision . \
-         FILTER(?qwBackRevision > ?qwRevision) }}",
+         FILTER(?qwBackRevision > ?qwRevision) }} \
+         FILTER NOT EXISTS {{ ?qwAnswer <{answers}> {question} }}",
+        answers = v::ANSWERS,
+        q = v::QUESTION,
+        on = v::ON_ITEM,
+        qepoch = v::QUESTION_EPOCH,
+        rev = v::ITEM_REVISION,
+        awaiting = v::AWAITING,
+        person = v::iri::AWAITING_PERSON,
+        claim_epoch = v::CLAIM_EPOCH,
+        by = v::CLAIMED_BY,
+        back = v::HAND_BACK,
+    )
+}
+
+/// An item's questions and hand-backs, and its `awaitingAt` stamp, read before a write that
+/// tests whether a question waits (ledger #5262).
+///
+/// # ★ Why they are read first and listed
+///
+/// The store's narrow write door copies the quads each triple pattern can match by its own
+/// constants (`ikigai_store::confine`) and refuses past the host's bound (250,000 quads by
+/// default). [`question_waiting`] with a variable question, or its hand-back clause, has
+/// patterns like `?question ledger:itemRevision ?r` whose only constant is a predicate every
+/// item and comment carries, so each copied the ledger's whole revision history. A write lists
+/// the item's questions and hand-backs here, in a `VALUES` block in the same group as each such
+/// pattern ([`question_waiting_in`]), and the copy is the item's own (see
+/// `src/endpoints/counts.rs`, which explains the rule for status events).
+///
+/// # ★ And the write holds only while the lists are whole
+///
+/// A question or a hand-back written after this read would be missing from the lists. Each
+/// writes the item's `awaitingAt` (an ask sets `awaiting person`, a hand-back `awaiting
+/// dispatcher`, a clear ends either), so [`WaitLists::unchanged`] is the guard: the stamp is
+/// still the one read. It is anchored on the item, so it copies one quad.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WaitLists {
+    item: String,
+    questions: Vec<String>,
+    handbacks: Vec<String>,
+    awaiting_at: Option<String>,
+}
+
+impl WaitLists {
+    /// Read `item`'s lists.
+    pub(crate) async fn read(client: &StoreClient<'_, '_>, item: &str) -> Result<WaitLists> {
+        let query = format!(
+            "SELECT ?kind ?c ?at WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "{{ ?c <{on}> <{item}> ; <{q}> true . BIND(\"q\" AS ?kind) }} UNION \
+                 {{ ?c <{on}> <{item}> ; <{back}> true . BIND(\"h\" AS ?kind) }} UNION \
+                 {{ <{item}> <{at}> ?at . BIND(\"a\" AS ?kind) }}",
+                on = v::ON_ITEM,
+                q = v::QUESTION,
+                back = v::HAND_BACK,
+                at = v::AWAITING_AT,
+            ))
+        );
+        let mut lists = WaitLists {
+            item: item.to_string(),
+            ..WaitLists::default()
+        };
+        for row in client.select(&query).await? {
+            let value = |name: &str| row.get(name).map(|b| b.value.clone());
+            match row.get("kind").map(|b| b.value.as_str()) {
+                Some("q") => lists.questions.extend(value("c")),
+                Some("h") => lists.handbacks.extend(value("c")),
+                Some("a") => lists.awaiting_at = value("at"),
+                _ => {}
+            }
+        }
+        lists.questions.sort();
+        lists.questions.dedup();
+        lists.handbacks.sort();
+        lists.handbacks.dedup();
+        Ok(lists)
+    }
+
+    /// The guard every operation that uses these lists carries: the item's `awaitingAt` is
+    /// still the one read, so no question or hand-back was written since.
+    pub(crate) fn unchanged(&self) -> String {
+        match &self.awaiting_at {
+            Some(at) => format!(
+                "<{item}> <{p}> ?listedAt . FILTER(STR(?listedAt) = {})",
+                literal(at),
+                item = self.item,
+                p = v::AWAITING_AT
+            ),
+            None => format!(
+                "FILTER NOT EXISTS {{ <{item}> <{p}> ?listedAt }}",
+                item = self.item,
+                p = v::AWAITING_AT
+            ),
+        }
+    }
+
+    fn values(var: &str, iris: &[String]) -> String {
+        let iris: Vec<String> = iris.iter().map(|iri| format!("<{iri}>")).collect();
+        format!("VALUES {var} {{ {} }}", iris.join(" "))
+    }
+}
+
+/// [`question_waiting`] for a write (ledger #5262): every pattern with a variable subject is
+/// narrowed by a `VALUES` block in its own group listing what `lists` read, so the store copies
+/// the item's own questions and hand-backs and nothing else. Carry [`WaitLists::unchanged`]
+/// beside it.
+pub(crate) fn question_waiting_in(question: &str, item: &str, lists: &WaitLists) -> String {
+    let listed = if question.starts_with('?') {
+        WaitLists::values(question, &lists.questions)
+    } else {
+        String::new()
+    };
+    format!(
+        "{listed} {question} <{q}> true ; <{on}> {item} ; <{qepoch}> ?qwEpoch ; <{rev}> ?qwRevision . \
+         {item} <{awaiting}> <{person}> ; <{claim_epoch}> ?qwEpoch ; <{by}> ?qwHolder . \
+         FILTER NOT EXISTS {{ {backs} ?qwBack <{back}> true ; <{on}> {item} ; <{rev}> ?qwBackRevision . \
+         FILTER(?qwBackRevision > ?qwRevision) }} \
+         FILTER NOT EXISTS {{ {listed} ?qwAnswer <{answers}> {question} }}",
+        backs = WaitLists::values("?qwBack", &lists.handbacks),
+        answers = v::ANSWERS,
         q = v::QUESTION,
         on = v::ON_ITEM,
         qepoch = v::QUESTION_EPOCH,
@@ -980,15 +1109,36 @@ pub(crate) fn question_waiting(question: &str, item: &str) -> String {
 
 /// The question facts in a row [`question_optional`] read, when the comment is a question.
 pub(crate) fn question_of(row: &sparql::Row) -> Option<Question> {
+    let answer = row.get("answerNote").map(|note| Answer {
+        note: note.value.clone(),
+        by: row.get("answeredBy").map(|b| b.value.clone()),
+        at: row
+            .get("answeredAt")
+            .and_then(|at| millis(&at.value))
+            .unwrap_or(0),
+        grant: row
+            .get("answerGrant")
+            .map(|b| b.value.clone())
+            .unwrap_or_default(),
+    });
     Some(Question {
         epoch: row.get("questionEpoch")?.value.parse().ok()?,
         holder: row.get("questionHolder").map(|b| b.value.clone()),
-        state: if row.contains_key("questionWaiting") {
+        state: if answer.is_some() {
+            QuestionState::Answered
+        } else if row.contains_key("questionWaiting") {
             QuestionState::Waiting
         } else {
             QuestionState::Withdrawn
         },
+        answer,
     })
+}
+
+/// The question a note answers (`ledger:answers`, ledger #5262), in a row
+/// [`question_optional`] read.
+pub(crate) fn answers_of(row: &sparql::Row) -> Option<String> {
+    row.get("answers").map(|b| b.value.clone())
 }
 
 /// What makes a comment a question (ledger #5261): the claim that asked it, as the write
@@ -1001,6 +1151,43 @@ pub struct Question {
     pub holder: Option<String>,
     /// Whether it still waits.
     pub state: QuestionState,
+    /// The note that answered it, when one did (ledger #5262).
+    pub answer: Option<Answer>,
+}
+
+/// The note that answered a question (ledger #5262): who sent it, when, and under which
+/// grant, as the note's own write recorded them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answer {
+    /// The note's IRI.
+    pub note: String,
+    /// The verified principal that sent it (its committer).
+    pub by: Option<String>,
+    /// When it was written, in milliseconds since the epoch.
+    pub at: u64,
+    /// The grant the note was admitted under (`ledger:noteGrant`).
+    pub grant: String,
+}
+
+impl Answer {
+    /// `the dispatcher grant` or `the write grant`, as a note's line says it.
+    pub fn grant_words(&self) -> &'static str {
+        if self.grant.starts_with("urn:cap:ledger:write:") {
+            "the write grant"
+        } else {
+            "the dispatcher grant"
+        }
+    }
+
+    /// `answered by urn:… at 2026-12-27T10:00:00.000Z under the dispatcher grant`.
+    pub fn words(&self) -> String {
+        format!(
+            "answered by {} at {} under {}",
+            self.by.as_deref().unwrap_or("an unrecorded principal"),
+            sparql::iso8601(self.at),
+            self.grant_words()
+        )
+    }
 }
 
 /// Where a question stands.
@@ -1008,7 +1195,7 @@ pub struct Question {
 pub enum QuestionState {
     /// Its item awaits a person under the epoch it was asked at.
     Waiting,
-    /// Answered by a note (written from the next step on).
+    /// Answered by a note (`note answers=`, ledger #5262).
     Answered,
     /// Ended without an answer: a hand-back, release, takeover, close or reopen.
     Withdrawn,
@@ -1028,10 +1215,13 @@ impl QuestionState {
 impl Question {
     /// `question from worker-1 at epoch 3, waiting for an answer`.
     pub fn line(&self) -> String {
-        let state = match self.state {
-            QuestionState::Waiting => "waiting for an answer",
-            QuestionState::Answered => "answered",
-            QuestionState::Withdrawn => "withdrawn, no longer waiting for an answer",
+        let state = match (self.state, &self.answer) {
+            (QuestionState::Waiting, _) => "waiting for an answer".to_string(),
+            (QuestionState::Answered, Some(answer)) => answer.words(),
+            (QuestionState::Answered, None) => "answered".to_string(),
+            (QuestionState::Withdrawn, _) => {
+                "withdrawn, no longer waiting for an answer".to_string()
+            }
         };
         format!(
             "question from {} at epoch {}, {state}",
@@ -1093,7 +1283,14 @@ impl Comment {
             .as_ref()
             .map(|question| format!("    {}\n", question.line()))
             .unwrap_or_default();
-        let note = format!("{note}{question}");
+        // An answer names its question at the header's indent (ledger #5262), as a rejection
+        // names its hand-back.
+        let answers = self
+            .answers
+            .as_ref()
+            .map(|question| format!("  answers question: {question}\n"))
+            .unwrap_or_default();
+        let note = format!("{answers}{note}{question}");
         let acks: String = self
             .acks
             .iter()
@@ -1182,6 +1379,9 @@ impl Comment {
             if let Some(holder) = &question.holder {
                 push(v::QUESTION_HOLDER, plain(holder));
             }
+        }
+        if let Some(question) = &self.answers {
+            push(v::ANSWERS, named(question));
         }
         if let Some(facts) = &self.decision {
             push(v::ext::TYPE, named(v::DECISION_CLASS));
@@ -3197,7 +3397,7 @@ pub async fn find_comment_by_key(
     key: &str,
 ) -> Result<Option<Comment>> {
     let query = format!(
-        "SELECT ?c ?item ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?questionEpoch ?questionHolder ?questionWaiting {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?c LIMIT 1",
+        "SELECT ?c ?item ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?questionEpoch ?questionHolder ?questionWaiting ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?c LIMIT 1",
         client.in_graph(&format!(
             "?c <{key_p}> {key} ; <{type_}> <{class}> ; <{on}> ?item ; <{body}> ?body ; \
              <{created}> ?created .\nOPTIONAL {{ ?c <{author}> ?author }}\n{provenance}\n\
@@ -3234,6 +3434,7 @@ pub async fn find_comment_by_key(
             rejects: Vec::new(),
             note: note_of(row),
             question: question_of(row),
+            answers: answers_of(row),
             decision: decision_of(row),
             acks: Vec::new(),
             revision: revision_of(row),
@@ -3331,7 +3532,7 @@ pub async fn load_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
             client.in_graph(&format!(
                 "VALUES ?item {{ {values} }}\n\
                  ?comment <{on_item}> ?item ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
@@ -3379,6 +3580,7 @@ fn comment_on_item(row: &sparql::Row) -> Option<Comment> {
             .collect(),
         note: note_of(row),
         question: question_of(row),
+        answers: answers_of(row),
         decision: decision_of(row),
         acks: acks_of(row),
         revision: revision_of(row),
@@ -3411,7 +3613,7 @@ pub async fn load_last_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?count {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers ?count {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
             client.in_graph(&format!(
                 "{{ SELECT ?item ?count ?top (MAX(STR(?atLatest)) AS ?latest) WHERE {{\n\
                  {{ SELECT ?item (MAX(?stamp) AS ?created) (MAX(?revision) AS ?top) \
@@ -3632,7 +3834,7 @@ pub async fn find_tombstone(
 /// `load_comments_for` breaks the tie the same way.
 pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<Comment>> {
     let query = format!(
-        "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
+        "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
         client.in_graph(&format!(
             "?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
              OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\
@@ -3668,6 +3870,7 @@ pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<V
                 .collect(),
             note: note_of(row),
             question: question_of(row),
+            answers: answers_of(row),
             decision: decision_of(row),
             acks: acks_of(row),
             revision: revision_of(row),

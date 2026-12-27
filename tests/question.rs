@@ -7,6 +7,9 @@
 //!   update's own WHERE;
 //! - asking while handed back is refused; a hand-back, release, takeover, close or reopen ends
 //!   the question; a dispatcher's ordinary comment does not.
+//!
+//! And step 2 (ledger #5262), at the end of this file: `note answers=<question>` answers a
+//! question, once, and tells its holder; the feed holds `asked` and `answered`.
 
 mod common;
 
@@ -419,8 +422,8 @@ fn a_dispatchers_remark_leaves_the_question_waiting() {
     let answer = comment(&kernel, &dispatcher(), &[("content", "Looking tomorrow")]).unwrap();
     assert!(
         answer.trim_end().ends_with(
-            "; the question is still waiting: a comment does not answer it, and a release, \
-             close or hand-back ends it"
+            "; the question is still waiting: a comment does not answer it, a note with \
+             answers=<question> does, and a release, close or hand-back ends it"
         ),
         "{answer}"
     );
@@ -563,8 +566,8 @@ fn a_remark_answers_in_json_that_the_question_still_waits() {
     let remark = json(&dispatcher(), "Looking tomorrow");
     assert_eq!(
         remark["question"],
-        "the question is still waiting: a comment does not answer it, and a release, close or \
-         hand-back ends it"
+        "the question is still waiting: a comment does not answer it, a note with \
+         answers=<question> does, and a release, close or hand-back ends it"
     );
     assert!(remark.get("handback").is_none(), "{remark}");
     let ask_answer: serde_json::Value = serde_json::from_str(
@@ -582,40 +585,6 @@ fn a_remark_answers_in_json_that_the_question_still_waits() {
     )
     .unwrap();
     assert!(ask_answer.get("question").is_none(), "{ask_answer}");
-}
-
-/// `note answers=` is refused until the next step records answers, and writes nothing.
-#[test]
-fn a_note_cannot_answer_yet() {
-    let kernel = claimed();
-    ask(&kernel, &worker(A), "1", "Which?").unwrap();
-    let iri = questions(&kernel)[0]["id"].as_str().unwrap().to_string();
-    let before = comment_count(&kernel);
-    match try_as(
-        &kernel,
-        &dispatcher(),
-        Verb::Sink,
-        &at("note"),
-        &[
-            ("item", "1"),
-            ("epoch", "1"),
-            ("content", "Keep it"),
-            ("answers", &iri),
-        ],
-    ) {
-        Err(Error::InvalidArgument { name, detail }) => {
-            assert_eq!(name, "answers");
-            assert_eq!(
-                detail,
-                "this version of the ledger cannot record an answer to a question, so nothing \
-                 was written; the question is still waiting, and a release, close or hand-back \
-                 ends it"
-            );
-        }
-        other => panic!("expected InvalidArgument, got {other:?}"),
-    }
-    assert_eq!(comment_count(&kernel), before);
-    assert_eq!(awaiting(&kernel), "person");
 }
 
 // ------------------------------------------------- what an older host leaves behind
@@ -727,8 +696,10 @@ fn upgrade_the_new_holder_after_an_older_takeover_may_ask() {
 // ---------------------------------------- the write's own guards, between read and write
 
 /// What changes between the ask's checks and its update.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum Between {
+    /// Another answer to the question (ledger #5262), by the dispatcher.
+    Answer(String),
     Close,
     Handback,
     Release,
@@ -776,10 +747,11 @@ fn request(verb: Verb, iri: &str, args: &[(&str, &str)]) -> Request {
 #[async_trait]
 impl Endpoint for BeforeTheAsk {
     async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        // The ask's update, or an answer's (ledger #5262).
         let the_ask = inv.request.target.as_str() == "urn:iki:store:graph-update"
             && inv
                 .inline_str("content")
-                .map(|u| u.contains("questionsAsked"))
+                .map(|u| u.contains("questionsAsked") || u.contains(&format!("{NS}answers> <")))
                 .unwrap_or(false);
         let between = if the_ask {
             self.armed.lock().unwrap().take()
@@ -789,7 +761,18 @@ impl Endpoint for BeforeTheAsk {
         if let Some(between) = between {
             let kernel = self.kernel.get().expect("the race kernel");
             let (who, verb, target, args): (Capability, Verb, String, Vec<(&str, String)>) =
-                match between {
+                match &between {
+                    Between::Answer(question) => (
+                        dispatcher(),
+                        Verb::Sink,
+                        at("note"),
+                        vec![
+                            ("item", "1".into()),
+                            ("epoch", "1".into()),
+                            ("content", "The other answer".into()),
+                            ("answers", question.clone()),
+                        ],
+                    ),
                     Between::Close => (
                         Capability::root(),
                         Verb::Sink,
@@ -881,7 +864,7 @@ fn ask_with_a_change_between(between: Between) -> Arc<OnceLock<Kernel>> {
         &[("content", "worker-1"), ("lease", "1s")],
     )
     .unwrap();
-    *armed.lock().unwrap() = Some(between);
+    *armed.lock().unwrap() = Some(between.clone());
     let refused = ask(kernel, &worker(A), "1", "Raced?");
     assert!(armed.lock().unwrap().is_none(), "{between:?} never ran");
     assert!(refused.is_err(), "{between:?}: the ask landed: {refused:?}");
@@ -925,4 +908,970 @@ fn a_takeover_between_the_read_and_the_ask_writes_nothing() {
 #[test]
 fn a_changed_principal_between_the_read_and_the_ask_writes_nothing() {
     ask_with_a_change_between(Between::Principal);
+}
+
+// ------------------------------------------------- step 2: answering (ledger #5262)
+
+/// `note answers=<question> epoch=<n>` as `who`.
+fn answer(
+    kernel: &Kernel,
+    who: &Capability,
+    epoch: &str,
+    question: &str,
+    text: &str,
+) -> Result<String, Error> {
+    answer_on(kernel, who, "1", epoch, question, text)
+}
+
+fn answer_on(
+    kernel: &Kernel,
+    who: &Capability,
+    item: &str,
+    epoch: &str,
+    question: &str,
+    text: &str,
+) -> Result<String, Error> {
+    try_as(
+        kernel,
+        who,
+        Verb::Sink,
+        &at("note"),
+        &[
+            ("item", item),
+            ("epoch", epoch),
+            ("content", text),
+            ("answers", question),
+        ],
+    )
+}
+
+/// The IRIs of the item's questions, oldest first.
+fn question_iris(kernel: &Kernel) -> Vec<String> {
+    questions(kernel)
+        .iter()
+        .map(|q| q["id"].as_str().expect("an IRI").to_string())
+        .collect()
+}
+
+/// The notes that answer a question, as the item's JSON lists them.
+fn answers(kernel: &Kernel) -> Vec<serde_json::Value> {
+    item_json(kernel)["item"]["comments"]
+        .as_array()
+        .expect("comments")
+        .iter()
+        .filter(|c| c.get("answers").is_some())
+        .cloned()
+        .collect()
+}
+
+/// When the item's wait was last set or cleared (`ledger:awaitingAt`), as the store holds it.
+fn awaiting_at(kernel: &Kernel) -> String {
+    let item = item_iri(kernel);
+    let rows = select(
+        kernel,
+        &format!("SELECT ?at WHERE {{ GRAPH <{LIVE}> {{ <{item}> <{NS}awaitingAt> ?at }} }}"),
+    );
+    let at = rows
+        .split(|c: char| c == '"' || c.is_whitespace())
+        .filter(|w| w.starts_with("20") && w.contains('T'))
+        .collect::<Vec<_>>();
+    assert_eq!(at.len(), 1, "{rows}");
+    at[0].replace(".000Z", "Z")
+}
+
+/// The feed's entries, as JSON.
+fn feed(kernel: &Kernel) -> Vec<serde_json::Value> {
+    let text = source(kernel, &at("transition"), &[("as", "application/json")]);
+    let doc: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    doc["entries"].as_array().expect("entries").clone()
+}
+
+fn feed_kinds(kernel: &Kernel) -> Vec<String> {
+    feed(kernel)
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+fn invalid_answers(result: Result<String, Error>) -> String {
+    match result {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "answers", "{detail}");
+            detail
+        }
+        other => panic!("expected InvalidArgument on answers, got {other:?}"),
+    }
+}
+
+/// ★ THE ACCEPTANCE TEST of step 2. The dispatcher's answer is a note to the holder at the
+/// question's epoch, linked with `ledger:answers`, and it ends the wait. The holder reads it.
+/// A second answer is a Conflict naming who answered and when, and writes nothing. The feed
+/// holds `asked`, then `answered`.
+#[test]
+fn the_first_answer_clears_and_reaches_the_holder() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Keep the old column?").unwrap();
+    let question = question_iris(&kernel).remove(0);
+    let said = answer(
+        &kernel,
+        &dispatcher(),
+        "1",
+        &question,
+        "Keep it for one release.",
+    )
+    .unwrap();
+    assert!(
+        said.starts_with(
+            "note to worker-1 at epoch 1, sent under the dispatcher grant on acme#1 (urn:iki:"
+        ),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(&format!("), answering the question {question}\n")),
+        "{said}"
+    );
+    // The wait is over; the claim, its holder and its epoch are as they were.
+    assert!(awaiting(&kernel).is_null());
+    assert_eq!(holder(&kernel), "worker-1");
+    assert_eq!(epoch(&kernel), Some(1));
+    // The note is addressed to the holder at the question's epoch and names the question.
+    let notes = answers(&kernel);
+    assert_eq!(notes.len(), 1);
+    let note = &notes[0];
+    assert_eq!(note["kind"], "note");
+    assert_eq!(note["to"]["holder"], "worker-1");
+    assert_eq!(note["to"]["principal"], A);
+    assert_eq!(note["epoch"], 1);
+    assert_eq!(note["answers"], question.as_str());
+    assert_eq!(note["grant"], "urn:cap:ledger:close:acme");
+    // The question is answered, and says by whom, when and under which grant.
+    let asked = &questions(&kernel)[0];
+    assert_eq!(asked["state"], "answered");
+    assert_eq!(asked["answer"]["note"], note["id"]);
+    assert_eq!(asked["answer"]["by"], D);
+    assert_eq!(asked["answer"]["at"], note["time"]);
+    assert_eq!(asked["answer"]["grant"], "urn:cap:ledger:close:acme");
+    // The holder reads it as its own note, at its epoch.
+    let mine = try_as(
+        &kernel,
+        &worker(A),
+        Verb::Source,
+        &at("item:1:notes"),
+        &[("epoch", "1")],
+    )
+    .unwrap();
+    assert!(
+        mine.starts_with("acme#1: 1 note to worker-1 at epoch 1:\n"),
+        "{mine}"
+    );
+    assert!(
+        mine.contains(&format!("  answers question: {question}\n")),
+        "{mine}"
+    );
+    assert!(mine.contains("Keep it for one release."), "{mine}");
+    // The item's text says it in words.
+    let plain = source(&kernel, &at("item:1"), &[]);
+    let time = note["time"].as_str().unwrap();
+    assert!(
+        plain.contains(&format!(
+            "    question from worker-1 at epoch 1, answered by {D} at {time} under the \
+             dispatcher grant\n"
+        )),
+        "{plain}"
+    );
+    assert!(
+        plain.contains(&format!("  answers question: {question}\n")),
+        "{plain}"
+    );
+    // The Turtle face carries the link.
+    let turtle = source(&kernel, &at("item:1"), &[("as", "text/turtle")]);
+    assert!(turtle.contains("answers"), "{turtle}");
+    // A second answer is a Conflict naming who answered and when, and writes nothing.
+    let before = comment_count(&kernel);
+    let feed_before = feed(&kernel).len();
+    let refused = conflict(
+        answer(&kernel, &dispatcher(), "1", &question, "Actually, drop it."),
+        "already answered",
+    );
+    assert_eq!(
+        refused,
+        format!(
+            "acme#1's question {question} was already answered by {D} at {time}, so nothing \
+             was written; the first answer stands. Send a note without `answers=` to add to it"
+        )
+    );
+    assert_eq!(comment_count(&kernel), before);
+    assert_eq!(feed(&kernel).len(), feed_before);
+    // The feed holds `asked`, then `answered`, each at epoch 1 and by its writer.
+    let entries = feed(&kernel);
+    let kinds: Vec<_> = entries.iter().map(|e| e["kind"].clone()).collect();
+    assert_eq!(kinds, ["filed", "claimed", "asked", "answered"]);
+    assert_eq!(entries[2]["event"], question.as_str());
+    assert_eq!(entries[2]["epoch"], 1);
+    assert_eq!(entries[2]["principal"], A);
+    assert_eq!(entries[3]["event"], note["id"]);
+    assert_eq!(entries[3]["epoch"], 1);
+    assert_eq!(entries[3]["principal"], D);
+    let text = source(&kernel, &at("transition"), &[]);
+    assert!(text.contains("  asked  "), "{text}");
+    assert!(text.contains("  answered  "), "{text}");
+}
+
+/// ★ Rule 1: two questions share the one wait. Answering either first leaves `awaiting` as it
+/// was and writes one `answered` entry; answering the other ends the wait, and the holder
+/// reads both answers.
+#[test]
+fn two_questions_wait_until_both_are_answered_in_either_order() {
+    for first in [0, 1] {
+        let kernel = claimed();
+        ask(&kernel, &worker(A), "1", "First?").unwrap();
+        ask(&kernel, &worker(A), "1", "Second?").unwrap();
+        let iris = question_iris(&kernel);
+        let (one, other) = (&iris[first], &iris[1 - first]);
+        let at_was = awaiting_at(&kernel);
+        answer(&kernel, &dispatcher(), "1", one, "Answer one").unwrap();
+        assert_eq!(awaiting(&kernel), "person", "first={first}");
+        assert_eq!(awaiting_at(&kernel), at_was, "first={first}");
+        assert_eq!(
+            feed_kinds(&kernel),
+            ["filed", "claimed", "asked", "asked", "answered"],
+            "first={first}"
+        );
+        let states: Vec<_> = questions(&kernel)
+            .iter()
+            .map(|q| q["state"].clone())
+            .collect();
+        let mut want = vec!["waiting", "waiting"];
+        want[first] = "answered";
+        assert_eq!(states, want, "first={first}");
+        // The one still waiting can still be answered, and that ends the wait.
+        answer(&kernel, &dispatcher(), "1", other, "Answer two").unwrap();
+        assert!(awaiting(&kernel).is_null(), "first={first}");
+        assert_eq!(
+            feed_kinds(&kernel),
+            ["filed", "claimed", "asked", "asked", "answered", "answered"],
+            "first={first}"
+        );
+        assert!(questions(&kernel).iter().all(|q| q["state"] == "answered"));
+        let mine = try_as(
+            &kernel,
+            &worker(A),
+            Verb::Source,
+            &at("item:1:notes"),
+            &[("epoch", "1")],
+        )
+        .unwrap();
+        assert!(
+            mine.starts_with("acme#1: 2 notes to worker-1 at epoch 1:\n"),
+            "{mine}"
+        );
+        assert!(
+            mine.contains("Answer one") && mine.contains("Answer two"),
+            "{mine}"
+        );
+    }
+}
+
+/// Rule 1: a withdrawn question counts as settled, not as answered. A question a hand-back
+/// withdrew, then a dispatcher's remark and a later question: answering the later one ends
+/// the wait, and the withdrawn one stays withdrawn.
+#[test]
+fn a_withdrawn_question_does_not_hold_the_wait() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "First?").unwrap();
+    comment(
+        &kernel,
+        &worker(A),
+        &[("content", "Evidence"), ("handback", "true")],
+    )
+    .unwrap();
+    comment(&kernel, &dispatcher(), &[("content", "Keep going")]).unwrap();
+    ask(&kernel, &worker(A), "1", "Second?").unwrap();
+    let iris = question_iris(&kernel);
+    answer(&kernel, &dispatcher(), "1", &iris[1], "Yes").unwrap();
+    assert!(awaiting(&kernel).is_null());
+    let states: Vec<_> = questions(&kernel)
+        .iter()
+        .map(|q| q["state"].clone())
+        .collect();
+    assert_eq!(states, ["withdrawn", "answered"]);
+}
+
+/// ★ Two answers to the two questions, racing: both land, and the wait clears exactly once,
+/// in the update of whichever lands second.
+#[test]
+fn two_answers_to_two_questions_racing_both_land_and_clear_once() {
+    for round in 0..4 {
+        let kernel = Arc::new(claimed());
+        ask(&kernel, &worker(A), "1", "First?").unwrap();
+        ask(&kernel, &worker(A), "1", "Second?").unwrap();
+        let handles: Vec<_> = question_iris(&kernel)
+            .into_iter()
+            .map(|question| {
+                let kernel = Arc::clone(&kernel);
+                std::thread::spawn(move || {
+                    answer(&kernel, &dispatcher(), "1", &question, "Racing").map(|_| ())
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        assert!(awaiting(&kernel).is_null(), "round {round}");
+        assert_eq!(answers(&kernel).len(), 2, "round {round}");
+        assert!(questions(&kernel).iter().all(|q| q["state"] == "answered"));
+        assert_eq!(
+            feed_kinds(&kernel),
+            ["filed", "claimed", "asked", "asked", "answered", "answered"],
+            "round {round}"
+        );
+        // Exactly one update cleared it: the one that committed second, whose `answered` entry
+        // is last in the feed (commit order, which need not be the order of the two times).
+        let last = feed(&kernel).last().unwrap()["event"].clone();
+        let clearing = answers(&kernel)
+            .into_iter()
+            .find(|n| n["id"] == last)
+            .expect("the last entry's note");
+        let time = clearing["time"].as_str().unwrap().replace(".000Z", "Z");
+        assert_eq!(awaiting_at(&kernel), time, "round {round}");
+    }
+}
+
+/// ★ A second answer writes nothing, also when many race to one question: exactly one lands.
+#[test]
+fn racing_answers_to_one_question_write_one() {
+    let kernel = Arc::new(claimed());
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let question = question_iris(&kernel).remove(0);
+    let handles: Vec<_> = (0..8)
+        .map(|n| {
+            let kernel = Arc::clone(&kernel);
+            let question = question.clone();
+            std::thread::spawn(move || {
+                answer(
+                    &kernel,
+                    &dispatcher(),
+                    "1",
+                    &question,
+                    &format!("Answer {n}"),
+                )
+            })
+        })
+        .collect();
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(
+        results.iter().filter(|r| r.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    for refused in results.into_iter().filter(Result::is_err) {
+        conflict(refused, "was already answered by");
+    }
+    assert_eq!(answers(&kernel).len(), 1);
+    assert_eq!(
+        feed_kinds(&kernel),
+        ["filed", "claimed", "asked", "answered"]
+    );
+    assert!(awaiting(&kernel).is_null());
+}
+
+/// An answer to a withdrawn question is refused, and writes nothing.
+#[test]
+fn an_answer_to_a_withdrawn_question_is_refused() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let question = question_iris(&kernel).remove(0);
+    // A hand-back withdraws it and keeps the claim, so the note's epoch is still current.
+    comment(
+        &kernel,
+        &worker(A),
+        &[("content", "Giving up"), ("handback", "true")],
+    )
+    .unwrap();
+    let before = comment_count(&kernel);
+    let said = conflict(
+        answer(&kernel, &dispatcher(), "1", &question, "Too late"),
+        "withdrawn",
+    );
+    assert_eq!(
+        said,
+        format!(
+            "acme#1's question {question} was withdrawn and no longer waits for an answer: a \
+             hand-back, release, takeover, close or reopen ended it, so nothing was written. \
+             Send a note without `answers=` to add to the record"
+        )
+    );
+    assert_eq!(comment_count(&kernel), before);
+    assert_eq!(awaiting(&kernel), "dispatcher");
+    assert!(!feed_kinds(&kernel).contains(&"answered".to_string()));
+}
+
+/// An answer to a comment that is not a question, to another item's question, or to an IRI
+/// that names nothing, is refused, and writes nothing.
+#[test]
+fn an_answer_to_what_is_not_this_items_question_is_refused() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    comment(&kernel, &worker(A), &[("content", "Just a remark")]).unwrap();
+    let remark = item_json(&kernel)["item"]["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["text"] == "Just a remark")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // A second item, claimed and asked about by worker-2.
+    sink(&kernel, &at("append"), &[("content", "Another")]);
+    try_as(
+        &kernel,
+        &worker(B),
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "2"), ("content", "worker-2")],
+    )
+    .unwrap();
+    try_as(
+        &kernel,
+        &worker(B),
+        Verb::Sink,
+        &at("comment"),
+        &[
+            ("item", "2"),
+            ("content", "Over there?"),
+            ("asks", "true"),
+            ("epoch", "1"),
+        ],
+    )
+    .unwrap();
+    let theirs = serde_json::from_str::<serde_json::Value>(&source(
+        &kernel,
+        &at("item:2"),
+        &[("as", "application/json")],
+    ))
+    .unwrap()["item"]["comments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let before = comment_count(&kernel);
+    assert_eq!(
+        invalid_answers(answer(&kernel, &dispatcher(), "1", &remark, "No")),
+        format!(
+            "`{remark}` is a comment on acme#1 but not a question, so nothing was written; \
+             send the note without `answers=` to add to the record"
+        )
+    );
+    assert_eq!(
+        invalid_answers(answer(&kernel, &dispatcher(), "1", &theirs, "No")),
+        format!(
+            "`{theirs}` is a question on another item, not on acme#1, so nothing was written; \
+             answer it with a note on its own item"
+        )
+    );
+    let nothing = "urn:iki:ledger:acme:comment:nothing";
+    assert_eq!(
+        invalid_answers(answer(&kernel, &dispatcher(), "1", nothing, "No")),
+        format!(
+            "`{nothing}` is not a question on acme#1, so nothing was written; `answers=` takes \
+             the IRI of a question on the item, as its detail lists it"
+        )
+    );
+    assert_eq!(comment_count(&kernel), before);
+    assert_eq!(awaiting(&kernel), "person");
+    assert!(answers(&kernel).is_empty());
+}
+
+/// A caller without the close or write grant, or without a principal, is refused; the write
+/// grant with a principal may answer, and the faces say which grant.
+#[test]
+fn only_a_dispatcher_with_a_principal_answers() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let question = question_iris(&kernel).remove(0);
+    // The holder itself, under the comment grant: no close or write grant.
+    match answer(&kernel, &worker(A), "1", &question, "Answering myself") {
+        Err(Error::Denied(_)) => {}
+        other => panic!("expected Denied, got {other:?}"),
+    }
+    // The close grant without a principal.
+    match answer(
+        &kernel,
+        &grant(&["read", "comment", "close"]),
+        "1",
+        &question,
+        "Nobody",
+    ) {
+        Err(Error::Denied(why)) => assert!(
+            why.to_string()
+                .starts_with("a dispatch note needs a principal"),
+            "{why}"
+        ),
+        other => panic!("expected Denied, got {other:?}"),
+    }
+    assert_eq!(awaiting(&kernel), "person");
+    assert!(answers(&kernel).is_empty());
+    // The write grant with a principal answers, and every face names that grant.
+    let writer = grant(&["read", "write"]).with_principal(B).unwrap();
+    let said = answer(&kernel, &writer, "1", &question, "From the writer").unwrap();
+    assert!(
+        said.starts_with("note to worker-1 at epoch 1, sent under the write grant"),
+        "{said}"
+    );
+    assert!(awaiting(&kernel).is_null());
+    let asked = &questions(&kernel)[0];
+    assert_eq!(asked["answer"]["by"], B);
+    assert_eq!(asked["answer"]["grant"], "urn:cap:ledger:write:acme");
+    let plain = source(&kernel, &at("item:1"), &[]);
+    assert!(plain.contains(&format!("answered by {B} at ")), "{plain}");
+    assert!(plain.contains(" under the write grant\n"), "{plain}");
+}
+
+/// An answer at an epoch that is not the claim's is refused as any note is.
+#[test]
+fn an_answer_at_another_epoch_is_refused() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let question = question_iris(&kernel).remove(0);
+    conflict(
+        answer(&kernel, &dispatcher(), "2", &question, "Wrong epoch"),
+        "not epoch 2, so the note was not sent",
+    );
+    assert_eq!(awaiting(&kernel), "person");
+}
+
+/// ★ Rule 2: a question written as step 1 wrote it has no `asked` entry. It is answered, and
+/// the feed gains only `answered`; nothing is back-filled.
+#[test]
+fn upgrade_a_question_asked_before_this_step_is_answered_without_backfill() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    // Step 1 wrote the same question with no entry in the feed: remove this one's, and move the
+    // head back, so the store holds what step 1 left.
+    let feed_iri = at("transition");
+    raw_update(
+        &kernel,
+        &format!(
+            "DELETE {{ GRAPH <{LIVE}> {{ ?entry ?p ?o . <{feed_iri}> <{NS}transitionHead> ?head }} }} \
+             INSERT {{ GRAPH <{LIVE}> {{ <{feed_iri}> <{NS}transitionHead> ?was }} }} \
+             WHERE {{ GRAPH <{LIVE}> {{ ?entry <{NS}transitionKind> \"asked\" ; ?p ?o . \
+             <{feed_iri}> <{NS}transitionHead> ?head BIND(?head - 1 AS ?was) }} }}"
+        ),
+    );
+    assert_eq!(feed_kinds(&kernel), ["filed", "claimed"]);
+    assert_eq!(awaiting(&kernel), "person");
+    let question = question_iris(&kernel).remove(0);
+    answer(&kernel, &dispatcher(), "1", &question, "Yes").unwrap();
+    assert!(awaiting(&kernel).is_null());
+    assert_eq!(feed_kinds(&kernel), ["filed", "claimed", "answered"]);
+    assert_eq!(feed(&kernel)[2]["seq"], 3);
+    assert_eq!(questions(&kernel)[0]["state"], "answered");
+}
+
+/// Upgrade: a host at 0.28.1 or older drops `answers=` and writes an ordinary note. Read by
+/// this version, that note answers nothing: the question still waits and can be answered.
+#[test]
+fn upgrade_a_note_without_answers_leaves_the_question_waiting() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let said = try_as(
+        &kernel,
+        &dispatcher(),
+        Verb::Sink,
+        &at("note"),
+        &[("item", "1"), ("epoch", "1"), ("content", "Keep it")],
+    )
+    .unwrap();
+    assert!(!said.contains("answering"), "{said}");
+    assert_eq!(awaiting(&kernel), "person");
+    assert_eq!(questions(&kernel)[0]["state"], "waiting");
+    assert!(answers(&kernel).is_empty());
+    assert!(!feed_kinds(&kernel).contains(&"answered".to_string()));
+    let question = question_iris(&kernel).remove(0);
+    answer(&kernel, &dispatcher(), "1", &question, "Keep it").unwrap();
+    assert!(awaiting(&kernel).is_null());
+}
+
+// ------------------------------------------ the entry is in the same update as its change
+
+/// Records every update the store is sent.
+struct Recorder {
+    store: Arc<dyn Space>,
+    updates: Arc<Mutex<Vec<String>>>,
+}
+
+struct Recording {
+    endpoint: Arc<dyn Endpoint>,
+    updates: Arc<Mutex<Vec<String>>>,
+}
+
+impl Space for Recorder {
+    fn resolve(&self, request: &Request, scope: &Scope) -> Resolution {
+        let updates = Arc::clone(&self.updates);
+        self.store
+            .resolve(request, scope)
+            .map_endpoint(move |endpoint| {
+                Arc::new(Recording { endpoint, updates }) as Arc<dyn Endpoint>
+            })
+    }
+}
+
+#[async_trait]
+impl Endpoint for Recording {
+    async fn invoke(&self, inv: &Invocation<'_>) -> ikigai_core::Result<Representation> {
+        if inv.request.target.as_str() == "urn:iki:store:graph-update" {
+            if let Ok(update) = inv.inline_str("content") {
+                self.updates.lock().unwrap().push(update.to_string());
+            }
+        }
+        self.endpoint.invoke(inv).await
+    }
+
+    fn name(&self) -> &str {
+        self.endpoint.name()
+    }
+
+    fn describe(&self) -> ikigai_core::Description {
+        self.endpoint.describe()
+    }
+}
+
+/// ★ The question and its `asked` entry, and the answer, the cleared wait and its `answered`
+/// entry, are each ONE update request, which the store applies as one transaction: there is
+/// no moment where the change is visible without its entry. The feed holds `asked`, then
+/// `answered`.
+#[test]
+fn each_entry_is_written_in_the_same_update_as_its_change() {
+    let updates = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>;
+    let space = Fallback::new(vec![
+        Arc::new(Recorder {
+            store,
+            updates: Arc::clone(&updates),
+        }) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space()) as Arc<dyn Space>,
+    ]);
+    let kernel = with_item(
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(TickingClock::default())),
+    );
+    claim(&kernel, &worker(A), &[("content", "worker-1")]).unwrap();
+    updates.lock().unwrap().clear();
+    ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let asked: Vec<String> = std::mem::take(&mut *updates.lock().unwrap());
+    let question = question_iris(&kernel).remove(0);
+    let writes = |all: &[String], term: &str| -> Vec<String> {
+        all.iter().filter(|u| u.contains(term)).cloned().collect()
+    };
+    let ask_writes = writes(&asked, &format!("<{NS}question> true"));
+    assert_eq!(ask_writes.len(), 1, "{asked:#?}");
+    for part in ["awaiting:person", "transitionHead", "\"asked\""] {
+        assert!(
+            ask_writes[0].contains(part),
+            "{part} missing: {}",
+            ask_writes[0]
+        );
+    }
+    answer(&kernel, &dispatcher(), "1", &question, "Yes").unwrap();
+    let answered: Vec<String> = std::mem::take(&mut *updates.lock().unwrap());
+    let answer_writes = writes(&answered, &format!("<{NS}answers> <{question}>"));
+    assert_eq!(answer_writes.len(), 1, "{answered:#?}");
+    for part in ["awaiting:person", "transitionHead", "\"answered\""] {
+        assert!(
+            answer_writes[0].contains(part),
+            "{part} missing: {}",
+            answer_writes[0]
+        );
+    }
+    assert_eq!(
+        feed_kinds(&kernel),
+        ["filed", "claimed", "asked", "answered"]
+    );
+}
+
+// ------------------------------- step 2: the answer's own guards, between read and write
+
+/// Ask, then answer with `between` landing after the answer's checks and before its update
+/// (ledger #5262): the update's own guard refuses it. Returns the kernel and the refusal.
+fn answer_with_a_change_between(between: fn(String) -> Between) -> (Arc<OnceLock<Kernel>>, Error) {
+    let armed = Arc::new(Mutex::new(None));
+    let cell = Arc::new(OnceLock::new());
+    let store = Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>;
+    let space = Fallback::new(vec![
+        Arc::new(Interleave {
+            store,
+            kernel: Arc::clone(&cell),
+            armed: Arc::clone(&armed),
+        }) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space()) as Arc<dyn Space>,
+    ]);
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(TickingClock::default()));
+    assert!(cell.set(kernel).is_ok());
+    let kernel = cell.get().unwrap();
+    sink(kernel, &at("append"), &[("content", "Fix the widget")]);
+    claim(
+        kernel,
+        &worker(A),
+        &[("content", "worker-1"), ("lease", "1s")],
+    )
+    .unwrap();
+    ask(kernel, &worker(A), "1", "Keep the old column?").unwrap();
+    let question = question_iris(kernel).remove(0);
+    let between = between(question.clone());
+    *armed.lock().unwrap() = Some(between.clone());
+    let refused = answer(kernel, &dispatcher(), "1", &question, "Raced answer");
+    assert!(armed.lock().unwrap().is_none(), "{between:?} never ran");
+    let error = refused.expect_err(&format!("{between:?}: the answer landed"));
+    let bodies: Vec<_> = item_json(kernel)["item"]["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["text"].clone())
+        .collect();
+    assert!(
+        !bodies.contains(&"Raced answer".into()),
+        "{between:?}: {bodies:?}"
+    );
+    (cell, error)
+}
+
+fn refusal_text(error: &Error) -> String {
+    match error {
+        Error::Conflict(text) => text.clone(),
+        other => panic!("expected a Conflict, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_handback_between_the_read_and_the_answer_writes_nothing() {
+    let (cell, error) = answer_with_a_change_between(|_| Between::Handback);
+    let kernel = cell.get().unwrap();
+    let text = refusal_text(&error);
+    assert!(
+        text.contains("was withdrawn and no longer waits for an answer"),
+        "{text}"
+    );
+    assert!(text.contains("so nothing was written"), "{text}");
+    assert!(answers(kernel).is_empty());
+    assert!(!feed_kinds(kernel).contains(&"answered".to_string()));
+    assert_eq!(awaiting(kernel), "dispatcher");
+}
+
+#[test]
+fn a_release_between_the_read_and_the_answer_writes_nothing() {
+    let (cell, error) = answer_with_a_change_between(|_| Between::Release);
+    let kernel = cell.get().unwrap();
+    let text = format!("{error:?}");
+    assert!(text.contains("acme#1 is not claimed (its last claim was epoch 1), so the note was not sent. A note needs a current claim; an ordinary comment is still written"), "{text}");
+    assert!(answers(kernel).is_empty());
+    assert!(!feed_kinds(kernel).contains(&"answered".to_string()));
+    assert_ne!(awaiting(kernel), "person");
+}
+
+#[test]
+fn a_takeover_between_the_read_and_the_answer_writes_nothing() {
+    let (cell, error) = answer_with_a_change_between(|_| Between::Takeover);
+    let kernel = cell.get().unwrap();
+    let text = format!("{error:?}");
+    assert!(text.contains("acme#1 is held by worker-2 at epoch 2, not epoch 1, so the note was not sent. A note is addressed to the claim at exactly the epoch it names"), "{text}");
+    assert!(answers(kernel).is_empty());
+    assert!(!feed_kinds(kernel).contains(&"answered".to_string()));
+    assert_eq!(holder(kernel), "worker-2");
+    assert_ne!(awaiting(kernel), "person");
+}
+
+#[test]
+fn a_close_between_the_read_and_the_answer_writes_nothing() {
+    let (cell, error) = answer_with_a_change_between(|_| Between::Close);
+    let kernel = cell.get().unwrap();
+    let text = format!("{error:?}");
+    assert!(text.contains("acme#1 is closed and held by nobody, so the note was not sent. A note needs a current claim; an ordinary comment is still written"), "{text}");
+    assert!(answers(kernel).is_empty());
+    assert!(!feed_kinds(kernel).contains(&"answered".to_string()));
+    assert_ne!(awaiting(kernel), "person");
+}
+
+#[test]
+fn another_answer_between_the_read_and_the_answer_writes_nothing() {
+    let (cell, error) = answer_with_a_change_between(Between::Answer);
+    let kernel = cell.get().unwrap();
+    let text = refusal_text(&error);
+    assert!(text.contains("was already answered by"), "{text}");
+    assert!(
+        text.contains("so nothing was written; the first answer stands"),
+        "{text}"
+    );
+    let answered = answers(kernel);
+    assert_eq!(answered.len(), 1, "{answered:?}");
+    assert_eq!(answered[0]["text"], "The other answer");
+    let kinds = feed_kinds(kernel);
+    assert_eq!(
+        kinds.iter().filter(|k| *k == "answered").count(),
+        1,
+        "{kinds:?}"
+    );
+    assert_ne!(awaiting(kernel), "person");
+}
+
+// ------------------------------------------- step 2: a key taken by another comment
+
+fn keyed_answer(kernel: &Kernel, key: &str, question: &str, text: &str) -> Result<String, Error> {
+    try_as(
+        kernel,
+        &dispatcher(),
+        Verb::Sink,
+        &at("note"),
+        &[
+            ("item", "1"),
+            ("epoch", "1"),
+            ("content", text),
+            ("answers", question),
+            ("key", key),
+        ],
+    )
+}
+
+#[test]
+fn a_resent_answer_under_its_key_answers_existing() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Keep the old column?").unwrap();
+    let question = question_iris(&kernel).remove(0);
+    keyed_answer(&kernel, "k1", &question, "Yes").unwrap();
+    let again = keyed_answer(&kernel, "k1", &question, "Yes").unwrap();
+    assert!(
+        again.contains("existing") || again.contains("Yes"),
+        "{again}"
+    );
+    assert_eq!(answers(&kernel).len(), 1);
+}
+
+#[test]
+fn a_key_held_by_an_ordinary_note_refuses_the_answer() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Keep the old column?").unwrap();
+    let question = question_iris(&kernel).remove(0);
+    try_as(
+        &kernel,
+        &dispatcher(),
+        Verb::Sink,
+        &at("note"),
+        &[
+            ("item", "1"),
+            ("epoch", "1"),
+            ("content", "Yes"),
+            ("key", "k1"),
+        ],
+    )
+    .unwrap();
+    let text = refusal_text(&keyed_answer(&kernel, "k1", &question, "Yes").unwrap_err());
+    assert!(
+        text.starts_with("the key \"k1\" is already taken by the comment "),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(&format!(
+            ", which does not answer the question {question}, so nothing was written and the \
+             question was not answered; send the answer under another key"
+        )),
+        "{text}"
+    );
+    assert!(answers(&kernel).is_empty());
+    assert_eq!(awaiting(&kernel), "person");
+}
+
+#[test]
+fn a_key_held_by_the_other_questions_answer_refuses_the_answer() {
+    let kernel = claimed();
+    ask(&kernel, &worker(A), "1", "Keep the old column?").unwrap();
+    ask(&kernel, &worker(A), "1", "And the index?").unwrap();
+    let asked = question_iris(&kernel);
+    keyed_answer(&kernel, "k1", &asked[0], "Yes").unwrap();
+    let text = refusal_text(&keyed_answer(&kernel, "k1", &asked[1], "No").unwrap_err());
+    assert!(text.contains("is already taken by the comment"), "{text}");
+    assert!(
+        text.contains(&format!("does not answer the question {}", asked[1])),
+        "{text}"
+    );
+    assert_eq!(answers(&kernel).len(), 1);
+    assert_eq!(awaiting(&kernel), "person");
+}
+
+// ------------------------------------------- step 2: an answer's cost is the item's own
+
+/// The copy bound of a scoped update in these tests, and how many `itemRevision` quads other
+/// items hold: past the bound on their own (ledger #5262, in the shape of
+/// `tests/close_at_scale.rs`).
+const BOUND: usize = 2_000;
+const REVISIONS: usize = 2_500;
+
+/// A ledger whose store copies at most [`BOUND`] quads into a scoped update, with
+/// [`REVISIONS`] comments on other items, each with its `itemRevision`, written as data (which
+/// the scoped door copies nothing for).
+fn bounded_and_claimed() -> Kernel {
+    let kernel = with_item(kernel_over(
+        DurableStore::in_memory()
+            .unwrap()
+            .with_max_scoped_copy_quads(BOUND),
+    ));
+    let mut first = 0;
+    while first < REVISIONS {
+        let last = (first + 250).min(REVISIONS);
+        let mut data = String::new();
+        for k in first..last {
+            let item = format!("urn:iki:ledger:{LEDGER}:item:filler{k:06}");
+            data.push_str(&format!(
+                "<{item}:comment:c> <{NS}onItem> <{item}> ; <{NS}itemRevision> {k} .\n"
+            ));
+        }
+        sink(
+            &kernel,
+            "urn:iki:store:graph-update",
+            &[
+                ("graph", LIVE),
+                (
+                    "content",
+                    &format!("INSERT DATA {{ GRAPH <{LIVE}> {{ {data} }} }}"),
+                ),
+            ],
+        );
+        first = last;
+    }
+    claim(
+        &kernel,
+        &worker(A),
+        &[("content", "worker-1"), ("lease", "1s")],
+    )
+    .unwrap();
+    kernel
+}
+
+#[test]
+fn a_dispatchers_comment_and_answers_cost_the_items_own_at_scale() {
+    let kernel = bounded_and_claimed();
+    ask(&kernel, &worker(A), "1", "Keep the old column?").unwrap();
+    ask(&kernel, &worker(A), "1", "And the index?").unwrap();
+    let asked = question_iris(&kernel);
+    comment(&kernel, &dispatcher(), &[("content", "Looking at it")]).unwrap();
+    assert_eq!(awaiting(&kernel), "person");
+    answer(&kernel, &dispatcher(), "1", &asked[1], "Keep the index").unwrap();
+    assert_eq!(awaiting(&kernel), "person");
+    answer(&kernel, &dispatcher(), "1", &asked[0], "Drop the column").unwrap();
+    assert_ne!(awaiting(&kernel), "person");
+    assert_eq!(answers(&kernel).len(), 2);
+}
+
+#[test]
+fn a_dispatchers_comment_clears_a_handback_at_scale() {
+    let kernel = bounded_and_claimed();
+    comment(
+        &kernel,
+        &worker(A),
+        &[("content", "Evidence"), ("handback", "true")],
+    )
+    .unwrap();
+    assert_eq!(awaiting(&kernel), "dispatcher");
+    comment(&kernel, &dispatcher(), &[("content", "Not yet")]).unwrap();
+    assert_ne!(awaiting(&kernel), "dispatcher");
 }

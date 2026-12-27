@@ -14,8 +14,26 @@
   `item.awaiting` gains `"person"`; a comment gains `"kind": "question"` with `epoch`, `holder`
   and `state` (`waiting`, `answered`, `withdrawn`). A comment's write answer gains `question`
   when the comment left a question waiting. `ledger:questionChoice` is reserved and not written.
-- The public struct `model::Comment` gains the field `question` (`Option<model::Question>`), and
-  `json::Answer` the field `question`: code that builds either literally adds them.
+- A person answers a question (ledger #5262, step 2 of `docs/design/question.md`):
+  `note item= epoch= answers=<question>`, under `close:` or `write:` with a principal, writes the
+  note to the holder at its epoch with `ledger:answers <question>` and, once no other question
+  on the item waits, clears `ledger:awaiting` in the same update. Two questions share the one
+  wait: answering one leaves the item awaiting a person, and the answer to the last one waiting
+  clears it; a withdrawn question counts as settled. The first answer wins, checked in the
+  update's own `WHERE`: a second is a `Conflict` naming who answered and when, and writes
+  nothing. An answer to a withdrawn question is a `Conflict`; to a comment that is not a
+  question, or to another item's question, `InvalidArgument`.
+- The transition feed gains the kinds `asked` (written in the question's update) and `answered`
+  (in the answer's). A question asked on a host at step 1 has no `asked` entry; answering it
+  writes only `answered`, and nothing is back-filled.
+- Faces that show who answered and under which grant: the question's line `question from
+  worker-1 at epoch 1, answered by <principal> at <time> under the dispatcher grant`, the note's
+  line `answers question: <iri>`, and in JSON the question's `answer` (`note`, `by`, `at`,
+  `grant`) and the note's `answers`. Turtle carries `ledger:answers`. Vocabulary: `ledger:answers`.
+- The public struct `model::Comment` gains the fields `question` (`Option<model::Question>`) and
+  `answers` (`Option<String>`), `model::Question` the field `answer` (`Option<model::Answer>`),
+  `json::Comment` the fields `answer` and `answers`, and `json::Answer` the field `question`:
+  code that builds any of them literally adds them.
 
 ### Changed
 
@@ -24,14 +42,16 @@
   answer it, and that a release, close or hand-back ends it. A hand-back, release, takeover,
   close or reopen ends a waiting question, and a question a hand-back ended stays withdrawn when
   a later question at the same epoch waits.
-- `note answers=` is refused (`InvalidArgument`, nothing written): this version cannot record
-  an answer. Before, the argument was dropped and the note written.
+- `note answers=` names the question a note answers. Before 0.28.2 the argument was dropped and
+  the note written as an ordinary note.
+- The sentence a comment answers when it leaves a question waiting now says how to answer it:
+  `the question is still waiting: a comment does not answer it, a note with answers=<question>
+  does, and a release, close or hand-back ends it`.
 - A wait on a person with no question really waiting (what a 0.28.1 release or takeover leaves)
   is cleared by a first claim, in the claim's own update, and by a dispatcher's comment.
 
 ### Not yet: no worker should ask
 
-- A question cannot be answered until the next step (`note answers=`).
 - `next` reports an item awaiting a person as handed back, awaiting the dispatcher
   (`why: "awaiting-dispatcher"`), on this version too, not only on older hosts.
 - Once the lease runs out, the doctor's `lease-expired` advises a takeover or a release, and
@@ -42,7 +62,12 @@
 - **Upgrade every host that serves the ledger before any worker asks.** A host at 0.28.1 or
   older that reads a question shows the raw IRI, reports the item in `next` as handed back,
   clears the question on any dispatcher comment, and leaves `awaiting person` behind when it
-  releases or takes over the claim. Redeploy the vocabulary at `/ns/ledger`.
+  releases or takes over the claim. Redeploy the vocabulary at `/ns/ledger`: it gains
+  `ledger:answers` and the `asked` and `answered` transition kinds.
+- A host at 0.28.1 or older takes `note answers=` and drops the argument: it writes an ordinary
+  note and leaves the question waiting. Upgrade every host before anyone answers, too.
+- A feed follower that knows only the older kinds sees `asked` and `answered` entries; one that
+  matches kinds exactly should skip a kind it does not know.
 
 ## 0.28.1
 
