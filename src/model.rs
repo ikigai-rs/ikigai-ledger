@@ -2871,6 +2871,9 @@ pub(crate) async fn blocks_edges(
 /// blocked item counts however `next` excludes it (claimed, awaiting, deferred). Only the
 /// ledger's own graph is read, so another ledger's item never counts. An item that blocks
 /// no open item is absent.
+///
+/// ★ "Is it open" is a FILTER EXISTS, not a joined pattern: joined, the store reads every open
+/// item for the list, and `items` over 3,000 items took twice as long.
 pub(crate) async fn blocking_counts<S: AsRef<str>>(
     client: &StoreClient<'_, '_>,
     iris: impl IntoIterator<Item = S>,
@@ -2881,7 +2884,7 @@ pub(crate) async fn blocking_counts<S: AsRef<str>>(
             "SELECT DISTINCT ?item ?blocked WHERE {{ {} }}",
             client.in_graph(&format!(
                 "VALUES ?item {{ {list} }}\n?item <{blocks}> ?blocked .\n\
-                 ?blocked <{type_}> <{class}> ; <{status}> <{open}> .",
+                 FILTER EXISTS {{ ?blocked <{type_}> <{class}> ; <{status}> <{open}> }}",
                 blocks = v::BLOCKS,
                 type_ = v::ext::TYPE,
                 class = v::ITEM_CLASS,
