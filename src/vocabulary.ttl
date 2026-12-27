@@ -105,7 +105,7 @@ ledger:DecisionShape a sh:NodeShape ;
 ledger:DispatchNote a rdfs:Class ;
     rdfs:subClassOf ledger:Comment ;
     rdfs:label "Dispatch note" ;
-    rdfs:comment "A comment from the ledger's dispatcher (a caller holding the close or write grant, with a verified principal) to the holder of an item's current claim, written through `urn:iki:ledger:{ledger}:note item= epoch=` (ledger #3718). The ledger records who it is for (ledger:noteTo, ledger:noteHolder), which claim (ledger:noteEpoch) and the grant that admitted it (ledger:noteGrant), all read by the write itself, never from the caller's text: the recipient is the claim at that epoch, and a note to an epoch that is not current is refused and nothing is written. A note carries no capability and changes no claim, lease, label, state or grant. Append-only like every comment." .
+    rdfs:comment "A comment from the ledger's dispatcher (a caller holding the close or write grant, with a verified principal) to the holder of an item's current claim, written through `urn:iki:ledger:{ledger}:note item= epoch=` (ledger #3718). The ledger records who it is for (ledger:noteTo, ledger:noteHolder), which claim (ledger:noteEpoch) and the grant that admitted it (ledger:noteGrant), all read by the write itself, never from the caller's text: the recipient is the claim at that epoch, and a note to an epoch that is not current is refused and nothing is written. A note carries no capability and changes no claim, lease, label, state or grant, except that a note with answers=<question> (since 0.28.2) ends the item's wait on a person once no other question on it waits. Append-only like every comment." .
 
 ledger:Replay a rdfs:Class ;
     rdfs:label "Replay" ;
@@ -712,7 +712,7 @@ ledger:awaitingAt a rdf:Property ;
     rdfs:domain ledger:Item ;
     rdfs:range xsd:dateTime ;
     rdfs:label "awaiting decision at" ;
-    rdfs:comment "The kernel time of the latest hand-back decision or question (since 0.13.1). Written atomically with handback=true, rejects=true, a dispatcher comment, close or reopen, and with a question (asks=true, since 0.28.2), when it is the time the question set the item awaiting a person. While awaiting the dispatcher, this is when the hand-back set that state; ordinary worker comments do not reset it. Retained when cleared so the doctor does not mistake older legacy Evidence: comments for unanswered hand-backs." .
+    rdfs:comment "The kernel time of the latest hand-back decision or question (since 0.13.1). Written atomically with handback=true, rejects=true, a dispatcher comment, close or reopen, and with a question (asks=true, since 0.28.2), when it is the time the question set the item awaiting a person, and with the answer that ends that wait (note answers=, since 0.28.2). While awaiting the dispatcher, this is when the hand-back set that state; ordinary worker comments do not reset it. Retained when cleared so the doctor does not mistake older legacy Evidence: comments for unanswered hand-backs." .
 
 ledger:closedAt a rdf:Property ;
     rdfs:range xsd:dateTime ;
@@ -968,7 +968,7 @@ ledger:itemRevision a rdf:Property ;
 # ---- the transition feed (ledger #4116) ------------------------------------------
 ledger:Transition a rdfs:Class ;
     rdfs:label "transition" ;
-    rdfs:comment "One entry of a ledger's transition feed, the ledger's outbox: urn:iki:ledger:{ledger}:transition:seq:{n}. Written in the SAME store update as the state change it records (a filing, a claim, a release, a hand-back, a lapse, a close or a reopen), so a state change and its entry land together or not at all. Immutable once written. The feed is read as urn:iki:ledger:{ledger}:transition after={n}." .
+    rdfs:comment "One entry of a ledger's transition feed, the ledger's outbox: urn:iki:ledger:{ledger}:transition:seq:{n}. Written in the SAME store update as the state change it records (a filing, a claim, a release, a hand-back, a lapse, a close, a reopen, a question or its answer), so a state change and its entry land together or not at all. Immutable once written. The feed is read as urn:iki:ledger:{ledger}:transition after={n}." .
 
 ledger:transitionSeq a rdf:Property ;
     rdfs:range xsd:integer ;

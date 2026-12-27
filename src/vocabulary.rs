@@ -118,7 +118,8 @@ term! {
     TRANSITION_SEQ => "transitionSeq";
     /// `ledger:transitionHead` — on the feed, the last sequence number allocated.
     TRANSITION_HEAD => "transitionHead";
-    /// `ledger:transitionKind` — filed, claimed, released, handed back, lapsed, closed or reopened.
+    /// `ledger:transitionKind` — filed, claimed, released, handed back, lapsed, closed, reopened,
+    /// asked or answered.
     TRANSITION_KIND => "transitionKind";
     /// `ledger:transitionEvent` — the node whose write the entry records.
     TRANSITION_EVENT => "transitionEvent";

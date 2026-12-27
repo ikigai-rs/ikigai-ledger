@@ -1016,7 +1016,8 @@ note to worker-1 at epoch 2, sent under the dispatcher grant on acme#12 (urn:iki
 - ⚠ **What a note never does**, each pinned in `tests/dispatch_note_gap.rs`: widen a grant (it
   carries no capability, and no argument on `note` changes a claim, a lease, a label, a state
   or a grant), act on the item (it never claims, releases, renews, closes, reopens or hands
-  back, and it does not clear a hand-back), reach a later epoch (even the same worker's next
+  back, and it does not clear a hand-back; the one exception is that a note with
+  `answers=<question>` ends the item's wait on a person once no other question waits), reach a later epoch (even the same worker's next
   claim), or be edited (comments are append-only). `note` is a reserved ledger name.
 
 ## Agent sessions: a summary on the hand-back

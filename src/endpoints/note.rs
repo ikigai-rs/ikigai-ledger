@@ -15,7 +15,7 @@
 //! ★ **What a note can never do**, each pinned in `tests/dispatch_note_gap.rs`: widen a grant
 //! (it carries none, and no argument here changes a claim, a lease, a label, a state or a
 //! grant), act on the item (it never claims, releases, renews, closes, reopens or hands
-//! back), reach a later epoch (the fence refuses it and nothing is written), or be edited (it
+//! back; a note with `answers=` only ends the item's wait on a person, ledger #5262), reach a later epoch (the fence refuses it and nothing is written), or be edited (it
 //! is a comment, and comments are append-only).
 
 use super::*;
@@ -262,7 +262,8 @@ impl NoteEndpoint {
                  is also a `ledger:DispatchNote`, recording the grant that admitted it, who it is \
                  for and the claim epoch it was sent at. The recipient is read from the current \
                  claim, never from an argument. A note carries no capability and changes no \
-                 claim, lease, label, state or grant; like every comment it is never edited.",
+                 claim, lease, label, state or grant, but that one with `answers=` ends the \
+                 item's wait on a person; like every comment it is never edited.",
             )
             .verb(Verb::Meta)
             .action(write_scopes(
