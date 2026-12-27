@@ -2607,7 +2607,9 @@ impl Endpoint for ItemsEndpoint {
                 .summary(
                     "Every item matching the filter, ordered by sort (default -modified). The \
                          filters are evaluated in the query, which is why the ordering policy \
-                         behind `urn:iki:ledger:next` can stay small.",
+                         behind `urn:iki:ledger:next` can stay small. Each JSON row carries \
+                         `closed_at` and, for an imported date, `closed_at_source`, as \
+                         `item:{id}` does.",
                 )
                 .verb(Verb::Source)
                 .verb(Verb::Meta)
@@ -3576,7 +3578,12 @@ impl Endpoint for ItemEndpoint {
             .action(read_action(
                 ikigai_core::ActionSpec::new(Verb::Source)
                     .input(ledger_arg("item:{id}"))
-                    .summary("The item, its metadata, its links and its comments.")
+                    .summary(
+                        "The item, its metadata, its links and its comments. In JSON, \
+                         `closed_at` is when it closed (the stored ledger:closedAt; null while \
+                         open or when no date is stored), and `closed_at_source` is `import` \
+                         for a date an import principal claimed, absent otherwise.",
+                    )
                     .input(id_input())
                     .input(as_arg(&READ_FACES))
                     .output(PLAIN)

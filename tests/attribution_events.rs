@@ -789,6 +789,63 @@ fn an_importer_dates_a_close_and_counts_place_it_on_that_day() {
     assert!(csv.contains("2026-01-05,0,1\n"), "{csv}");
 }
 
+/// ★ The item's faces carry an imported close date as stored (ledger #5285): `closed_at` in
+/// JSON, on the item and in the list, with `closed_at_source: "import"`, and a `closed:` line
+/// marked `(claimed)` in the text, as `filed:` marks a claimed filing date.
+#[test]
+fn an_imported_close_date_is_marked_on_every_face() {
+    let kernel = kernel();
+    try_as(
+        &kernel,
+        &importer(),
+        Verb::Sink,
+        &at("append"),
+        &[("content", "Imported"), ("created", "2026-01-02T03:04:05Z")],
+    )
+    .unwrap();
+    try_as(
+        &kernel,
+        &importer(),
+        Verb::Sink,
+        &at("close"),
+        &[("item", "2"), ("closed-at", "2026-01-05T10:00:00Z")],
+    )
+    .unwrap();
+    let view = source(&kernel, &at("item:2"), &[("as", "application/json")]);
+    let item = serde_json::from_str::<serde_json::Value>(&view).unwrap()["item"].clone();
+    assert_eq!(item["closed_at"], "2026-01-05T10:00:00.000Z", "{item}");
+    assert_eq!(item["closed_at_source"], "import", "{item}");
+    let view = source(
+        &kernel,
+        &at("items"),
+        &[("status", "all"), ("as", "application/json")],
+    );
+    let rows = serde_json::from_str::<serde_json::Value>(&view).unwrap()["items"].clone();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["number"] == 2)
+        .unwrap()
+        .clone();
+    assert_eq!(row["closed_at"], "2026-01-05T10:00:00.000Z", "{row}");
+    assert_eq!(row["closed_at_source"], "import", "{row}");
+    // The item that was not imported carries no source key at all.
+    let other = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["number"] == 1)
+        .unwrap()
+        .clone();
+    assert!(other.get("closed_at_source").is_none(), "{other}");
+    let text = source(&kernel, &at("item:2"), &[]);
+    assert!(
+        text.contains("\n  closed:   2026-01-05T10:00:00.000Z (claimed)\n"),
+        "{text}"
+    );
+}
+
 /// Anyone else sending `closed-at` is refused with the reason and the remedy, and nothing
 /// closes.
 #[test]
