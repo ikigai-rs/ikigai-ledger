@@ -453,13 +453,15 @@ pub struct SpaceConfig {
     questions_per_epoch: u64,
 }
 
-/// What a comment that leaves a question waiting says about it (ledger #5261): true of this
-/// version, which cannot record an answer yet.
+/// What a comment that leaves a question waiting says about it (ledger #5261), and how to
+/// answer it (ledger #5262).
 const QUESTION_STILL_WAITING: &str = "the question is still waiting: a comment does not answer \
-                                      it, and a release, close or hand-back ends it";
+                                      it, a note with answers=<question> does, and a release, \
+                                      close or hand-back ends it";
 /// [`QUESTION_STILL_WAITING`] as the plain answer's suffix.
 const QUESTION_STILL_WAITING_PLAIN: &str = "; the question is still waiting: a comment does not \
-                                            answer it, and a release, close or hand-back ends it";
+                                            answer it, a note with answers=<question> does, and \
+                                            a release, close or hand-back ends it";
 
 /// How many questions a claim may ask at one epoch by default (ledger #5261).
 pub const DEFAULT_QUESTIONS_PER_EPOCH: u64 = 2;
@@ -1330,8 +1332,8 @@ fn batch(operations: &[String]) -> String {
 ///
 /// ⚠ Per item: two items' revisions are unrelated, and no reader compares them.
 ///
-/// A node that records a transition (a claim, a release, a hand-back, a lapse, a close or a
-/// reopen) also takes its place in the ledger's transition feed here, in the same update
+/// A node that records a transition (a claim, a release, a hand-back, a lapse, a close, a
+/// reopen, a question or its answer) also takes its place in the ledger's transition feed here, in the same update
 /// (ledger #4116, [`transition::record`]).
 pub(crate) fn revise(client: &StoreClient<'_, '_>, item: &str, node: &str) -> String {
     let revision = format!(
@@ -1660,6 +1662,7 @@ fn handback_update(
     comment: &str,
     handback: Handback,
     guard: &str,
+    lists: Option<&model::WaitLists>,
     now: u64,
 ) -> String {
     // Keep the latest decision even after clearing: legacy evidence before an answer
@@ -1679,10 +1682,20 @@ fn handback_update(
     // ★ A question really waiting on a person is not the dispatcher's to clear with a remark
     // (ledger #5261). A wait with no such question (one an older host left after a release or
     // a takeover) is cleared as before.
-    let not_a_question = client.in_graph(&format!(
-        "FILTER NOT EXISTS {{ {} }}",
-        model::question_waiting("?waitingQuestion", &format!("<{item}>"))
-    ));
+    // ★ Listed (ledger #5262): the item's questions and hand-backs read before the write, in a
+    // `VALUES` beside each pattern, so the copy is the item's own, and the write holds only while
+    // the lists are whole ([`model::WaitLists`]).
+    let not_a_question = match lists {
+        Some(lists) => client.in_graph(&format!(
+            "FILTER NOT EXISTS {{ {} }} {}",
+            model::question_waiting_in("?waitingQuestion", &format!("<{item}>"), lists),
+            lists.unchanged()
+        )),
+        None => client.in_graph(&format!(
+            "FILTER NOT EXISTS {{ {} }}",
+            model::question_waiting("?waitingQuestion", &format!("<{item}>"))
+        )),
+    };
     match handback {
         Handback::Unchanged => String::new(),
         Handback::Ask { .. } => format!(
@@ -1724,6 +1737,46 @@ fn handback_update(
     }
 }
 
+/// The update that ends an item's wait on a person once `comment`, an answer just written to
+/// `question` (ledger #5262), leaves no question on it waiting. It runs AFTER the answer's
+/// insert in the same update, and holds only when that insert landed, so a refused answer
+/// clears nothing and the wait clears in exactly one update: the one that answers the last
+/// question still waiting. Empty when `question` is `None`.
+fn answered_update(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    comment: &str,
+    question: Option<&str>,
+    lists: Option<&model::WaitLists>,
+    now: u64,
+) -> String {
+    let (Some(question), Some(lists)) = (question, lists) else {
+        return String::new();
+    };
+    format!(
+        "DELETE {{ {} }} INSERT {{ {} }} WHERE {{ {} }}",
+        client.in_graph(&format!(
+            "<{item}> <{awaiting}> <{person}> . <{item}> <{at}> ?at",
+            awaiting = v::AWAITING,
+            person = v::iri::AWAITING_PERSON,
+            at = v::AWAITING_AT,
+        )),
+        client.in_graph(&format!("<{item}> <{}> {}", v::AWAITING_AT, datetime(now))),
+        client.in_graph(&format!(
+            "<{comment}> <{answers}> <{question}> ; <{on}> <{item}> . \
+             <{item}> <{awaiting}> <{person}> . OPTIONAL {{ <{item}> <{at}> ?at }} \
+             FILTER NOT EXISTS {{ {} }} {}",
+            model::question_waiting_in("?stillWaiting", &format!("<{item}>"), lists),
+            lists.unchanged(),
+            answers = v::ANSWERS,
+            on = v::ON_ITEM,
+            awaiting = v::AWAITING,
+            person = v::iri::AWAITING_PERSON,
+            at = v::AWAITING_AT,
+        )),
+    )
+}
+
 fn comment_triples(comment: &str, item: &str, text: &str, who: &Attribution, now: u64) -> String {
     let mut triples = format!(
         "<{comment}> <{type_}> <{class}> ; <{on}> <{item}> ; <{body}> {text} ; <{created}> {when} .",
@@ -1756,6 +1809,8 @@ pub(crate) struct CommentExtra<'a> {
     iri: Option<&'a str>,
     /// A request token's record (ledger #4059), written by the comment's own `INSERT`.
     replay: Option<&'a str>,
+    /// The question a dispatch note answers (`note answers=`, ledger #5262).
+    answers: Option<&'a str>,
 }
 
 /// [`write_comment`] with an optional key (ledger #1178): with one, the comment is written
@@ -1786,6 +1841,13 @@ async fn write_keyed_comment(
         Some(iri) => iri.to_string(),
         None => client.ledger().comment(&mint_id(now)?),
     };
+    // ★ What a clear or an answer tests a waiting question against, listed (ledger #5262).
+    let lists = if handback == Handback::Clear || extra.answers.is_some() {
+        Some(model::WaitLists::read(client, item).await?)
+    } else {
+        None
+    };
+    let lists = lists.as_ref();
     let mut triples = comment_triples(&comment, item, text, who, now);
     // ★ A request token's record rides in the comment's own triples (ledger #4059), so every
     // guard that keeps the comment out keeps the record out too, and neither lands alone.
@@ -1846,7 +1908,7 @@ async fn write_keyed_comment(
             &batch(&[
                 insert_on_live(client, &[item], &triples),
                 touch_dated(client, item, now, who.created, ""),
-                handback_update(client, item, &comment, handback, "", now),
+                handback_update(client, item, &comment, handback, "", lists, now),
                 revise(client, item, &comment),
             ]),
         )
@@ -1889,6 +1951,28 @@ async fn write_keyed_comment(
             )
         }
         _ => String::new(),
+    };
+    // ★ An answer (ledger #5262) lands only while its question waits on this item and no note
+    // answers it yet: checked HERE, in the update's own WHERE, so of two answers racing to one
+    // question exactly one is written. The fence beside it holds the claim at the epoch.
+    let open = match extra.answers {
+        Some(question) => {
+            triples.push_str(&format!("\n<{comment}> <{}> <{question}> .", v::ANSWERS));
+            let lists = lists.expect("read for an answer");
+            format!(
+                "{open} {}",
+                client.in_graph(&format!(
+                    "{} {}",
+                    model::question_waiting_in(
+                        &format!("<{question}>"),
+                        &format!("<{item}>"),
+                        lists
+                    ),
+                    lists.unchanged()
+                ))
+            )
+        }
+        None => open,
     };
     let free = match key {
         Some(key) => {
@@ -1955,11 +2039,12 @@ async fn write_keyed_comment(
                     stamp.filter
                 )),
             ),
-            handback_update(client, item, &comment, handback, &free, now),
+            handback_update(client, item, &comment, handback, &free, lists, now),
             format!(
                 "INSERT {{ {} }} WHERE {{ {free} {holder} {note_where} }}",
                 client.in_graph(&triples)
             ),
+            answered_update(client, item, &comment, extra.answers, lists, now),
             revise(client, item, &comment),
         ]))
         .await?;
@@ -1983,6 +2068,7 @@ fn written(iri: &str, item: &str, text: &str, who: &Attribution, now: u64) -> mo
         rejects: Vec::new(),
         note: None,
         question: None,
+        answers: None,
         decision: None,
         acks: Vec::new(),
         // The store allocates it in the write, after this answer is rendered.
@@ -5534,6 +5620,7 @@ impl CommentEndpoint {
                         epoch,
                         holder: item.claimed_by.clone(),
                         state: model::QuestionState::Waiting,
+                        answer: None,
                     });
                 }
                 answer.comment = Some(json::comment(&said));
@@ -5593,6 +5680,7 @@ impl CommentEndpoint {
                 acker: note::Acker::of(inv),
                 iri: Some(&comment),
                 replay: record.as_deref(),
+                answers: None,
             },
         )
         .await?;
@@ -5802,10 +5890,10 @@ impl CommentEndpoint {
                                  <urn:iki:ledger:awaiting:person>`; the claim, its epoch and \
                                  its lease are left as they are. Refused (Conflict) on a closed \
                                  or handed-back item and past the host's limit of questions \
-                                 per claim epoch (2 by default), counted inside the write. An \
-                                 ordinary comment, even a dispatcher's, leaves the question \
-                                 waiting; a hand-back, release, takeover, close or reopen ends \
-                                 it. The answer ends ` awaiting-person`. Not with \
+                                 per claim epoch (2 by default), counted inside the write. \
+                                 `note answers=<question>` answers it; an ordinary comment, \
+                                 even a dispatcher's, leaves it waiting; a hand-back, release, \
+                                 takeover, close or reopen ends it. The answer ends ` awaiting-person`. Not with \
                                  `handback=true` or `rejects=true`.",
                             )
                             .class(v::ext::XSD_BOOLEAN)

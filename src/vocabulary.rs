@@ -118,7 +118,7 @@ term! {
     TRANSITION_SEQ => "transitionSeq";
     /// `ledger:transitionHead` — on the feed, the last sequence number allocated.
     TRANSITION_HEAD => "transitionHead";
-    /// `ledger:transitionKind` — filed, claimed, released, handed back, lapsed, closed or reopened.
+    /// `ledger:transitionKind` — filed, claimed, released, handed back, lapsed, closed, reopened, asked or answered.
     TRANSITION_KIND => "transitionKind";
     /// `ledger:transitionEvent` — the node whose write the entry records.
     TRANSITION_EVENT => "transitionEvent";
@@ -168,6 +168,8 @@ term! {
     QUESTION_HOLDER => "questionHolder";
     /// `ledger:questionChoice` — reserved for a question's choices; not written yet.
     QUESTION_CHOICE => "questionChoice";
+    /// `ledger:answers` — on a dispatch note, the question it answers (ledger #5262).
+    ANSWERS => "answers";
     /// `ledger:rejects` — on a comment that answered a hand-back, the hand-back (ledger #3071).
     REJECTS => "rejects";
     /// `ledger:noteTo` — on a dispatch note, the claim's principal, or its holder label.
