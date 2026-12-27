@@ -1247,6 +1247,7 @@ impl Answer {
 
 /// Where a question stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QuestionState {
     /// Its item awaits a person under the epoch it was asked at.
     Waiting,

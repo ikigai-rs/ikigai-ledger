@@ -278,8 +278,8 @@ pub struct Comment {
     /// The holder label of the claim that asked a question. Missing on any other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
-    /// Where a question stands: `waiting`, `answered` or `withdrawn`. Missing on any other
-    /// comment.
+    /// Where a question stands: `waiting`, `answered`, `withdrawn` or `ended`. Missing on any
+    /// other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     /// On an answered question: the note that answered it, who sent it, when and under which
@@ -1130,7 +1130,7 @@ pub struct DoctorDocument {
     pub checked_at: String,
     /// The checks that ran, in order: `orphaned`, `abandoned`, `lease-expired`,
     /// `unknown-state`, `two-states`, `awaiting-closed` (since 0.8.0),
-    /// `awaiting-stale` (since 0.13.1).
+    /// `awaiting-stale` (since 0.13.1), `question-stale` (since 0.28.2).
     pub checks: Vec<String>,
     /// What they found, check by check; empty is a clean bill.
     pub problems: Vec<Problem>,

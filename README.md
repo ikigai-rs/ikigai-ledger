@@ -928,14 +928,20 @@ asked a question on acme#12 (urn:iki:ledger:acme:comment:01m4…) awaiting-perso
   line), `"awaiting": "person"` in JSON; the question's stamp is followed by `question from
   worker-1 at epoch 1, waiting for an answer` (or `withdrawn, no longer waiting for an answer`),
   and in JSON it has `"kind": "question"`, `"epoch"`, `"holder"` and `"state"` (`waiting`,
-  `answered` or `withdrawn`).
+  `answered`, `withdrawn` or `ended`). `ended` is a wait that stopped with no answer and nothing
+  on the ledger to say why, which is what a host at 0.28.1 or older leaves when a dispatcher's
+  comment clears it (ledger #5263).
 - **What ends it.** An answer (below), a hand-back, a release, a takeover, a close and a reopen.
   A comment, even a dispatcher's, leaves it waiting, and its answer says so (`; the question is
   still waiting …` in text, `"question"` in JSON); it still clears a hand-back.
-- ⚠ **What this version does not do yet.** `next` reports the item as `handed back, awaiting the
-  dispatcher` (`why: "awaiting-dispatcher"`), and once the lease runs out the doctor's
-  `lease-expired` advises a takeover or a release, either of which ends the question. **No worker
-  should ask yet**: the release follows the step that changes `next`.
+- **Listed, never called stalled** (since 0.28.2, ledger #5263). `items awaiting=person` lists the
+  items whose holder asked, and `items awaiting=dispatcher` the ones handed back; any other value
+  is refused. `next` leaves a question's item out as `waiting on a person to answer a question
+  from worker-1` (`why: "awaiting-person"`, with `holder`). While the question waits, the item is
+  in neither `stalled` nor the doctor's `lease-expired`, whatever its lease says; the doctor's
+  `question-stale` reports a question that has waited longer than `question-age`. ⚠ Once the last
+  question is answered the item is a claimed item like any other, so a lease that ran out during
+  the wait shows it as stalled until its holder renews.
 
 ### Answering a question
 
@@ -956,7 +962,7 @@ note to worker-1 at epoch 1, sent under the dispatcher grant on acme#12 (urn:iki
 - **The first answer wins.** The update holds only while the question waits and no note answers
   it, so of two answers racing to one question exactly one is written. A second answer is a
   `Conflict` naming who answered and when, and saying to send a note without `answers=` to add
-  to it. A withdrawn question is a `Conflict`; a comment that is not a question, or another
+  to it. A withdrawn or ended question is a `Conflict`; a comment that is not a question, or another
   item's question, is refused (`InvalidArgument`). Nothing is written when refused.
 - **On every face.** The question's line becomes `question from worker-1 at epoch 1, answered by
   <principal> at <time> under the dispatcher grant` (or `the write grant`); the note has the line
@@ -1287,7 +1293,11 @@ a `closed:` line after `updated:`, marked `(claimed)` when it was imported.
 `state` is the item's lifecycle state: `filed` when it holds none, and `null` only when an
 out-of-band write left it holding several (see "Lifecycle state"). `awaiting` is `dispatcher`
 while the item is handed back (see "Handing back"), `person` while its holder's question waits
-(since 0.28.2, see "Asking a person"), and `null` otherwise; and a claim also carries `kind`, `expires`,
+(since 0.28.2, see "Asking a person"), and `null` otherwise. `awaiting_at` is when that wait began
+(the stored `ledger:awaitingAt`), and is absent when the item waits for nobody or no time was
+stored. `blocking` is how many open items of this ledger the item blocks, a claimed one included,
+and is absent when there are none. Both are on `item:{id}` and on every row of `items` and `next`
+(since 0.28.2, ledger #5263). A claim also carries `kind`, `expires`,
 `lease` and, since 0.8.0, `principal`: the principal it was taken as, or `null`.
 
 `defects` is empty for every item written through a ledger Sink. When an out-of-band write
@@ -1302,7 +1312,7 @@ first".
 | `item:{id}` | `{schema, ledger, item}`, plus `conditions` if declared. An unmet ready condition has `waiting_on` in words. |
 | `items` | `{schema, ledger, count, total, offset, items: [item…], unreadable: [{iri, defects}]}` — `count` is the PAGE (`items`' length), `total` how many items the filter admits, `offset` how many the page skipped; `count < total` says the page is not the set. `unreadable` is the plain face's ⚠ footer, as data: the items NOT in `items`. An item listed with a stand-in timestamp carries its own `defects` instead |
 | `count` | `{schema, ledger, total}` — `items`' `total` for the same filter, without the page and without the corpus check behind `unreadable` |
-| `next` | `{schema, ledger, policy, weighs, generated_at, ready, ranking: [{rank, score, because, item}], excluded: [{why, reason, holder, expires, blocked_by, item}]}` — `why` is `claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, `offered` or `ready-condition`. For `ready-condition`, `missing` carries the first row as `{requirement, label, party, why, kind}`. |
+| `next` | `{schema, ledger, policy, weighs, generated_at, ready, ranking: [{rank, score, because, item}], excluded: [{why, reason, holder, expires, blocked_by, item}]}` — `why` is `claimed`, `lease-expired`, `awaiting-dispatcher`, `awaiting-person`, `deferred`, `blocked`, `offered` or `ready-condition`. For `ready-condition`, `missing` carries the first row as `{requirement, label, party, why, kind}`. |
 | `doctor` | `{schema, ledger, lifecycle, checked_at, checks, problems: [{check, item: {number, display, iri}, detail, remedy, holder, states, expires}]}` |
 | `append`, `comment`, `close`, `link` | `{schema, ledger, outcome, item: {number, display, iri}, …}` — `outcome` is `filed`, `existing`, `commented`, `closed`, `linked` or `unlinked`, and only that outcome's own fields follow: `status` and `key` (append), `comment` (comment, and close with a note), `handback` (`set` or `cleared`, a comment that changed a hand-back), `reason` (close), `type` and `target` (link) |
 
@@ -1789,7 +1799,8 @@ Two things that were designed in rather than discovered later:
 
 The optional `excluded=all|count|none` controls exclusions on both `next` resources.
 `all` is the default and retains the existing answer. `count` groups exclusions by
-`claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, `ready-condition`, or `offered`;
+`claimed`, `lease-expired`, `awaiting-dispatcher`, `awaiting-person`, `deferred`, `blocked`,
+`ready-condition`, or `offered`;
 only reasons with a nonzero count appear. Plain text gives a labeled count per reason.
 JSON replaces `excluded` with an `excluded_counts` object. In Turtle, each
 `ledger:exclusionCount` links the selection to a `ledger:ExclusionCount` node named
@@ -2856,20 +2867,22 @@ doctor: default (lifecycle kata-flight): 2 problem(s)
                  remedy: take it over (`sink urn:iki:ledger:claim item=7 takeover=true from=kata-ship/9fff`), …
 ```
 
-Seven checks, each a **stored SPARQL query** (`src/doctor/*.rq`) over the ledger's graph, with the
+Eight checks, each a **stored SPARQL query** (`src/doctor/*.rq`) over the ledger's graph, with the
 ledger's lifecycle filled in as terms:
 
 | check | what it finds |
 | --- | --- |
 | `orphaned` | a machine's or an agent's claim (or one with no recorded kind) on an item whose state is not in flight; the detail names the kind |
 | `abandoned` | an item in an in-flight state that nobody holds and that is not awaiting its dispatcher (a hand-back is waiting, not abandoned) |
-| `lease-expired` | a claim whose lease ran out, judged on the kernel's clock |
+| `lease-expired` | a claim whose lease ran out, judged on the kernel's clock; not while its holder's question waits for a person (since 0.28.2) |
 | `unknown-state` | a `ledger:state` the ledger's lifecycle does not declare (a hand edit, an import, a ledger whose lifecycle changed) |
 | `two-states` | an item holding more than one state, which only a raw store write can produce |
 | `awaiting-closed` | a closed item still marked `ledger:awaiting` (since 0.8.0): a close clears a hand-back, so only a raw store write leaves one |
 | `awaiting-stale` | an open hand-back waiting strictly longer than `awaiting-age` (default `24h`, since 0.13.1); names its wait and asks the dispatcher to check the evidence, then close or reject |
+| `question-stale` | a question waiting for an answer strictly longer than `question-age` (default `24h`, since 0.28.2), by the question's own age; names the note that answers it |
 
-`source urn:iki:ledger:doctor awaiting-age=3d` changes the wait threshold. It accepts
+`source urn:iki:ledger:doctor awaiting-age=3d` changes the hand-back threshold, and
+`question-age=` the one for questions. Each accepts
 positive durations (`30m`, `24h`, `3d`, `PT24H`) up to 366 days, like `lease=`. The age
 comes from `ledger:awaitingAt`, written with the hand-back; ordinary worker comments,
 claim releases and other item edits do not reset it. A new hand-back does. A keyed replay
