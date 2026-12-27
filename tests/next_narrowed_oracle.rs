@@ -104,7 +104,11 @@ fn steady(text: &str) -> String {
     static DIGEST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#","digest":"sha256:[0-9a-f]{64}""#).unwrap()
     });
-    let mut text = DIGEST.replace_all(text, "").into_owned();
+    // `closed_at` likewise (ledger #5285), pinned in closed_at.rs: `next` lists open items, so
+    // it is always null here, and any other value still fails the comparison.
+    let mut text = DIGEST
+        .replace_all(text, "")
+        .replace(r#","closed_at":null"#, "");
     for marker in [":item:", ":condition:ready:"] {
         let mut out = String::new();
         let mut rest = text.as_str();
