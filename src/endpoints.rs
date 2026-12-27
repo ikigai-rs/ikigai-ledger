@@ -1662,6 +1662,7 @@ fn handback_update(
     comment: &str,
     handback: Handback,
     guard: &str,
+    lists: Option<&model::WaitLists>,
     now: u64,
 ) -> String {
     // Keep the latest decision even after clearing: legacy evidence before an answer
@@ -1681,10 +1682,20 @@ fn handback_update(
     // ★ A question really waiting on a person is not the dispatcher's to clear with a remark
     // (ledger #5261). A wait with no such question (one an older host left after a release or
     // a takeover) is cleared as before.
-    let not_a_question = client.in_graph(&format!(
-        "FILTER NOT EXISTS {{ {} }}",
-        model::question_waiting("?waitingQuestion", &format!("<{item}>"))
-    ));
+    // ★ Listed (ledger #5262): the item's questions and hand-backs read before the write, in a
+    // `VALUES` beside each pattern, so the copy is the item's own, and the write holds only while
+    // the lists are whole ([`model::WaitLists`]).
+    let not_a_question = match lists {
+        Some(lists) => client.in_graph(&format!(
+            "FILTER NOT EXISTS {{ {} }} {}",
+            model::question_waiting_in("?waitingQuestion", &format!("<{item}>"), lists),
+            lists.unchanged()
+        )),
+        None => client.in_graph(&format!(
+            "FILTER NOT EXISTS {{ {} }}",
+            model::question_waiting("?waitingQuestion", &format!("<{item}>"))
+        )),
+    };
     match handback {
         Handback::Unchanged => String::new(),
         Handback::Ask { .. } => format!(
@@ -1736,9 +1747,10 @@ fn answered_update(
     item: &str,
     comment: &str,
     question: Option<&str>,
+    lists: Option<&model::WaitLists>,
     now: u64,
 ) -> String {
-    let Some(question) = question else {
+    let (Some(question), Some(lists)) = (question, lists) else {
         return String::new();
     };
     format!(
@@ -1753,8 +1765,9 @@ fn answered_update(
         client.in_graph(&format!(
             "<{comment}> <{answers}> <{question}> ; <{on}> <{item}> . \
              <{item}> <{awaiting}> <{person}> . OPTIONAL {{ <{item}> <{at}> ?at }} \
-             FILTER NOT EXISTS {{ {} }}",
-            model::question_waiting("?stillWaiting", &format!("<{item}>")),
+             FILTER NOT EXISTS {{ {} }} {}",
+            model::question_waiting_in("?stillWaiting", &format!("<{item}>"), lists),
+            lists.unchanged(),
             answers = v::ANSWERS,
             on = v::ON_ITEM,
             awaiting = v::AWAITING,
@@ -1828,6 +1841,13 @@ async fn write_keyed_comment(
         Some(iri) => iri.to_string(),
         None => client.ledger().comment(&mint_id(now)?),
     };
+    // ★ What a clear or an answer tests a waiting question against, listed (ledger #5262).
+    let lists = if handback == Handback::Clear || extra.answers.is_some() {
+        Some(model::WaitLists::read(client, item).await?)
+    } else {
+        None
+    };
+    let lists = lists.as_ref();
     let mut triples = comment_triples(&comment, item, text, who, now);
     // ★ A request token's record rides in the comment's own triples (ledger #4059), so every
     // guard that keeps the comment out keeps the record out too, and neither lands alone.
@@ -1888,7 +1908,7 @@ async fn write_keyed_comment(
             &batch(&[
                 insert_on_live(client, &[item], &triples),
                 touch_dated(client, item, now, who.created, ""),
-                handback_update(client, item, &comment, handback, "", now),
+                handback_update(client, item, &comment, handback, "", lists, now),
                 revise(client, item, &comment),
             ]),
         )
@@ -1938,11 +1958,13 @@ async fn write_keyed_comment(
     let open = match extra.answers {
         Some(question) => {
             triples.push_str(&format!("\n<{comment}> <{}> <{question}> .", v::ANSWERS));
+            let lists = lists.expect("read for an answer");
             format!(
                 "{open} {}",
-                client.in_graph(&model::question_waiting(
-                    &format!("<{question}>"),
-                    &format!("<{item}>")
+                client.in_graph(&format!(
+                    "{} {}",
+                    model::question_waiting_in(&format!("<{question}>"), &format!("<{item}>"), lists),
+                    lists.unchanged()
                 ))
             )
         }
@@ -2013,12 +2035,12 @@ async fn write_keyed_comment(
                     stamp.filter
                 )),
             ),
-            handback_update(client, item, &comment, handback, &free, now),
+            handback_update(client, item, &comment, handback, &free, lists, now),
             format!(
                 "INSERT {{ {} }} WHERE {{ {free} {holder} {note_where} }}",
                 client.in_graph(&triples)
             ),
-            answered_update(client, item, &comment, extra.answers, now),
+            answered_update(client, item, &comment, extra.answers, lists, now),
             revise(client, item, &comment),
         ]))
         .await?;

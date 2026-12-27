@@ -163,6 +163,7 @@ impl NoteEndpoint {
         }
         if let Some(key) = &key {
             if let Some(found) = model::find_comment_by_key(client, key).await? {
+                key_answers(&found, key, answers.as_deref())?;
                 return existing_comment(client, want, &found, key).await;
             }
         }
@@ -232,6 +233,7 @@ impl NoteEndpoint {
         if !comment_written(client, &comment).await? {
             if let Some(key) = &key {
                 if let Some(found) = model::find_comment_by_key(client, key).await? {
+                    key_answers(&found, key, answers.as_deref())?;
                     return existing_comment(client, want, &found, key).await;
                 }
             }
@@ -310,7 +312,10 @@ impl NoteEndpoint {
                             "Your own name for this note, as `comment key=`: if a comment \
                                  already carries it, NOTHING is written and the answer names \
                                  that comment, marked `existing`, so a dispatcher resending \
-                                 after a dropped connection records the note once.",
+                                 after a dropped connection records the note once. With \
+                                 `answers=`, the comment under the key must be the answer to \
+                                 that question: any other is a Conflict naming it, and nothing \
+                                 is written; send the answer under another key.",
                         )
                         .class(v::ext::XSD_STRING)
                         .optional(),
@@ -320,6 +325,24 @@ impl NoteEndpoint {
                 .output(JSON),
                 CAP_ANY,
             ))
+    }
+}
+
+/// ★ A taken `key=` names the comment already under it (ledger #5262), but with `answers=` only
+/// when that comment is the answer to the same question: else `existing` would read as an
+/// answer recorded while the question still waits (a note an older host wrote without
+/// `answers=`, then sent again after the upgrade, is the usual way).
+fn key_answers(found: &model::Comment, key: &str, answers: Option<&str>) -> Result<()> {
+    match answers {
+        Some(question) if found.answers.as_deref() != Some(question) => {
+            Err(Error::Conflict(format!(
+                "the key {key:?} is already taken by the comment {}, which does not answer the \
+                 question {question}, so nothing was written and the question was not \
+                 answered; send the answer under another key",
+                found.iri
+            )))
+        }
+        _ => Ok(()),
     }
 }
 

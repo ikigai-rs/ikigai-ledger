@@ -990,6 +990,123 @@ pub(crate) fn question_waiting(question: &str, item: &str) -> String {
     )
 }
 
+/// An item's questions and hand-backs, and its `awaitingAt` stamp, read before a write that
+/// tests whether a question waits (ledger #5262).
+///
+/// # ★ Why they are read first and listed
+///
+/// The store's narrow write door copies the quads each triple pattern can match by its own
+/// constants (`ikigai_store::confine`) and refuses past the host's bound (250,000 quads by
+/// default). [`question_waiting`] with a variable question, or its hand-back clause, has
+/// patterns like `?question ledger:itemRevision ?r` whose only constant is a predicate every
+/// item and comment carries, so each copied the ledger's whole revision history. A write lists
+/// the item's questions and hand-backs here, in a `VALUES` block in the same group as each such
+/// pattern ([`question_waiting_in`]), and the copy is the item's own (see
+/// `src/endpoints/counts.rs`, which explains the rule for status events).
+///
+/// # ★ And the write holds only while the lists are whole
+///
+/// A question or a hand-back written after this read would be missing from the lists. Each
+/// writes the item's `awaitingAt` (an ask sets `awaiting person`, a hand-back `awaiting
+/// dispatcher`, a clear ends either), so [`WaitLists::unchanged`] is the guard: the stamp is
+/// still the one read. It is anchored on the item, so it copies one quad.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WaitLists {
+    item: String,
+    questions: Vec<String>,
+    handbacks: Vec<String>,
+    awaiting_at: Option<String>,
+}
+
+impl WaitLists {
+    /// Read `item`'s lists.
+    pub(crate) async fn read(client: &StoreClient<'_, '_>, item: &str) -> Result<WaitLists> {
+        let query = format!(
+            "SELECT ?kind ?c ?at WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "{{ ?c <{on}> <{item}> ; <{q}> true . BIND(\"q\" AS ?kind) }} UNION \
+                 {{ ?c <{on}> <{item}> ; <{back}> true . BIND(\"h\" AS ?kind) }} UNION \
+                 {{ <{item}> <{at}> ?at . BIND(\"a\" AS ?kind) }}",
+                on = v::ON_ITEM,
+                q = v::QUESTION,
+                back = v::HAND_BACK,
+                at = v::AWAITING_AT,
+            ))
+        );
+        let mut lists = WaitLists {
+            item: item.to_string(),
+            ..WaitLists::default()
+        };
+        for row in client.select(&query).await? {
+            let value = |name: &str| row.get(name).map(|b| b.value.clone());
+            match row.get("kind").map(|b| b.value.as_str()) {
+                Some("q") => lists.questions.extend(value("c")),
+                Some("h") => lists.handbacks.extend(value("c")),
+                Some("a") => lists.awaiting_at = value("at"),
+                _ => {}
+            }
+        }
+        lists.questions.sort();
+        lists.questions.dedup();
+        lists.handbacks.sort();
+        lists.handbacks.dedup();
+        Ok(lists)
+    }
+
+    /// The guard every operation that uses these lists carries: the item's `awaitingAt` is
+    /// still the one read, so no question or hand-back was written since.
+    pub(crate) fn unchanged(&self) -> String {
+        match &self.awaiting_at {
+            Some(at) => format!(
+                "<{item}> <{p}> ?listedAt . FILTER(STR(?listedAt) = {})",
+                literal(at),
+                item = self.item,
+                p = v::AWAITING_AT
+            ),
+            None => format!(
+                "FILTER NOT EXISTS {{ <{item}> <{p}> ?listedAt }}",
+                item = self.item,
+                p = v::AWAITING_AT
+            ),
+        }
+    }
+
+    fn values(var: &str, iris: &[String]) -> String {
+        let iris: Vec<String> = iris.iter().map(|iri| format!("<{iri}>")).collect();
+        format!("VALUES {var} {{ {} }}", iris.join(" "))
+    }
+}
+
+/// [`question_waiting`] for a write (ledger #5262): every pattern with a variable subject is
+/// narrowed by a `VALUES` block in its own group listing what `lists` read, so the store copies
+/// the item's own questions and hand-backs and nothing else. Carry [`WaitLists::unchanged`]
+/// beside it.
+pub(crate) fn question_waiting_in(question: &str, item: &str, lists: &WaitLists) -> String {
+    let listed = if question.starts_with('?') {
+        WaitLists::values(question, &lists.questions)
+    } else {
+        String::new()
+    };
+    format!(
+        "{listed} {question} <{q}> true ; <{on}> {item} ; <{qepoch}> ?qwEpoch ; <{rev}> ?qwRevision . \
+         {item} <{awaiting}> <{person}> ; <{claim_epoch}> ?qwEpoch ; <{by}> ?qwHolder . \
+         FILTER NOT EXISTS {{ {backs} ?qwBack <{back}> true ; <{on}> {item} ; <{rev}> ?qwBackRevision . \
+         FILTER(?qwBackRevision > ?qwRevision) }} \
+         FILTER NOT EXISTS {{ {listed} ?qwAnswer <{answers}> {question} }}",
+        backs = WaitLists::values("?qwBack", &lists.handbacks),
+        answers = v::ANSWERS,
+        q = v::QUESTION,
+        on = v::ON_ITEM,
+        qepoch = v::QUESTION_EPOCH,
+        rev = v::ITEM_REVISION,
+        awaiting = v::AWAITING,
+        person = v::iri::AWAITING_PERSON,
+        claim_epoch = v::CLAIM_EPOCH,
+        by = v::CLAIMED_BY,
+        back = v::HAND_BACK,
+    )
+}
+
 /// The question facts in a row [`question_optional`] read, when the comment is a question.
 pub(crate) fn question_of(row: &sparql::Row) -> Option<Question> {
     let answer = row.get("answerNote").map(|note| Answer {
