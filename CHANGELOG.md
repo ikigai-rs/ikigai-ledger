@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.28.2)
+## 0.28.3
 
 ### Added
 
@@ -21,6 +21,18 @@
   `lease-expired` and `stalled` during the grace, and a lapse its sweep records stays recorded.
   Replaces the test `an_answered_item_with_a_past_lease_is_stalled_as_any_claim_is` with
   `tests/question.rs::grace::an_answered_item_has_one_claim_period_to_resume`.
+
+### Upgrade
+
+- Nothing stored changes, so a host moves to this version and back with no migration. Redeploy
+  the vocabulary at `/ns/ledger`: only its version changes.
+- **Upgrade every host that serves the ledger before any worker asks**, as for 0.28.2. A host
+  without this version calls an answered item stalled as soon as its lease has run out.
+
+## 0.28.2
+
+### Added
+
 - What waits for a person is listed, and no longer called stalled (ledger #5263, step 3 of
   `docs/design/question.md`). `items awaiting=person|dispatcher` lists the items waiting on a
   question or a hand-back; any other value is refused in one sentence naming the two it takes.
@@ -38,8 +50,8 @@
   `Excluded::AwaitingPerson` are new variants. **Upgrade every host that serves the ledger
   before any worker asks**: a host at 0.28.1 or older shows a question as a raw IRI, reports
   its item in `next` as handed back, and clears the question on any dispatcher comment.
-  Once the answer clears the wait, the holder has one claim period to resume (ledger #5301,
-  above).
+  Unchanged on purpose: once the answer clears the wait, the item is any claimed item, so a
+  lease long past shows it in `stalled` and `lease-expired` until its holder renews.
 
 - An agent can ask a person a question and keep its claim (ledger #5261, step 1 of
   `docs/design/question.md`). `comment asks=true epoch=<n>` writes the question comment
