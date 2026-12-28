@@ -940,7 +940,7 @@ asked a question on acme#12 (urn:iki:ledger:acme:comment:01m4…) awaiting-perso
   from worker-1` (`why: "awaiting-person"`, with `holder`). While the question waits, the item is
   in neither `stalled` nor the doctor's `lease-expired`, whatever its lease says; the doctor's
   `question-stale` reports a question that has waited longer than `question-age`.
-- **One claim period to resume after the answer** (since 0.28.2, ledger #5301). Once the answer
+- **One claim period to resume after the answer** (since 0.28.3, ledger #5301). Once the answer
   to the last waiting question clears the wait, the holder has the claim's own lease length
   (`ledger:lease`), counted from that answer's time, to resume. Until then the item is not
   stalled: `next` leaves it out as `claimed` with its holder, and it is in neither `stalled`

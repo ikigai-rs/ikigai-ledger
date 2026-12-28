@@ -300,7 +300,7 @@ pub struct ReadySet {
     pub leverage: BTreeMap<String, (usize, usize)>,
     /// For each claimed item whose lease has run out but which is inside the grace after an
     /// answer (ledger #5301), when that grace ends: it is excluded as
-    /// [`Excluded::Claimed`] until then. Added after 0.28.1.
+    /// [`Excluded::Claimed`] until then. Added in 0.28.3.
     pub grace: BTreeMap<String, u64>,
 }
 
