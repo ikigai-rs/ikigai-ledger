@@ -591,11 +591,22 @@ takes `policy=`.
 
 An item is `urn:iki:ledger:{ledger}:item:{id}`, where `{id}` is 10 characters of Crockford
 base32 over the millisecond clock — so ids sort in filing order — plus 13 more that make it
-unique by construction: a process-wide sequence every mint increments, offset by a
-per-process random nonce. The clock half makes a raw IRI listing readable; the sequence
-means two ids minted by one process can never collide, and the nonce keeps two processes
-(two ledgers merged later, a restart under a fixed clock) apart with 64 bits of chance.
-Comments are minted the same way. The nonce comes from the operating system through `std`
+unique by construction: a sequence for each ledger that every mint in that ledger
+increments, offset by a random nonce the process draws for that ledger on its first mint
+there. The clock half makes a raw IRI listing readable; the sequence means two ids minted
+by one ledger of one process can never collide, and the nonce keeps two counters (two
+ledgers of one process or of two processes merged later, a restart under a fixed clock)
+apart with 64 bits of chance. Comments are minted the same way.
+
+**What an id reveals.** The millisecond it was minted, to anyone who reads it. And, to
+anyone who sees two ids of the same ledger, how many ids that ledger minted between them on
+one process (items, comments and events alike). It says nothing of any other ledger: until
+ledger #5399 one counter served every ledger of the process, so on a host two teams share
+the gap between two of your ids counted the other team's writes too. An id reveals no
+content and grants nothing — every read and write is checked against a capability, and a
+caller without the capability gets the same refusal for a guessed, a deleted and a real id.
+
+The nonce comes from the operating system through `std`
 natively and under WASI, and from `getrandom` over the JS `crypto` object in the browser
 (`wasm32-unknown-unknown`), where `std` has no entropy source: before 0.6.1 every browser
 load of the same module drew the same nonce, so two loads filing under one clock reading

@@ -647,8 +647,8 @@ impl StateEndpoint {
         }
 
         if outcome == "transitioned" {
-            let receipt = mint_id(now)?;
-            let node = event_iri(&item.iri, "edit", now)?;
+            let receipt = mint_id(client.ledger(), now)?;
+            let node = event_iri(client.ledger(), &item.iri, "edit", now)?;
             let mut event = edit_event_triples(&node, &item.iri, "state", &who, now);
             event.push_str(&format!(
                 "\n<{node}> <{}> ?left ; <{}> <{}> ; <{}> {} .",
