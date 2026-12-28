@@ -1043,6 +1043,78 @@ pub(crate) fn question_ended_unexplained(question: &str, item: &str) -> String {
     )
 }
 
+/// ★ THE RULE for the grace after an answer (ledger #5301): the pattern binding `ends` (a
+/// SPARQL variable) to when one answer's grace on `item` ends. The holder of a claim whose
+/// question was answered has one full claim period to resume, counted from the answer: the
+/// answer's own time (`dcterms:created` of the note that `ledger:answers` the question) plus
+/// the claim's lease length (`ledger:lease`). Only a question of `item` asked at the claim's
+/// CURRENT epoch counts, so a takeover's new claim gets no grace from the old one's answer;
+/// a claim with no lease has no grace (it never runs out); a question withdrawn, or whose
+/// wait ended with no answer, has no answer and so gives none. Never `ledger:awaitingAt`,
+/// which other comments also write. With several answers, the item's grace is the latest.
+///
+/// A claim counts as run out at the later of `ledger:leaseExpires` and its grace, so a lease
+/// that ends after the grace is not shortened. Nothing is stored: `next` ([`grace_ends`]),
+/// the stalled view and the lapse sweep (`src/endpoints/lapse.rs`) and the doctor
+/// (`src/doctor/lease_expired.rq`, `next_expiry.rq`, through `$IN_GRACE` and
+/// `$GRACE_ENDS`) all read it from here.
+///
+/// `item` is a variable or `<iri>`, patterns anchored on it first.
+pub(crate) fn answer_grace(item: &str, ends: &str) -> String {
+    format!(
+        "?graceQuestion <{on}> {item} ; <{q}> true ; <{qepoch}> ?graceEpoch . \
+         {item} <{claim_epoch}> ?graceEpoch ; <{by}> ?graceHolder ; <{lease}> ?graceLease . \
+         ?graceAnswer <{answers}> ?graceQuestion ; <{created}> ?graceAnswered . \
+         BIND(?graceAnswered + ?graceLease AS {ends})",
+        on = v::ON_ITEM,
+        q = v::QUESTION,
+        qepoch = v::QUESTION_EPOCH,
+        claim_epoch = v::CLAIM_EPOCH,
+        by = v::CLAIMED_BY,
+        lease = v::LEASE,
+        answers = v::ANSWERS,
+        created = v::ext::CREATED,
+    )
+}
+
+/// The pattern that holds while `item` is inside the grace after an answer at `now` (a SPARQL
+/// term): [`answer_grace`] ends after it. Used as `MINUS { … }` beside a lease that ran out,
+/// with `item` a variable both sides bind, it is the rule "run out at the later of the lease and the grace".
+pub(crate) fn in_answer_grace(item: &str, now: &str) -> String {
+    format!(
+        "{} FILTER(?graceEnds > {now})",
+        answer_grace(item, "?graceEnds")
+    )
+}
+
+/// For each of `iris`, when its latest answer's grace ends ([`answer_grace`]): what `next`
+/// reads for the claims whose lease has run out. An item with no grace is absent.
+pub(crate) async fn grace_ends<S: AsRef<str>>(
+    client: &StoreClient<'_, '_>,
+    iris: impl IntoIterator<Item = S>,
+) -> Result<BTreeMap<String, u64>> {
+    let mut ends: BTreeMap<String, u64> = BTreeMap::new();
+    for list in values_lists(iris)? {
+        let query = format!(
+            "SELECT ?item ?ends WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "VALUES ?item {{ {list} }}\n{}",
+                answer_grace("?item", "?ends")
+            ))
+        );
+        for row in client.select(&query).await? {
+            if let (Some(item), Some(end)) = (
+                row.get("item"),
+                row.get("ends").and_then(|b| millis(&b.value)),
+            ) {
+                let entry = ends.entry(item.value.clone()).or_insert(end);
+                *entry = (*entry).max(end);
+            }
+        }
+    }
+    Ok(ends)
+}
+
 /// An item's questions and hand-backs, and its `awaitingAt` stamp, read before a write that
 /// tests whether a question waits (ledger #5262).
 ///

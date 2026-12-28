@@ -4,6 +4,23 @@
 
 ### Added
 
+- One claim period to resume after an answer, before an item counts as stalled (ledger #5301,
+  decided by Brian on 2026-12-27). Once the answer to the last waiting question clears the
+  wait, the holder has the claim's own lease length (`ledger:lease`), counted from the answer's
+  time, to resume: until then `next` excludes the item as `claimed` with its holder, the
+  `stalled` view and the doctor's `lease-expired` leave it out, and the `lapse` sweep records no
+  lapse and adds no label. The claim runs out at the later of that and `ledger:leaseExpires`.
+  Only an answer to a question asked at the claim's current epoch counts, the latest if several;
+  an ordinary comment, a withdrawn question, a wait that ended with no answer and a takeover's
+  new claim give none, and a claim with no lease never runs out, as before. One rule,
+  `model::answer_grace`, read by all four. A cached `next`, `stalled` or doctor answer expires
+  when the grace ends. Nothing stored changes: no lease is written or extended, the item's JSON
+  shows the lease's own end, and renew, takeover, release and claim accept and refuse as
+  before. `ReadySet` gains a public field, `grace`. The doctor's stored queries take two more
+  placeholders, `$IN_GRACE` and `$GRACE_ENDS`. **An older host** shows the item as
+  `lease-expired` and `stalled` during the grace, and a lapse its sweep records stays recorded.
+  Replaces the test `an_answered_item_with_a_past_lease_is_stalled_as_any_claim_is` with
+  `tests/question.rs::grace::an_answered_item_has_one_claim_period_to_resume`.
 - What waits for a person is listed, and no longer called stalled (ledger #5263, step 3 of
   `docs/design/question.md`). `items awaiting=person|dispatcher` lists the items waiting on a
   question or a hand-back; any other value is refused in one sentence naming the two it takes.
@@ -21,8 +38,8 @@
   `Excluded::AwaitingPerson` are new variants. **Upgrade every host that serves the ledger
   before any worker asks**: a host at 0.28.1 or older shows a question as a raw IRI, reports
   its item in `next` as handed back, and clears the question on any dispatcher comment.
-  Unchanged on purpose: once the answer clears the wait, the item is any claimed item, so a
-  lease long past shows it in `stalled` and `lease-expired` until its holder renews.
+  Once the answer clears the wait, the holder has one claim period to resume (ledger #5301,
+  above).
 
 - An agent can ask a person a question and keep its claim (ledger #5261, step 1 of
   `docs/design/question.md`). `comment asks=true epoch=<n>` writes the question comment

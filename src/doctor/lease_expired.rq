@@ -2,6 +2,10 @@
 # Still a claim: an expired lease is never silently free.
 # Not an item awaiting a person (ledger #5263): its holder asked a question, ended its run
 # and renews on resume, so its lease is left to run out; question-stale reports it instead.
+# Not inside the grace after an answer (ledger #5301): a claim runs out at the later of its
+# lease and the answer's time plus the lease length. $IN_GRACE is model::in_answer_grace over
+# ?item, the rule `next`, the stalled view and the lapse sweep read too. MINUS, never FILTER
+# NOT EXISTS: that would search every question of the ledger once for each run-out claim.
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
 SELECT ?item ?number ?holder ?expires WHERE {
   GRAPH $GRAPH {
@@ -9,5 +13,6 @@ SELECT ?item ?number ?holder ?expires WHERE {
           ledger:claimedBy ?holder ; ledger:leaseExpires ?expires .
     FILTER(?expires <= $NOW)
     FILTER NOT EXISTS { ?item ledger:awaiting <urn:iki:ledger:awaiting:person> }
+    MINUS { $IN_GRACE }
   }
 } ORDER BY ?number

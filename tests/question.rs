@@ -2164,20 +2164,381 @@ fn an_unknown_awaiting_value_is_refused() {
     }
 }
 
-/// ★ Not changed here (found while reviewing step 2): once the answer clears the wait, the
-/// item is any claimed item again, so a lease long past makes it stalled and lease-expired the
-/// moment it is answered, before its holder can resume and renew.
-#[test]
-fn an_answered_item_with_a_past_lease_is_stalled_as_any_claim_is() {
-    let kernel = claimed();
-    ask(&kernel, &worker(A), "1", "Which?").unwrap();
-    let_the_lease_expire(&kernel);
-    let question = question_iris(&kernel).remove(0);
-    answer(&kernel, &dispatcher(), "1", &question, "This one.").unwrap();
-    assert_eq!(excluded_one(&kernel)["why"], "lease-expired");
-    let stalled = json_of(&kernel, &at("stalled"), &[]);
-    assert_eq!(stalled["stalled"].as_array().unwrap().len(), 1, "{stalled}");
-    assert!(doctor_checks(&kernel, &[]).contains(&"lease-expired".to_string()));
+// ------------------- step 4 (ledger #5301): one claim period to resume after an answer
+
+/// ★ The grace after an answer (ledger #5301), each test on a clock the test moves. The
+/// holder whose last waiting question is answered has one full claim period to resume, the
+/// claim's own lease length counted from the answer: until then `next` says `claimed`, the
+/// stalled view and the doctor's `lease-expired` leave it out and the sweep records nothing.
+///
+/// Replaces `an_answered_item_with_a_past_lease_is_stalled_as_any_claim_is`, which pinned the
+/// opposite: stalled the moment it was answered, before its holder could resume.
+mod grace {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ikigai_core::{Clock, Iri, Time};
+    use ikigai_ledger::SpaceConfig;
+
+    use super::*;
+
+    /// 2026-09-15T00:00:00Z.
+    const T0: u64 = 1_789_430_400_000;
+    const SECOND: u64 = 1_000;
+    const MINUTE: u64 = 60 * SECOND;
+    const HOUR: u64 = 60 * MINUTE;
+    const ROUTE: &str = "needs-person";
+
+    #[derive(Clone)]
+    struct HandClock(Arc<AtomicU64>);
+
+    impl HandClock {
+        fn advance(&self, ms: u64) {
+            self.0.fetch_add(ms, Ordering::SeqCst);
+        }
+    }
+
+    impl Clock for HandClock {
+        fn now(&self) -> Time {
+            Time::from_millis(self.0.load(Ordering::SeqCst))
+        }
+    }
+
+    /// A ledger with one item, claimed by worker-1 (as A) at epoch 1 with `lease` (none when
+    /// `None`) at T0, on a host that labels a recorded lapse [`ROUTE`].
+    fn claimed_on_hand(lease: Option<&str>) -> (Kernel, HandClock) {
+        let clock = HandClock(Arc::new(AtomicU64::new(T0)));
+        let space = Fallback::new(vec![
+            Arc::new(ikigai_store::space(
+                DurableStore::in_memory().expect("an in-memory store"),
+            )) as Arc<dyn Space>,
+            Arc::new(ikigai_ledger::space_with(
+                SpaceConfig::default().lapse_label(LEDGER, ROUTE),
+            )) as Arc<dyn Space>,
+        ]);
+        let kernel = with_item(
+            Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+                .with_clock(Arc::new(clock.clone())),
+        );
+        let mut args = vec![("content", "worker-1")];
+        if let Some(lease) = lease {
+            args.push(("lease", lease));
+        }
+        claim(&kernel, &worker(A), &args).unwrap();
+        assert_eq!(epoch(&kernel), Some(1));
+        (kernel, clock)
+    }
+
+    /// worker-1 asks at epoch 1, the lease runs long past (two hours on a 30-minute lease),
+    /// and a dispatcher answers: the grace runs to T0 + 2h30m.
+    fn answered_long_after_the_lease() -> (Kernel, HandClock) {
+        let (kernel, clock) = claimed_on_hand(Some("30m"));
+        ask(&kernel, &worker(A), "1", "Keep the old column?").unwrap();
+        clock.advance(2 * HOUR);
+        assert_eq!(why(&kernel), "awaiting-person");
+        let question = question_iris(&kernel).remove(0);
+        answer(&kernel, &dispatcher(), "1", &question, "Drop it.").unwrap();
+        assert!(awaiting(&kernel).is_null());
+        (kernel, clock)
+    }
+
+    fn why(kernel: &Kernel) -> String {
+        excluded_one(kernel)["why"].as_str().unwrap().to_string()
+    }
+
+    fn stalled_count(kernel: &Kernel) -> usize {
+        json_of(kernel, &at("stalled"), &[])["stalled"]
+            .as_array()
+            .expect("stalled")
+            .len()
+    }
+
+    fn lease_expired(kernel: &Kernel) -> bool {
+        doctor_checks(kernel, &[]).contains(&"lease-expired".to_string())
+    }
+
+    fn sweep(kernel: &Kernel) -> String {
+        sink(kernel, &at("lapse"), &[])
+    }
+
+    /// How many lapse events the ledger holds, straight from the store.
+    fn lapse_events(kernel: &Kernel) -> usize {
+        let rows: serde_json::Value = serde_json::from_str(&select(
+            kernel,
+            &format!("SELECT ?e WHERE {{ GRAPH <{LIVE}> {{ ?e a <{NS}LapseEvent> }} }}"),
+        ))
+        .expect("SPARQL JSON");
+        rows["results"]["bindings"].as_array().unwrap().len()
+    }
+
+    fn labels(kernel: &Kernel) -> serde_json::Value {
+        item_json(kernel)["item"]["labels"].clone()
+    }
+
+    /// Not stalled by any of the four, and a sweep records nothing and labels nothing.
+    fn in_grace(kernel: &Kernel) {
+        let excluded = excluded_one(kernel);
+        assert_eq!(excluded["why"], "claimed", "{excluded}");
+        assert_eq!(excluded["holder"], "worker-1", "{excluded}");
+        // No new sentence: the one any running claim has.
+        assert_eq!(excluded["reason"], "claimed by worker-1", "{excluded}");
+        assert_eq!(stalled_count(kernel), 0);
+        assert!(!lease_expired(kernel));
+        let before = lapse_events(kernel);
+        let swept = sweep(kernel);
+        assert!(swept.contains("no lapse to record"), "{swept}");
+        assert_eq!(lapse_events(kernel), before);
+        assert!(
+            !labels(kernel).to_string().contains(ROUTE),
+            "{}",
+            labels(kernel)
+        );
+    }
+
+    /// Stalled by all four: `lease-expired`, listed, the doctor's problem, and a sweep records
+    /// one lapse.
+    fn stalled_now(kernel: &Kernel) {
+        assert_eq!(why(kernel), "lease-expired");
+        let reason = excluded_one(kernel)["reason"].as_str().unwrap().to_string();
+        assert!(reason.starts_with("lease expired: claimed by "), "{reason}");
+        assert_eq!(stalled_count(kernel), 1);
+        assert!(lease_expired(kernel));
+        let before = lapse_events(kernel);
+        let swept = sweep(kernel);
+        assert!(swept.contains("recorded 1 lapse(s)"), "{swept}");
+        assert_eq!(lapse_events(kernel), before + 1);
+    }
+
+    /// ★ The item's "done when": answered with the lease long past, it is not stalled, not
+    /// `lease-expired`, and a sweep records no lapse; one lease length after the answer it is
+    /// stalled, `lease-expired`, and a sweep records one lapse. The item's JSON shows the
+    /// lease's own end throughout: nothing stored changes.
+    #[test]
+    fn an_answered_item_has_one_claim_period_to_resume() {
+        let (kernel, clock) = answered_long_after_the_lease();
+        let expires = item_json(&kernel)["item"]["claim"]["expires"].clone();
+        assert_eq!(expires, "2026-09-15T00:30:00.000Z");
+        in_grace(&kernel);
+        clock.advance(30 * MINUTE - SECOND);
+        in_grace(&kernel);
+        clock.advance(SECOND);
+        stalled_now(&kernel);
+        assert!(labels(&kernel).to_string().contains(ROUTE));
+        // The lapse recorded is the lease's own, and a second sweep records nothing more.
+        assert!(sweep(&kernel).contains("no new lapse"));
+        assert_eq!(lapse_events(&kernel), 1);
+        assert_eq!(item_json(&kernel)["item"]["claim"]["expires"], expires);
+    }
+
+    /// The grace is the claim's lease length after the answer, counted from the answer, not
+    /// from the lease: a lease renewed to end after the grace is not shortened.
+    #[test]
+    fn a_lease_that_ends_after_the_grace_is_not_shortened() {
+        let (kernel, clock) = claimed_on_hand(Some("30m"));
+        ask(&kernel, &worker(A), "1", "Which?").unwrap();
+        clock.advance(5 * MINUTE);
+        let question = question_iris(&kernel).remove(0);
+        answer(&kernel, &dispatcher(), "1", &question, "This one.").unwrap();
+        clock.advance(5 * MINUTE);
+        // The holder resumes at T0 + 10m on a two-hour lease: the lease ends at T0 + 2h10m,
+        // after the grace (the answer at T0 + 5m plus two hours).
+        renew(&kernel, "2h").unwrap();
+        clock.advance(2 * HOUR - 4 * MINUTE); // T0 + 2h6m: past the grace, inside the lease
+        in_grace(&kernel);
+        clock.advance(4 * MINUTE); // T0 + 2h10m: the lease's end
+        stalled_now(&kernel);
+    }
+
+    fn renew(kernel: &Kernel, lease: &str) -> Result<String, Error> {
+        claim(
+            kernel,
+            &worker(A),
+            &[
+                ("content", "worker-1"),
+                ("renew", "true"),
+                ("epoch", "1"),
+                ("lease", lease),
+            ],
+        )
+    }
+
+    /// A renewal during the grace is accepted as it is today, and the claim then runs on its
+    /// new lease, or the grace if that ends later.
+    #[test]
+    fn a_renewal_during_the_grace_is_accepted_and_runs_on() {
+        let (kernel, clock) = answered_long_after_the_lease();
+        clock.advance(10 * MINUTE);
+        renew(&kernel, "30m").unwrap(); // the lease now ends at T0 + 2h40m
+        assert_eq!(
+            item_json(&kernel)["item"]["claim"]["expires"],
+            "2026-09-15T02:40:00.000Z"
+        );
+        clock.advance(25 * MINUTE); // T0 + 2h35m: past the grace, inside the new lease
+        in_grace(&kernel);
+        clock.advance(5 * MINUTE);
+        stalled_now(&kernel);
+    }
+
+    /// Two questions answered at different times: the wait ends with the last answer, and the
+    /// grace counts from it.
+    #[test]
+    fn with_two_questions_the_last_answer_counts() {
+        let (kernel, clock) = claimed_on_hand(Some("30m"));
+        ask(&kernel, &worker(A), "1", "Keep the old column?").unwrap();
+        ask(&kernel, &worker(A), "1", "And the index?").unwrap();
+        let asked = question_iris(&kernel);
+        clock.advance(2 * HOUR);
+        answer(&kernel, &dispatcher(), "1", &asked[0], "Drop it.").unwrap();
+        assert_eq!(awaiting(&kernel), "person");
+        clock.advance(20 * MINUTE);
+        answer(&kernel, &dispatcher(), "1", &asked[1], "Keep it.").unwrap();
+        assert!(awaiting(&kernel).is_null());
+        clock.advance(25 * MINUTE); // past the first answer's grace, inside the last's
+        in_grace(&kernel);
+        clock.advance(5 * MINUTE); // T0 + 2h50m: the last answer's grace ends
+        stalled_now(&kernel);
+    }
+
+    /// An ordinary comment during the grace, the holder's or a dispatcher's, does not extend
+    /// it, though a dispatcher's writes `ledger:awaitingAt`.
+    #[test]
+    fn an_ordinary_comment_does_not_extend_the_grace() {
+        let (kernel, clock) = answered_long_after_the_lease();
+        clock.advance(10 * MINUTE);
+        comment(&kernel, &worker(A), &[("content", "Thanks, resuming")]).unwrap();
+        clock.advance(10 * MINUTE);
+        comment(&kernel, &dispatcher(), &[("content", "Go ahead")]).unwrap();
+        clock.advance(9 * MINUTE);
+        in_grace(&kernel);
+        clock.advance(MINUTE); // T0 + 2h30m: the answer's grace ends, comments or not
+        stalled_now(&kernel);
+    }
+
+    /// A takeover during the grace still works (the lease has run out), and the new claim,
+    /// at a new epoch, gets no grace from the old claim's answer. A plain claim by another is
+    /// refused during the grace, as it is today.
+    #[test]
+    fn a_takeover_during_the_grace_works_and_inherits_no_grace() {
+        let (kernel, clock) = answered_long_after_the_lease();
+        clock.advance(5 * MINUTE);
+        assert!(claim(&kernel, &worker(B), &[("content", "worker-2")]).is_err());
+        claim(
+            &kernel,
+            &worker(B),
+            &[
+                ("content", "worker-2"),
+                ("takeover", "true"),
+                ("from", "worker-1"),
+                ("lease", "1m"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(epoch(&kernel), Some(2));
+        assert_eq!(holder(&kernel), "worker-2");
+        assert_eq!(why(&kernel), "claimed");
+        clock.advance(MINUTE); // the new lease ends; the old answer's grace would run 24m more
+        stalled_now(&kernel);
+    }
+
+    /// A claim with no lease never runs out, answered or not.
+    #[test]
+    fn a_claim_with_no_lease_never_runs_out() {
+        let (kernel, clock) = claimed_on_hand(None);
+        ask(&kernel, &worker(A), "1", "Which?").unwrap();
+        let question = question_iris(&kernel).remove(0);
+        answer(&kernel, &dispatcher(), "1", &question, "This one.").unwrap();
+        clock.advance(400 * 24 * HOUR);
+        in_grace(&kernel);
+    }
+
+    /// A withdrawn question has no answer and gives no grace: a hand-back the dispatcher
+    /// rejects leaves the claim on its run-out lease, stalled at once.
+    #[test]
+    fn a_withdrawn_question_gives_no_grace() {
+        let (kernel, clock) = claimed_on_hand(Some("30m"));
+        ask(&kernel, &worker(A), "1", "Which?").unwrap();
+        comment(
+            &kernel,
+            &worker(A),
+            &[("content", "Giving up"), ("handback", "true")],
+        )
+        .unwrap();
+        clock.advance(2 * HOUR);
+        comment(
+            &kernel,
+            &dispatcher(),
+            &[("content", "Not yet"), ("rejects", "true")],
+        )
+        .unwrap();
+        assert!(awaiting(&kernel).is_null());
+        assert_eq!(questions(&kernel)[0]["state"], "withdrawn");
+        stalled_now(&kernel);
+    }
+
+    /// A question whose wait ended with no answer (an older host's dispatcher comment) gives
+    /// no grace either.
+    #[test]
+    fn a_wait_that_ended_with_no_answer_gives_no_grace() {
+        let (kernel, clock) = claimed_on_hand(Some("30m"));
+        ask(&kernel, &worker(A), "1", "Which?").unwrap();
+        let item = item_iri(&kernel);
+        raw_update(
+            &kernel,
+            &format!("DELETE WHERE {{ GRAPH <{LIVE}> {{ <{item}> <{NS}awaiting> ?o }} }}"),
+        );
+        assert_eq!(questions(&kernel)[0]["state"], "ended");
+        clock.advance(2 * HOUR);
+        stalled_now(&kernel);
+    }
+
+    /// The sweep's write holds the grace it read without the grace's own pattern, whose
+    /// answers and times are not anchored on the item: under a copy bound the other items'
+    /// revisions already exceed, a sweep after an answered question still records its lapse.
+    #[test]
+    fn a_sweep_after_an_answer_costs_the_items_own_at_scale() {
+        let kernel = bounded_and_claimed(); // a one-second lease, a second per reading
+        ask(&kernel, &worker(A), "1", "Which?").unwrap();
+        let question = question_iris(&kernel).remove(0);
+        answer(&kernel, &dispatcher(), "1", &question, "This one.").unwrap();
+        let_the_lease_expire(&kernel); // and the one-second grace with it
+        let swept = sweep(&kernel);
+        assert!(swept.contains("recorded 1 lapse(s)"), "{swept}");
+        assert_eq!(lapse_events(&kernel), 1);
+    }
+
+    fn cached(kernel: &Kernel, resource: &str) -> bool {
+        let request = Request::new(Verb::Source, Iri::parse(at(resource)).unwrap());
+        kernel.is_cached(&request, &Capability::root())
+    }
+
+    /// A cached `next`, stalled view and doctor answer turns over when the grace ends, with
+    /// nothing written, as it does when a lease ends.
+    #[test]
+    fn cached_answers_turn_over_when_the_grace_ends() {
+        let (kernel, clock) = answered_long_after_the_lease();
+        let read = |kernel: &Kernel| {
+            for resource in ["next", "stalled", "doctor"] {
+                source(kernel, &at(resource), &[]);
+            }
+        };
+        read(&kernel);
+        for resource in ["next", "stalled", "doctor"] {
+            assert!(cached(&kernel, resource), "{resource} is not cached");
+        }
+        clock.advance(29 * MINUTE);
+        for resource in ["next", "stalled", "doctor"] {
+            assert!(cached(&kernel, resource), "{resource} turned over early");
+        }
+        clock.advance(MINUTE);
+        for resource in ["next", "stalled", "doctor"] {
+            assert!(
+                !cached(&kernel, resource),
+                "a cached {resource} outlived the grace"
+            );
+        }
+        assert!(source(&kernel, &at("next"), &[]).contains("lease expired"));
+        assert!(source(&kernel, &at("stalled"), &[]).contains("1 stalled item(s)"));
+        assert!(source(&kernel, &at("doctor"), &[]).contains("lease-expired"));
+    }
 }
 
 /// ★ Upgrade: a host at 0.28.1 or older cleared a waiting question's wait on any dispatcher

@@ -10,7 +10,7 @@ and how to report a barrier. It is not a conformance claim. Adapted from the
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-ledger/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-ledger/security/advisories/new) |
-| Last reviewed | 2026-12-21 |
+| Last reviewed | 2026-12-27 |
 
 ## What it emits that people read
 
@@ -66,7 +66,11 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   `acme#1's question <iri> no longer waits for an answer: its wait ended with no answer, and
   nothing on the ledger says what ended it, so nothing was written. Send a note without
   `answers=` to add to the record`
-  (`tests/question.rs::upgrade_a_wait_an_older_host_ended_says_only_what_the_ledger_proves`).
+  (`tests/question.rs::upgrade_a_wait_an_older_host_ended_says_only_what_the_ledger_proves`). The
+  grace after an answer (ledger #5301) adds no sentence: during it `next` gives the item the
+  words of any running claim, `claimed by worker-1`, and after it `lease expired: claimed by
+  worker-1 until <time>`, the stalled view's line and the doctor's `lease-expired` as for any
+  claim (`tests/question.rs::grace::an_answered_item_has_one_claim_period_to_resume`).
   `items awaiting=` with another value is refused with `` `anyone` is not a party an item waits
   on: awaiting= takes person (a question waiting for an answer) or dispatcher (a hand-back
   waiting for a check) `` (`tests/question.rs::an_unknown_awaiting_value_is_refused`). Every
