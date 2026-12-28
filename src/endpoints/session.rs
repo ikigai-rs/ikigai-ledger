@@ -459,6 +459,35 @@ impl Summary {
     fn created(&self) -> String {
         self.one(v::ext::CREATED).unwrap_or_default()
     }
+
+    fn created_instant(&self) -> Option<oxsdatatypes::DateTime> {
+        crate::model::decision_time(&self.created())
+    }
+
+    fn sort_values(&mut self) {
+        for (predicate, values) in &mut self.values {
+            if predicate == v::ext::CREATED {
+                values.sort_by(|a, b| {
+                    let time = |term: &Term| match term {
+                        Term::Literal(l) => crate::model::decision_time(l.value()),
+                        _ => None,
+                    };
+                    match (time(a), time(b)) {
+                        (Some(a), Some(b)) => {
+                            b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+                        }
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                    .then_with(|| a.to_string().cmp(&b.to_string()))
+                });
+            } else {
+                values.sort_by_key(|t| t.to_string());
+            }
+            values.dedup();
+        }
+    }
 }
 
 fn term_of(binding: &sparql::Binding, arg: &str) -> Result<Term> {
@@ -504,13 +533,12 @@ async fn read(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<Summary>> 
     }
     let mut all: Vec<Summary> = by.into_values().collect();
     for summary in &mut all {
-        for values in summary.values.values_mut() {
-            values.sort_by_key(|t| t.to_string());
-        }
+        summary.sort_values();
     }
     all.sort_by(|a, b| {
-        b.created()
-            .cmp(&a.created())
+        b.created_instant()
+            .partial_cmp(&a.created_instant())
+            .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.iri.cmp(&b.iri))
     });
     Ok(all)
@@ -568,14 +596,12 @@ async fn read_page(
     }
     let mut all: Vec<(Summary, Option<i64>)> = by.into_values().collect();
     for (summary, _) in &mut all {
-        for values in summary.values.values_mut() {
-            values.sort_by_key(|t| t.to_string());
-            values.dedup();
-        }
+        summary.sort_values();
     }
     all.sort_by(|(a, _), (b, _)| {
-        b.created()
-            .cmp(&a.created())
+        b.created_instant()
+            .partial_cmp(&a.created_instant())
+            .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.iri.cmp(&b.iri))
     });
     let more = all.len() > limit;
@@ -1260,6 +1286,27 @@ impl SessionSetEndpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiple_created_values_choose_the_latest_instant() {
+        let mut summary = Summary {
+            iri: "urn:session:test".into(),
+            values: BTreeMap::from([(
+                v::ext::CREATED.into(),
+                vec![
+                    Literal::new_typed_literal("2026-12-28T01:38:40Z", named(v::ext::XSD_DATETIME))
+                        .into(),
+                    Literal::new_typed_literal(
+                        "2026-12-28T01:38:40.247Z",
+                        named(v::ext::XSD_DATETIME),
+                    )
+                    .into(),
+                ],
+            )]),
+        };
+        summary.sort_values();
+        assert_eq!(summary.created(), "2026-12-28T01:38:40.247Z");
+    }
 
     #[test]
     fn the_shape_uses_only_what_the_checker_reads_and_is_closed() {

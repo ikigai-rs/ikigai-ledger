@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Item and ledger session listings order timestamps by instant, including when the store
+  removes trailing fractional zeros (ledger #5366). JSON retains the stored lexical form,
+  so readers must not expect a fixed number of fractional digits.
+
+### Upgrade
+
+- Nothing stored changes; no migration is needed. Redeploy the vocabulary at `/ns/ledger`
+  for its version change.
+
 ## 0.28.3
 
 ### Added
