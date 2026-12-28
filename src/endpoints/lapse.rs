@@ -381,7 +381,7 @@ fn lapse_update(
     if let Some(label) = route {
         let landed = format!("<{event}> <{}> {item} .", v::ON_ITEM);
         let label_triple = format!("{item} <{}> {} .", v::LABEL, literal(label));
-        let edit = event_iri(&found.iri, "edit", now)?;
+        let edit = event_iri(client.ledger(), &found.iri, "edit", now)?;
         operations.push(format!(
             "INSERT {{ {} }} WHERE {{ {} }}",
             client.in_graph(&format!(
@@ -428,7 +428,7 @@ impl Endpoint for LapseEndpoint {
                 already += 1;
                 continue;
             }
-            let event = event_iri(&found.iri, "lapse", now)?;
+            let event = event_iri(client.ledger(), &found.iri, "lapse", now)?;
             let (update, label_event) = lapse_update(&client, &found, &event, route, &who, now)?;
             client.update(&update).await?;
             let landed = client

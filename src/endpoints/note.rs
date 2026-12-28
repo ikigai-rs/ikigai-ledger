@@ -184,7 +184,7 @@ impl NoteEndpoint {
         };
         // ★ Rendered before the write (ledger #4059), so a request token's record of it rides
         // in the note's own update.
-        let comment = client.ledger().comment(&mint_id(now)?);
+        let comment = client.ledger().comment(&mint_id(client.ledger(), now)?);
         let answer = if want == JSON {
             let ledger = client.ledger();
             let mut answer = json::answer(

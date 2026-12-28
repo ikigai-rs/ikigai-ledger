@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- One ledger's ids no longer show how much other ledgers on the same host write (ledger
+  #5399). `mint_id` numbered every item, comment and event from one counter for the whole
+  process, so the gap between two ids of your own ledger was the number of ids every ledger
+  minted in between: 1 with no write by another tenant, 8 after seven of its comments. Each
+  ledger now has its own counter and its own random nonce, drawn on its first mint in the
+  process. Ids keep their shape (23 characters of Crockford base32), still begin with the
+  millisecond of minting, and still sort in mint order within a ledger, so comments written
+  in one millisecond list in the order they were written. Two ledgers of one process are
+  kept apart by their nonces, as two processes always were. What an id reveals is now said
+  in the README's "Identity" section. Tests: `tests/id_isolation.rs` and three new unit tests
+  beside `mint_id`.
+
+### Upgrade from older versions
+
+- Nothing stored changes and nothing parses an id, so ids minted before this change stay
+  valid and need no migration; a host moves to this version and back freely. Ids minted
+  before it already show the old process-wide gaps, and still do.
+
 ## 0.28.3
 
 ### Added

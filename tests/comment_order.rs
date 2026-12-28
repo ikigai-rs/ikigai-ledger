@@ -4,9 +4,9 @@
 //! A bulk importer files comments back to back, and two of them can carry one
 //! `dcterms:created`. `item:{id}` ordered its comments by that stamp alone, so a tie came
 //! back in whatever order the store's evaluator produced, and a kata import showed C2 above
-//! C1. The tie-break is the comment's id, whose suffix is the process's mint sequence: within
-//! one process (and a store has one writer process) ids minted in one millisecond sort in
-//! the order they were minted.
+//! C1. The tie-break is the comment's id, whose suffix is its ledger's mint sequence: within
+//! one process (and a store has one writer process) ids a ledger mints in one millisecond
+//! sort in the order they were minted.
 
 mod common;
 

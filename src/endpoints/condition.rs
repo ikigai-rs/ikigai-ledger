@@ -1689,7 +1689,11 @@ impl ConditionEndpoint {
         }
         let who = attribution::resolve(inv, client, self.participants.as_deref(), Dates::None, now)
             .await?;
-        let condition = format!("{}:condition:{use_name}:{}", item.iri, mint_id(now)?);
+        let condition = format!(
+            "{}:condition:{use_name}:{}",
+            item.iri,
+            mint_id(client.ledger(), now)?
+        );
         let mut triples = format!(
             "<{item}> <{close_when}> <{condition}> .\n\
              <{condition}> <{type_}> <{class}> ; <{on}> <{item}> .\n",
@@ -2353,7 +2357,7 @@ impl AcknowledgmentEndpoint {
                 Some(ack) => format!("Withdrew {ack}."),
                 None => format!("Acknowledged \"{}\".", req.label),
             });
-        let comment = client.ledger().comment(&mint_id(now)?);
+        let comment = client.ledger().comment(&mint_id(client.ledger(), now)?);
         let mut extra = String::new();
         match &withdraw {
             Some(ack) => extra.push_str(&format!("\n<{comment}> <{}> <{ack}> .", v::WITHDRAWS)),

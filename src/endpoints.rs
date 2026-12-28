@@ -1134,21 +1134,30 @@ const CROCKFORD: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// two `ledger:onItem` edges — which then died with whichever item was deleted first. A
 /// fixed clock, the kind every replay harness uses, did it with two sequential calls.
 ///
-/// So the suffix is `nonce + sequence`: a process-wide counter that every mint
-/// increments, offset by a per-process random nonce. Within one process two mints cannot
-/// collide at all — the map from sequence to suffix is a bijection on 64 bits. The nonce
-/// is what keeps two *processes* apart (two ledgers merged later, a restart under a fixed
-/// clock), and there it is a 64-bit chance rather than a guarantee, which is the honest
-/// strength of anything that does not consult the store.
+/// So the suffix is `nonce + sequence`: a counter **for each ledger** that every mint in
+/// that ledger increments, offset by a random nonce drawn for that ledger the first time
+/// this process mints in it. Within one ledger of one process two mints cannot collide at
+/// all — the map from sequence to suffix is a bijection on 64 bits. The nonce is what keeps
+/// two *counters* apart (two ledgers of one process merged later, two processes, a restart
+/// under a fixed clock), and there it is a 64-bit chance rather than a guarantee, which is
+/// the honest strength of anything that does not consult the store.
 ///
-/// Ids minted before 0.3 keep the 16-character shape and stay valid: nothing parses an id,
-/// it is only ever compared whole.
+/// # ⚠ Why the counter is per ledger (ledger #5399)
 ///
-/// Fallible only because the nonce is: see [`process_nonce`].
-fn mint_id(now: u64) -> Result<String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let suffix = process_nonce()?.wrapping_add(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+/// Until 0.28.3 one counter and one nonce served every ledger in the process, so the gap
+/// between two ids of your own ledger was the number of ids minted in between by
+/// *everyone*: on a host two teams share, each could read how much, and when, the other
+/// wrote. Now one ledger's ids say nothing of another's. What an id still reveals: the
+/// millisecond it was minted, and — to whoever sees two ids of the same ledger — how many
+/// ids that ledger minted between them on this process. It reveals no content and grants
+/// nothing: nothing parses an id, it is only ever compared whole.
+///
+/// Ids minted before 0.3 keep the 16-character shape and ids minted before the per-ledger
+/// counter keep theirs: all stay valid, and none needs a migration.
+///
+/// Fallible only because the nonce is: see [`entropy`].
+fn mint_id(ledger: &Ledger, now: u64) -> Result<String> {
+    let suffix = next_suffix(ledger)?;
     let mut id = String::with_capacity(23);
     for shift in (0..10).rev() {
         id.push(CROCKFORD[((now >> (shift * 5)) & 31) as usize] as char);
@@ -1161,23 +1170,40 @@ fn mint_id(now: u64) -> Result<String> {
     Ok(id)
 }
 
-/// A random number fixed for the life of the process (or of the wasm instance).
+/// The next suffix for `ledger`: its nonce plus its sequence, which then advances.
 ///
-/// Drawn once, on the first mint. If two first mints race, both draw and one value wins;
-/// every mint after that sees the winner, which is all "fixed for the life of the
-/// process" has to mean.
-fn process_nonce() -> Result<u64> {
-    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    if let Some(nonce) = NONCE.get() {
-        return Ok(*nonce);
-    }
-    let drawn = entropy()?;
-    Ok(*NONCE.get_or_init(|| drawn))
+/// The nonce is drawn once per ledger per process, on that ledger's first mint, and held
+/// for the life of the process (or of the wasm instance). Nonce and sequence are read and
+/// advanced under one lock, so mints in one ledger are numbered in the order they happen —
+/// the order `model::load_comments` breaks a same-millisecond tie on. A failed draw leaves
+/// nothing behind, so the next mint draws again.
+fn next_suffix(ledger: &Ledger) -> Result<u64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    /// Ledger name → (nonce, next sequence).
+    static COUNTERS: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+    let counters = COUNTERS.get_or_init(|| Mutex::new(HashMap::new()));
+    // A panic while holding the lock cannot leave a half-advanced counter: the entry is
+    // written whole. So a poisoned lock is still a consistent map.
+    let mut counters = counters.lock().unwrap_or_else(|e| e.into_inner());
+    let (nonce, sequence) = match counters.get_mut(ledger.name()) {
+        Some(counter) => counter,
+        None => {
+            let drawn = entropy()?;
+            counters
+                .entry(ledger.name().to_string())
+                .or_insert((drawn, 0))
+        }
+    };
+    let suffix = nonce.wrapping_add(*sequence);
+    *sequence = sequence.wrapping_add(1);
+    Ok(suffix)
 }
 
 /// Native (and WASI): `RandomState`, the one source of randomness in `std` that needs no
 /// dependency and no filesystem. Its keys are seeded from the operating system once per
-/// thread, so hashing a constant through it yields a per-process nonce.
+/// thread and advanced on every `RandomState::new`, so hashing a constant through a fresh
+/// one yields a fresh nonce for each ledger.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn entropy() -> Result<u64> {
     use std::hash::{BuildHasher, Hasher};
@@ -1598,7 +1624,7 @@ async fn write_note(
     token: Option<&replay::Token>,
     answer: impl FnOnce(&str) -> Result<Representation>,
 ) -> Result<Representation> {
-    let iri = client.ledger().comment(&mint_id(now)?);
+    let iri = client.ledger().comment(&mint_id(client.ledger(), now)?);
     let answer = answer(&iri)?;
     let record = token.map(|token| token.triples(&answer, now));
     write_keyed_comment(
@@ -1839,7 +1865,7 @@ async fn write_keyed_comment(
 ) -> Result<String> {
     let comment = match extra.iri {
         Some(iri) => iri.to_string(),
-        None => client.ledger().comment(&mint_id(now)?),
+        None => client.ledger().comment(&mint_id(client.ledger(), now)?),
     };
     // ★ What a clear or an answer tests a waiting question against, listed (ledger #5262).
     let lists = if handback == Handback::Clear || extra.answers.is_some() {
@@ -3418,7 +3444,7 @@ impl Endpoint for ItemEndpoint {
                 let epoch = parse_epoch(inv)?;
                 let now = now_ms(inv)?;
                 let item = require_item(&client, id).await?;
-                let event = event_iri(&item.iri, "edit", now)?;
+                let event = event_iri(client.ledger(), &item.iri, "edit", now)?;
                 let marker = format!("{event}:held");
                 let gate = if guard.active() || epoch.is_some() {
                     condition::Gate::Checked
@@ -4338,7 +4364,10 @@ async fn delete_item(
         // belongs in the WHERE clause only. Putting it in both is a parse error at the store,
         // which is at least loud.
         let mut archive = None;
-        let marker = format!("{}:held", event_iri(&item.iri, "delete", now)?);
+        let marker = format!(
+            "{}:held",
+            event_iri(client.ledger(), &item.iri, "delete", now)?
+        );
         let gate = if guarded.is_some() {
             condition::Gate::Checked
         } else {
@@ -4808,7 +4837,7 @@ impl AppendEndpoint {
             now,
         )
         .await?;
-        let id = mint_id(now)?;
+        let id = mint_id(client.ledger(), now)?;
         let iri = client.ledger().item(&id);
 
         let mut triples = format!(
@@ -5614,7 +5643,7 @@ impl CommentEndpoint {
         // so a request token's record of it rides in the comment's own update. Only the
         // hand-backs a clearing comment rejected are known after it, and only the store can say
         // them; the record is settled with them once they are read.
-        let comment = client.ledger().comment(&mint_id(now)?);
+        let comment = client.ledger().comment(&mint_id(client.ledger(), now)?);
         // What a clearing comment ends: a hand-back, never a question really waiting on a
         // person. A wait on a person with no such question (an older host's leftover) clears.
         let question_waits = change == Handback::Clear
@@ -6179,7 +6208,7 @@ impl CloseEndpoint {
             // stragglers are swept once the item is closed, below.
             let places = wait::place_iris(client, &item.iri).await?;
             let mut events = counts::StatusEvents::read(client, &item.iri).await?;
-            let edit_event_iri = event_iri(&item.iri, "edit", now)?;
+            let edit_event_iri = event_iri(client.ledger(), &item.iri, "edit", now)?;
             // Read afresh on each attempt, and only to keep a first close's update small (its
             // condition check is near the store's bound): the update still decides.
             let found_closed = client
@@ -6232,7 +6261,7 @@ impl CloseEndpoint {
                 &who,
                 claimed,
             );
-            let record = client.ledger().comment(&mint_id(now)?);
+            let record = client.ledger().comment(&mint_id(client.ledger(), now)?);
             let mut ops = vec![
                 // The close condition, checked once, first (ledger #4825).
                 marker_gate.open_op(client, &item.iri, &marker, &first),
@@ -6662,7 +6691,7 @@ impl ReopenEndpoint {
         // Its only possible write, the note, must itself require the marker.
         let open_note = if guard.active() && item.open {
             if let Some(text) = note {
-                let iri = client.ledger().comment(&mint_id(now)?);
+                let iri = client.ledger().comment(&mint_id(client.ledger(), now)?);
                 let mut triples = comment_triples(&iri, &item.iri, text, &who, now);
                 if let Some(token) = token {
                     let answer = guard.answer(
@@ -7046,8 +7075,8 @@ fn event_triples(event: &str, class: &str, item: &str, who: &Attribution, now: u
 }
 
 /// A fresh event IRI beneath `item`: `{item}:{segment}:{id}`, skolemized like a status event.
-fn event_iri(item: &str, segment: &str, now: u64) -> Result<String> {
-    Ok(format!("{item}:{segment}:{}", mint_id(now)?))
+fn event_iri(ledger: &Ledger, item: &str, segment: &str, now: u64) -> Result<String> {
+    Ok(format!("{item}:{segment}:{}", mint_id(ledger, now)?))
 }
 
 /// Why a claim ended: the value of `ledger:releaseReason`.
@@ -7083,7 +7112,7 @@ fn release_event(
     who: &Attribution,
     now: u64,
 ) -> Result<String> {
-    let event = event_iri(item, "release", now)?;
+    let event = event_iri(client.ledger(), item, "release", now)?;
     Ok(release_event_at(
         client, &event, item, reason, guard, who, now,
     ))
@@ -7213,7 +7242,7 @@ fn edit_event_naming(
     now: u64,
     objects: &[EditObject],
 ) -> Result<String> {
-    let event = event_iri(item, "edit", now)?;
+    let event = event_iri(client.ledger(), item, "edit", now)?;
     let guard: String = ends.iter().map(|end| live(end)).collect();
     Ok(edit_operations(
         client,
@@ -7701,7 +7730,7 @@ fn claim_update(
         )?);
     }
     let claim_event = if records_a_claim {
-        Some(event_iri(item, "claim", now)?)
+        Some(event_iri(client.ledger(), item, "claim", now)?)
     } else {
         None
     };
@@ -8033,7 +8062,11 @@ impl Endpoint for ClaimEndpoint {
                     }
                 }
                 let previous = item.claimed_by.clone();
-                let marker = format!("{}:claim-ready:{}", item.iri, mint_id(now)?);
+                let marker = format!(
+                    "{}:claim-ready:{}",
+                    item.iri,
+                    mint_id(client.ledger(), now)?
+                );
                 let gate = condition::Gate::Checked;
                 let (ready_open, ready_guard, ready_close) = if check_ready {
                     let check = if ready_report.is_some() {
@@ -8347,7 +8380,7 @@ impl ClaimEndpoint {
                 let queue = wait::read(client, &item, now).await?;
                 // The release event first, under the same guard, while the claim is there to
                 // read (ledger #2819).
-                let event = event_iri(&item.iri, "release", now)?;
+                let event = event_iri(client.ledger(), &item.iri, "release", now)?;
                 client
                     .update(&batch(&[
                         release_event_at(
@@ -8781,7 +8814,7 @@ impl DeferEndpoint {
                         // across the one update request, so of two racing writers at most one
                         // matches, and a mismatch writes nothing, not even an event.
                         let guard = revisit_guard(&item.iri, expect)?;
-                        let event = event_iri(&item.iri, "edit", now)?;
+                        let event = event_iri(client.ledger(), &item.iri, "edit", now)?;
                         let mut ops = Vec::new();
                         if *expect == Expect::None {
                             // A date on an item that is not deferred is ignored, as
@@ -9554,7 +9587,7 @@ impl Endpoint for LabelEndpoint {
         if inv.request.verb == Verb::Delete {
             // The label and its event change together under the store's write lock.
             // Reading the label first would let two removals both report success.
-            let event = event_iri(&item.iri, "edit", now)?;
+            let event = event_iri(client.ledger(), &item.iri, "edit", now)?;
             let recorded = format!("<{event}> <{}> <{}> .", v::ON_ITEM, item.iri);
             let triples = format!(
                 "{} <{event}> <{}> {} .",
@@ -10736,17 +10769,31 @@ fn named(iri: &str) -> oxrdf::NamedNode {
 mod tests {
     use super::*;
 
+    /// A ledger of its own for one test, so tests running in parallel cannot shift its counter.
+    fn test_ledger(name: &str) -> Ledger {
+        Ledger::parse(name).unwrap()
+    }
+
+    /// The sequence half of an id, as a number: the low 64 bits of its 13 suffix characters.
+    fn sequence_of(id: &str) -> u64 {
+        id[10..].bytes().fold(0u64, |acc, b| {
+            let digit = CROCKFORD.iter().position(|&c| c == b).unwrap() as u64;
+            (acc << 5) | digit
+        })
+    }
+
     #[test]
     fn an_id_is_time_ordered_and_unique_per_millisecond() {
-        let earlier = mint_id(1_757_700_000_000).unwrap();
-        let later = mint_id(1_757_700_000_001).unwrap();
+        let ledger = test_ledger("mint-unique");
+        let earlier = mint_id(&ledger, 1_757_700_000_000).unwrap();
+        let later = mint_id(&ledger, 1_757_700_000_001).unwrap();
         assert!(earlier < later, "{earlier} should sort before {later}");
         assert_eq!(earlier.len(), 23);
         // ★ The same millisecond, minted twice: distinct by construction, with no content
         // to tell them apart. Until 0.2.1 the second half was a digest of the content, so
         // two identical filings in one millisecond were one item.
         let ids: std::collections::BTreeSet<String> = (0..10_000)
-            .map(|_| mint_id(1_757_700_000_000).unwrap())
+            .map(|_| mint_id(&ledger, 1_757_700_000_000).unwrap())
             .collect();
         assert_eq!(ids.len(), 10_000);
         // Every character is Crockford, so an id is safe in an IRI segment as it stands.
@@ -10755,15 +10802,67 @@ mod tests {
 
     /// ★ The property `model::load_comments` breaks a same-millisecond tie on (ledger #813):
     /// ids minted by this process in one millisecond sort in the order they were minted,
-    /// because the suffix is the mint sequence offset by a fixed nonce.
+    /// because the suffix is the ledger's mint sequence offset by its fixed nonce.
     #[test]
     fn ids_minted_in_one_millisecond_sort_in_mint_order() {
+        let ledger = test_ledger("mint-order");
         let minted: Vec<String> = (0..1_000)
-            .map(|_| mint_id(1_757_700_000_000).unwrap())
+            .map(|_| mint_id(&ledger, 1_757_700_000_000).unwrap())
             .collect();
         let mut sorted = minted.clone();
         sorted.sort();
         assert_eq!(sorted, minted);
+    }
+
+    /// ★ Ledger #5399: one ledger's ids say nothing of how much another writes. Until the
+    /// counter was per ledger, the gap between two ids here grew by every id minted in
+    /// another ledger in between: 1 with no write there, 8 after seven.
+    #[test]
+    fn writes_to_one_ledger_do_not_change_the_gap_between_ids_of_another() {
+        let ours = test_ledger("mint-gap-ours");
+        let theirs = test_ledger("mint-gap-theirs");
+        let now = 1_757_700_000_000;
+        let first = sequence_of(&mint_id(&ours, now).unwrap());
+        let quiet = sequence_of(&mint_id(&ours, now).unwrap());
+        for _ in 0..7 {
+            mint_id(&theirs, now).unwrap();
+        }
+        let busy = sequence_of(&mint_id(&ours, now).unwrap());
+        assert_eq!(quiet.wrapping_sub(first), 1);
+        assert_eq!(
+            busy.wrapping_sub(quiet),
+            1,
+            "seven writes to another ledger moved the gap between two of ours"
+        );
+    }
+
+    /// ★ Ledger #5399: two ledgers of one process never mint the same id, even under one
+    /// clock reading, so merging them later is as safe as merging two processes always was.
+    #[test]
+    fn two_ledgers_never_mint_the_same_id() {
+        let a = test_ledger("mint-merge-a");
+        let b = test_ledger("mint-merge-b");
+        let now = 1_757_700_000_000;
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            assert!(ids.insert(mint_id(&a, now).unwrap()));
+            assert!(ids.insert(mint_id(&b, now).unwrap()));
+        }
+        assert_eq!(ids.len(), 40_000);
+    }
+
+    /// The time of minting stays readable in the id: its first ten characters are the
+    /// millisecond, whichever ledger minted it.
+    #[test]
+    fn an_id_still_says_when_it_was_minted() {
+        let now: u64 = 1_757_700_000_000;
+        for name in ["mint-time-a", "mint-time-b"] {
+            let id = mint_id(&test_ledger(name), now).unwrap();
+            let millis = id[..10].bytes().fold(0u64, |acc, b| {
+                (acc << 5) | CROCKFORD.iter().position(|&c| c == b).unwrap() as u64
+            });
+            assert_eq!(millis, now, "{id}");
+        }
     }
 
     #[test]
