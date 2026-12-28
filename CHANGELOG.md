@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Item and ledger session listings order timestamps by instant, including when the store
+  removes trailing fractional zeros (ledger #5366). JSON retains the stored lexical form,
+  so readers must not expect a fixed number of fractional digits.
 - One ledger's ids no longer show how much other ledgers on the same host write (ledger
   #5399). `mint_id` numbered every item, comment and event from one counter for the whole
   process, so the gap between two ids of your own ledger was the number of ids every ledger
@@ -18,6 +21,8 @@
 
 ### Upgrade from older versions
 
+- Nothing stored changes; no migration is needed. Redeploy the vocabulary at `/ns/ledger`
+  for its version change.
 - Nothing stored changes and nothing parses an id, so ids minted before this change stay
   valid and need no migration; a host moves to this version and back freely. Ids minted
   before it already show the old process-wide gaps, and still do.

@@ -5093,8 +5093,8 @@ impl AppendEndpoint {
                             "When the claim AROSE, `YYYY-MM-DD` — the review or audit it came \
                              from — when that is not when it is filed: a migration or an \
                              import. Stored as `ledger:raised` (an `xsd:date`) beside \
-                             `dcterms:created`; \"oldest first\" orders by \
-                             `COALESCE(STR(?raised), STR(?created))`. Absent means raised when filed.",
+                             `dcterms:created`. Absent means raised when filed. Compare filing \
+                             timestamps as dateTime values, not as strings.",
                         )
                         .class(v::ext::XSD_DATE)
                         .optional(),
