@@ -923,10 +923,12 @@ impl WaitEndpoint {
             deadline
         };
         let repr = clock.until(repr, deadline);
+        // Hung from this ledger's graph alone, as the doctor is: `checked_at` shows each
+        // recomputation.
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)
-            .depends_on(ikigai_store::GRAPH_UPDATE_THREAD))
+            .depends_on(ikigai_store::graph_thread(&client.ledger().graph())))
     }
 
     async fn join(

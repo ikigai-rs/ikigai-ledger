@@ -300,13 +300,14 @@ impl Endpoint for StalledEndpoint {
             ));
             plain(text)
         };
-        // ★ Cached under the store's write threads AND until the earliest running lease ends:
+        // ★ Hung from this ledger's graph alone, as the doctor is: `checked_at` shows each
+        // recomputation. Cached until a write to it AND until the earliest running lease ends:
         // that moment adds a stalled item with nothing written, as it does a doctor problem.
         let repr = clock.until(repr, next_lapse(&client, now).await?);
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)
-            .depends_on(ikigai_store::GRAPH_UPDATE_THREAD))
+            .depends_on(ikigai_store::graph_thread(&client.ledger().graph())))
     }
 
     fn name(&self) -> &str {
