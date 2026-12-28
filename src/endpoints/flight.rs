@@ -1310,7 +1310,10 @@ impl Endpoint for DoctorEndpoint {
             plain(text)
         };
 
-        // ★ Cached under the store's write threads AND until the earliest running lease ends:
+        // ★ Hung from THIS ledger's graph, not from every graph's: the answer says when it was
+        // checked, so a recomputation shows, and one after a write to another ledger told
+        // anyone who may read this one that the other had been written (ledger #1552).
+        // ★ Cached under those write threads AND until the earliest running lease ends:
         // that moment adds a `lease-expired` problem with nothing written, and operational
         // time records no dependency (ledger #4762). Hand-backs also expire the cache when their wait
         // exceeds awaiting-age, even if no lease is running.
@@ -1325,7 +1328,7 @@ impl Endpoint for DoctorEndpoint {
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)
-            .depends_on(ikigai_store::GRAPH_UPDATE_THREAD))
+            .depends_on(ikigai_store::graph_thread(&client.ledger().graph())))
     }
 
     fn name(&self) -> &str {

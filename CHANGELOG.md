@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.28.5
+
+### Fixed
+
+- A write to one ledger no longer shows in another ledger's answers (ledger #1552). The doctor,
+  and the JSON of the stalled list and of an item's waiting line, say when they were checked.
+  All three were computed again after a write to any ledger, so anyone who could read one
+  ledger's doctor could see its time move when another ledger was written: that something was
+  written, not what or where. Each now hangs from its own ledger's graph, as the listings do,
+  and stays cached through writes elsewhere. Tests: `tests/listing_cache.rs`.
+
+### Upgrade from older versions
+
+- Nothing stored changes; no migration is needed. Redeploy the vocabulary at `/ns/ledger` for
+  its version change.
+
 ## 0.28.4
 
 ### Fixed
