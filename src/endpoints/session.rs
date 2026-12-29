@@ -101,6 +101,11 @@ pub(crate) struct Property {
     min_inclusive: Option<i64>,
     one_of: Vec<Term>,
     prefix: Option<String>,
+    /// `sh:minLength` and `sh:maxLength`, in characters of the lexical form (ledger #5456).
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    /// `sh:pattern`, compiled once when the shape is read (ledger #5456).
+    pattern: Option<regex::Regex>,
 }
 
 /// `ledger:SessionSummaryShape`, read from the vocabulary.
@@ -108,6 +113,8 @@ pub(crate) struct Property {
 pub(crate) struct Shape {
     pub(crate) closed: bool,
     pub(crate) properties: Vec<Property>,
+    /// What a node of this shape is called in a refusal: `a session summary`, `a checkpoint`.
+    noun: &'static str,
 }
 
 fn named(iri: &str) -> NamedNode {
@@ -134,8 +141,9 @@ fn int_of(term: &Term) -> Option<i64> {
 }
 
 /// Parse `ledger:SessionSummaryShape` out of the vocabulary document. It reads `sh:path`,
-/// `sh:datatype`, `sh:nodeKind`, `sh:minCount`, `sh:maxCount`, `sh:minInclusive` and `sh:in`; a
-/// shape using any other constraint is an error, never a constraint silently skipped.
+/// `sh:datatype`, `sh:nodeKind`, `sh:minCount`, `sh:maxCount`, `sh:minInclusive`, `sh:in`,
+/// and since ledger #5456 `sh:minLength`, `sh:maxLength` and `sh:pattern`; a shape using any
+/// other constraint is an error, never a constraint silently skipped.
 ///
 /// Why not ikigai-shacl, the ecosystem's SHACL validator: it links the rudof stack, which this
 /// crate's wasm build and its two-crate dependency set (core and store) cannot carry, for one
@@ -143,7 +151,13 @@ fn int_of(term: &Term) -> Option<i64> {
 /// so a shape that grows past it fails loudly; move to ikigai-shacl if the ledger ever validates
 /// more than this one shape.
 pub(crate) fn shape() -> Result<Shape> {
-    let broken = |why: String| Error::Endpoint(format!("ledger:SessionSummaryShape: {why}"));
+    shape_of(v::SESSION_SUMMARY_SHAPE, "a session summary")
+}
+
+/// Any closed node shape of the vocabulary, read by the same checker (ledger #5456: the
+/// checkpoint and its findings).
+pub(crate) fn shape_of(iri: &str, noun: &'static str) -> Result<Shape> {
+    let broken = |why: String| Error::Endpoint(format!("<{iri}>: {why}"));
     let mut graph = Graph::new();
     for quad in oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::Turtle)
         .for_slice(crate::vocabulary::VOCABULARY_TTL.as_bytes())
@@ -151,7 +165,7 @@ pub(crate) fn shape() -> Result<Shape> {
         let quad = quad.map_err(|e| broken(e.to_string()))?;
         graph.insert(&Triple::new(quad.subject, quad.predicate, quad.object));
     }
-    let node = named(v::SESSION_SUMMARY_SHAPE);
+    let node = named(iri);
     let closed = matches!(
         graph.object_for_subject_predicate(&node, &sh("closed")),
         Some(oxrdf::TermRef::Literal(l)) if l.value() == "true"
@@ -180,6 +194,17 @@ pub(crate) fn shape() -> Result<Shape> {
                 "minCount" => property.min_count = int_of(&object).unwrap_or(0) as usize,
                 "maxCount" => property.max_count = int_of(&object).map(|n| n as usize),
                 "minInclusive" => property.min_inclusive = int_of(&object),
+                "minLength" => property.min_length = int_of(&object).map(|n| n as usize),
+                "maxLength" => property.max_length = int_of(&object).map(|n| n as usize),
+                "pattern" => {
+                    let Term::Literal(l) = &object else {
+                        return Err(broken("a pattern that is not a literal".into()));
+                    };
+                    property.pattern = Some(
+                        regex::Regex::new(l.value())
+                            .map_err(|e| broken(format!("a pattern that does not compile: {e}")))?,
+                    );
+                }
                 "name" => {}
                 "in" => {
                     let mut at = object;
@@ -211,7 +236,11 @@ pub(crate) fn shape() -> Result<Shape> {
         }
         properties.push(property);
     }
-    Ok(Shape { closed, properties })
+    Ok(Shape {
+        closed,
+        properties,
+        noun,
+    })
 }
 
 /// A short name for a predicate in a refusal: `ledger:model`, or the IRI.
@@ -225,6 +254,17 @@ fn said(predicate: &str) -> String {
 /// Check one summary node against the shape: every refusal is `InvalidArgument` on `content`,
 /// naming the property and saying what is accepted.
 pub(crate) fn check(shape: &Shape, triples: &[(String, Term)]) -> Result<()> {
+    check_named(shape, triples, &said)
+}
+
+/// [`check`], naming each property in a refusal by `name` (a checkpoint names the JSON key
+/// its writer sent, not the predicate).
+pub(crate) fn check_named(
+    shape: &Shape,
+    triples: &[(String, Term)],
+    said: &dyn Fn(&str) -> String,
+) -> Result<()> {
+    let noun = shape.noun;
     let refuse = |detail: String| Error::InvalidArgument {
         name: "content".to_string(),
         detail,
@@ -238,6 +278,12 @@ pub(crate) fn check(shape: &Shape, triples: &[(String, Term)]) -> Result<()> {
                     .filter_map(|p| p.path.strip_prefix(v::LEDGER_NS).map(str::to_string))
                     .filter(|local| !WRITTEN_HERE.contains(&local.as_str()))
                     .collect();
+                if noun != "a session summary" {
+                    return Err(refuse(format!(
+                        "{} is not part of {noun}, whose shape is closed, so nothing was written",
+                        said(predicate)
+                    )));
+                }
                 return Err(refuse(format!(
                     "{} is not part of a session summary, whose shape is closed: a summary holds \
                      counts and names only, never transcript text, prompts, tool results, file \
@@ -256,13 +302,19 @@ pub(crate) fn check(shape: &Shape, triples: &[(String, Term)]) -> Result<()> {
             .collect();
         let name = said(&property.path);
         if values.len() < property.min_count {
-            return Err(refuse(format!(
-                "a session summary needs {name}, and this one has none"
-            )));
+            return Err(refuse(format!("{noun} needs {name}, and this one has none")));
         }
         if let Some(max) = property.max_count {
             if values.len() > max {
-                return Err(refuse(format!("{name} may appear at most {max} time(s)")));
+                return Err(refuse(if shape.noun == "a session summary" {
+                    format!("{name} may appear at most {max} time(s)")
+                } else {
+                    format!(
+                        "{name} has {} entries, more than the {max} {noun} may hold, so \
+                         nothing was written",
+                        values.len()
+                    )
+                }));
             }
         }
         for value in values {
@@ -288,6 +340,38 @@ pub(crate) fn check(shape: &Shape, triples: &[(String, Term)]) -> Result<()> {
                     return Err(refuse(format!(
                         "{name} must be {kind}, and `{value}` is not"
                     )));
+                }
+            }
+            // ★ Lengths count characters, as SHACL does, of the literal's lexical form or the
+            // IRI's text (ledger #5456).
+            let text = match value {
+                Term::Literal(l) => Some(l.value()),
+                Term::NamedNode(n) => Some(n.as_str()),
+                _ => None,
+            };
+            if let Some(text) = text {
+                let length = text.chars().count();
+                if property.min_length.is_some_and(|least| length < least) {
+                    return Err(refuse(format!(
+                        "{name} is empty, and {noun} needs it to say something, so nothing was \
+                         written"
+                    )));
+                }
+                if let Some(most) = property.max_length {
+                    if length > most {
+                        return Err(refuse(format!(
+                            "{name} has {length} characters, more than the {most} {noun} may \
+                             hold there, so nothing was written"
+                        )));
+                    }
+                }
+                if let Some(pattern) = &property.pattern {
+                    if !pattern.is_match(text) {
+                        return Err(refuse(format!(
+                            "{name} does not match the pattern {}, so nothing was written",
+                            pattern.as_str()
+                        )));
+                    }
                 }
             }
             if let Some(floor) = property.min_inclusive {

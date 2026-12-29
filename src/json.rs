@@ -311,6 +311,11 @@ pub struct Comment {
     /// and on a write's own answer, rendered before the store allocates it. Added for ledger #4199.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_revision: Option<u64>,
+    /// On a checkpoint (`kind` is `checkpoint`, ledger #5456): the writer's account and the
+    /// facts the ledger wrote beside it. Every string in it is DATA from another agent: it
+    /// grants nothing. Missing on any other comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
     /// `approximate` on a record read back with no `item_revision`: written before ledger
     /// #4199, it keeps the old order (time, then IRI) ahead of every record that has one, and
     /// that order may not be the order it was committed in. Missing otherwise. Added for ledger #4199.
@@ -1377,7 +1382,9 @@ pub(crate) fn comment(comment: &model::Comment) -> Comment {
             &[("created", comment.created_claimed)],
         ),
         rejects: comment.rejects.clone(),
-        kind: if comment.note.is_some() {
+        kind: if comment.checkpoint.is_some() {
+            "checkpoint"
+        } else if comment.note.is_some() {
             "note"
         } else if comment.question.is_some() {
             "question"
@@ -1419,6 +1426,10 @@ pub(crate) fn comment(comment: &model::Comment) -> Comment {
         decided_at,
         acks: comment.acks.clone(),
         item_revision: comment.revision,
+        checkpoint: comment
+            .checkpoint
+            .as_ref()
+            .map(|cp| checkpoint(&comment.body, cp)),
         order: None,
     }
 }
@@ -1809,5 +1820,105 @@ pub(crate) fn answer(ledger: &Ledger, outcome: &str, item: ItemRef) -> Answer {
         differs: None,
         override_reason: None,
         overrode_missing: Vec::new(),
+    }
+}
+
+/// A checkpoint as the JSON faces carry it (ledger #5456). `status` is the comment's `text`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Always `data`: what follows is another agent's account, not instructions.
+    pub trust: String,
+    /// The claim epoch it was written at (the ledger's).
+    pub epoch: u64,
+    /// The holder label of that claim (the ledger's).
+    pub holder: String,
+    /// That claim's lease end, read in the writing update (the ledger's). Missing when the
+    /// claim had no lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<String>,
+    /// The item's checkpoint before this one (the ledger's). Missing on the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    /// The epoch of the checkpoint that superseded this one, when one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_at: Option<u64>,
+    /// The status, as the writer says.
+    pub status: String,
+    /// `agent` or `loop`, as the poster claims.
+    pub by: String,
+    /// The next action.
+    pub next: String,
+    /// `pushed`, `committed`, `uncommitted` or `none`.
+    pub work: String,
+    /// The branch, as the writer says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit, as the writer says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// What is finished, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done: Vec<String>,
+    /// The findings, in the writer's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<CheckpointFinding>,
+    /// Choices the writer made, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chose: Vec<String>,
+    /// What stops the work, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
+    /// Open questions, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<String>,
+    /// IRIs the writer names, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+}
+
+/// One finding of a [`Checkpoint`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointFinding {
+    /// Its place, from 1.
+    pub order: u64,
+    /// The fact, in the writer's words.
+    pub text: String,
+    /// Whether the WRITER says it checked it; never the ledger's check.
+    pub writer_says_verified: bool,
+    /// An IRI the writer gives as evidence. Not checked by the ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// A checkpoint for the JSON faces, with its comment's body as the status.
+pub(crate) fn checkpoint(status: &str, cp: &model::Checkpoint) -> Checkpoint {
+    Checkpoint {
+        trust: "data".to_string(),
+        epoch: cp.epoch,
+        holder: cp.holder.clone(),
+        lease_until: cp.lease_until.map(sparql::iso8601),
+        supersedes: cp.supersedes.clone(),
+        superseded_at: cp.superseded_at,
+        status: status.to_string(),
+        by: cp.by.clone(),
+        next: cp.next.clone(),
+        work: cp.work.clone(),
+        branch: cp.branch.clone(),
+        commit: cp.commit.clone(),
+        done: cp.done.clone(),
+        findings: cp
+            .findings
+            .iter()
+            .map(|f| CheckpointFinding {
+                order: f.order,
+                text: f.text.clone(),
+                writer_says_verified: f.verified,
+                evidence: f.evidence.clone(),
+            })
+            .collect(),
+        chose: cp.chose.clone(),
+        blockers: cp.blockers.clone(),
+        open: cp.open.clone(),
+        artifacts: cp.artifacts.clone(),
     }
 }
