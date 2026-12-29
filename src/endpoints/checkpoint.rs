@@ -925,6 +925,7 @@ impl Endpoint for CheckpointSource {
                 ikigai_core::ActionSpec::new(Verb::Source)
                     .input(ledger_arg("item:{id}:checkpoint"))
                     .summary("Read the item's latest checkpoint.")
+                    .input(flight::item_id_input())
                     .input(as_arg(&CHECKPOINT_FACES))
                     .output(PLAIN)
                     .output(TURTLE)
