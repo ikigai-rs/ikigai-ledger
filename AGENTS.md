@@ -11,3 +11,7 @@ every agent and every person working here. `CLAUDE.md` is a link to this file.
 - Every change lands through a pull request with green CI.
 - Use American spelling in everything you write: code comments, docs, commit messages and pull
   requests.
+
+If `tests/read_cost.rs` fails, investigate the change in store requests or SELECT rows and
+undo any unintended work. For an intended change, update the table and give the read's time
+before and after in the pull request and the CHANGELOG.
