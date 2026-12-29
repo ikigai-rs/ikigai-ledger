@@ -5014,7 +5014,11 @@ impl Checkpoint {
                 typed(&sparql::iso8601(until), v::ext::XSD_DATETIME),
             );
         }
-        if let Some(earlier) = self.supersedes.as_deref().and_then(|s| NamedNode::new(s).ok()) {
+        if let Some(earlier) = self
+            .supersedes
+            .as_deref()
+            .and_then(|s| NamedNode::new(s).ok())
+        {
             push(subject, v::SUPERSEDES, earlier.into());
         }
         push(subject, v::CHECKPOINT_BY, plain(&self.by));
@@ -5063,7 +5067,10 @@ impl Checkpoint {
                     v::ext::XSD_BOOLEAN,
                 ),
             );
-            if let Some(evidence) = finding.evidence.as_deref().and_then(|e| NamedNode::new(e).ok())
+            if let Some(evidence) = finding
+                .evidence
+                .as_deref()
+                .and_then(|e| NamedNode::new(e).ok())
             {
                 push(&node, v::FINDING_EVIDENCE, evidence.into());
             }

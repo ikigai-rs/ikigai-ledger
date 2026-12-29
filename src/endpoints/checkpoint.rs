@@ -65,7 +65,10 @@ static SECRETS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
             "a private key (-----BEGIN … PRIVATE KEY-----)",
         ),
         (r"ghp_[A-Za-z0-9]{16,}", "a GitHub token (ghp_…)"),
-        (r"github_pat_[A-Za-z0-9_]{16,}", "a GitHub token (github_pat_…)"),
+        (
+            r"github_pat_[A-Za-z0-9_]{16,}",
+            "a GitHub token (github_pat_…)",
+        ),
         (r"\bsk-[A-Za-z0-9_-]{16,}", "an API key (sk-…)"),
         (r"\bxox[bpas]-[A-Za-z0-9-]{8,}", "a Slack token (xox…-)"),
         (r"\bAKIA[0-9A-Z]{16}\b", "an AWS access key (AKIA…)"),
@@ -147,9 +150,11 @@ fn iri_term(key: &str, value: &str) -> Result<Term> {
              written"
         ))
     })?;
-    NamedNode::new(value)
-        .map(Term::from)
-        .map_err(|_| refuse(format!("{key} must be an absolute IRI, so nothing was written")))
+    NamedNode::new(value).map(Term::from).map_err(|_| {
+        refuse(format!(
+            "{key} must be an absolute IRI, so nothing was written"
+        ))
+    })
 }
 
 fn text(value: &str) -> Term {
@@ -249,7 +254,8 @@ impl Input {
                             evidence: None,
                         };
                         for (fkey, fvalue) in finding {
-                            let Some((_, fpredicate)) = FINDING_KEYS.iter().find(|(k, _)| k == fkey)
+                            let Some((_, fpredicate)) =
+                                FINDING_KEYS.iter().find(|(k, _)| k == fkey)
                             else {
                                 return Err(refuse(format!(
                                     "`{}` is not part of a finding, whose shape is closed: a \
@@ -386,7 +392,11 @@ impl Input {
                     l.value().to_string()
                 }
                 Term::Literal(l) => literal(l.value()),
-                _ => return Err(refuse("a blank node is not a value, so nothing was written")),
+                _ => {
+                    return Err(refuse(
+                        "a blank node is not a value, so nothing was written",
+                    ))
+                }
             })
         };
         out.push_str(&format!(
@@ -419,13 +429,8 @@ impl Input {
                 n + 1
             ));
             for (predicate, object) in finding {
-                if [
-                    v::ext::TYPE,
-                    v::ON_ITEM,
-                    v::FINDING_OF,
-                    v::FINDING_ORDER,
-                ]
-                .contains(&predicate.as_str())
+                if [v::ext::TYPE, v::ON_ITEM, v::FINDING_OF, v::FINDING_ORDER]
+                    .contains(&predicate.as_str())
                 {
                     continue;
                 }
@@ -861,9 +866,15 @@ impl Endpoint for CheckpointSource {
         let latest = checkpoints
             .iter()
             .rev()
-            .find(|c| c.checkpoint.as_ref().is_some_and(|cp| cp.superseded_at.is_none()))
+            .find(|c| {
+                c.checkpoint
+                    .as_ref()
+                    .is_some_and(|cp| cp.superseded_at.is_none())
+            })
             .copied();
-        let earlier = checkpoints.len().saturating_sub(usize::from(latest.is_some()));
+        let earlier = checkpoints
+            .len()
+            .saturating_sub(usize::from(latest.is_some()));
         let graph = client.ledger().graph();
         let repr = match want {
             JSON => json_repr(json::render(&Answer {

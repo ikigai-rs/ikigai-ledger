@@ -200,10 +200,10 @@ pub(crate) fn shape_of(iri: &str, noun: &'static str) -> Result<Shape> {
                     let Term::Literal(l) = &object else {
                         return Err(broken("a pattern that is not a literal".into()));
                     };
-                    property.pattern = Some(
-                        regex::Regex::new(l.value())
-                            .map_err(|e| broken(format!("a pattern that does not compile: {e}")))?,
-                    );
+                    property.pattern =
+                        Some(regex::Regex::new(l.value()).map_err(|e| {
+                            broken(format!("a pattern that does not compile: {e}"))
+                        })?);
                 }
                 "name" => {}
                 "in" => {
@@ -302,7 +302,9 @@ pub(crate) fn check_named(
             .collect();
         let name = said(&property.path);
         if values.len() < property.min_count {
-            return Err(refuse(format!("{noun} needs {name}, and this one has none")));
+            return Err(refuse(format!(
+                "{noun} needs {name}, and this one has none"
+            )));
         }
         if let Some(max) = property.max_count {
             if values.len() > max {
