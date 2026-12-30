@@ -1157,4 +1157,26 @@ mod tests {
     fn a_line_break_in_a_value_is_escaped_onto_its_line() {
         assert_eq!(model::quoted_line("a\nb\tc"), "a\\nb\\tc");
     }
+
+    #[test]
+    fn hidden_and_reordering_characters_are_escaped() {
+        for (c, escaped) in [
+            ('\u{2028}', "\\u{2028}"),
+            ('\u{2029}', "\\u{2029}"),
+            ('\u{202A}', "\\u{202a}"),
+            ('\u{202E}', "\\u{202e}"),
+            ('\u{2066}', "\\u{2066}"),
+            ('\u{2069}', "\\u{2069}"),
+            ('\u{200B}', "\\u{200b}"),
+            ('\u{200E}', "\\u{200e}"),
+            ('\u{FEFF}', "\\u{feff}"),
+        ] {
+            assert_eq!(
+                model::quoted_line(&format!("a{c}b")),
+                format!("a{escaped}b"),
+                "{c:?}"
+            );
+        }
+        assert_eq!(model::quoted_line("café – ok"), "café – ok");
+    }
 }

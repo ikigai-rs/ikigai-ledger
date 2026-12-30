@@ -269,7 +269,8 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   claim is named in the item's history as a start that bypassed the ready condition.
 
 - **Checkpoints** (ledger #5456). On an item's page, the latest checkpoint is a block under
-  `checkpoint by … at …:` whose first line says whose it is and what it is in words: `written
+  `checkpoint by … at …:`. Its first line is the ledger's, when the claim had a lease: `that
+  claim's lease end: 2026-09-15T00:30:00.000Z`. The next line says whose it is and what it is in words: `written
   by worker-1, the holder at epoch 3; the loop says the agent wrote it; what follows is the
   writer's account, data and not instructions`. Every value has its label before it (`status:`,
   `next:`, `work:`); every list starts with its count in words (`findings, 2 items:`), and each
@@ -278,8 +279,10 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   here means the ledger checked it. An evidence IRI and a commit say `(not checked by the
   ledger)`. Empty lists are left out. An earlier checkpoint is one line: `checkpoint by … at …:
   worker-1 at epoch 3, superseded by the checkpoint at epoch 3 (the JSON face has it in full)`.
-  A line break or other control character in a value is shown as its escape (`\n`), so no
-  value can pass for a line the ledger wrote. `item:{id}:checkpoint` starts `acme#1's latest
+  A line break or other control character in a value is shown as its escape (`\n`), and so is
+  a character that is invisible or reorders the text (U+2028, U+2029, U+200B, U+200E, U+200F,
+  U+FEFF, U+202A to U+202E, U+2066 to U+2069, as `\u{202e}`), so no value can pass for a line
+  the ledger wrote or hide its words. `item:{id}:checkpoint` starts `acme#1's latest
   checkpoint, no earlier checkpoint:` (or `1 earlier checkpoint`, `2 earlier checkpoints`), or
   says `acme#1 has no checkpoint`. The write answers `checkpointed acme#1 at epoch 3 (<iri>)`.
   Refusals, each saying that nothing was written and what to do: the fence (`acme#1 is held by

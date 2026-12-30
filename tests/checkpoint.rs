@@ -1034,3 +1034,18 @@ fn preflight_refuses_a_ledger_named_checkpoint() {
         other => panic!("expected Conflict, got {other:?}"),
     }
 }
+
+/// The ledger's lease line sits above the writer's account, not inside it (ledger #5456).
+#[test]
+fn the_lease_end_is_said_above_the_writers_account() {
+    let (kernel, _clock) = held_at_epoch_3();
+    write(&kernel, "3", &first()).unwrap();
+    let plain = source(&kernel, &at("item:1:checkpoint"), &[]);
+    let lease = plain.find("    that claim's lease end: ").expect(&plain);
+    let account = plain
+        .find("what follows is the writer's account")
+        .expect(&plain);
+    let status = plain.find("    status: ").expect(&plain);
+    assert!(lease < account && account < status, "{plain}");
+    assert!(!plain.contains("ran until"), "{plain}");
+}

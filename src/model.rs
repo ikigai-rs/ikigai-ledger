@@ -1463,20 +1463,10 @@ impl Comment {
             }
             return format!(
                 "  checkpoint by {author}{committer} at {when}:\n{}    status: {}\n{}",
-                {
-                    let block = cp.plain_block("    ");
-                    // The holder line first, then the status, then the rest.
-                    let (first, _) = block.split_once('\n').unwrap_or((&block, ""));
-                    format!("{first}\n")
-                },
+                // The ledger's lines first, then the status, then the rest of the account.
+                cp.plain_head("    "),
                 quoted_line(&self.body),
-                {
-                    let block = cp.plain_block("    ");
-                    block
-                        .split_once('\n')
-                        .map(|(_, rest)| rest.to_string())
-                        .unwrap_or_default()
-                }
+                cp.plain_body("    ")
             );
         }
         format!(
@@ -4661,13 +4651,31 @@ pub struct CheckpointFinding {
 pub fn quoted_line(text: &str) -> String {
     text.chars()
         .flat_map(|c| {
-            if c.is_control() {
+            if c.is_control() || hidden_or_reordering(c) {
                 c.escape_default().collect::<Vec<_>>()
             } else {
                 vec![c]
             }
         })
         .collect()
+}
+
+/// A character that is invisible or reorders the text around it, so a value could hide words
+/// or show them in another order than they are stored: line and paragraph separators, the
+/// bidirectional embeddings, overrides and isolates, zero-width space, the left-to-right mark
+/// and the byte order mark (ledger #5456, third round).
+fn hidden_or_reordering(c: char) -> bool {
+    matches!(
+        c,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{FEFF}'
+    )
 }
 
 fn items_word(n: usize) -> &'static str {
@@ -4683,7 +4691,19 @@ impl Checkpoint {
     /// labels before values, every list with its count in words, every finding with its
     /// place, and `verified` said as the writer's claim (ledger #5456, ACCESSIBILITY.md).
     pub fn plain_block(&self, indent: &str) -> String {
+        format!("{}{}", self.plain_head(indent), self.plain_body(indent))
+    }
+
+    /// The ledger's own lines, above the writer's account: the claim's lease end, then the
+    /// line that introduces the account (ledger #5456, third round).
+    pub fn plain_head(&self, indent: &str) -> String {
         let mut out = String::new();
+        if let Some(until) = self.lease_until {
+            out.push_str(&format!(
+                "{indent}that claim's lease end: {}\n",
+                sparql::iso8601(until)
+            ));
+        }
         let by = if self.by == "loop" {
             "the loop says it wrote this itself"
         } else {
@@ -4695,12 +4715,12 @@ impl Checkpoint {
             quoted_line(&self.holder),
             self.epoch
         ));
-        if let Some(until) = self.lease_until {
-            out.push_str(&format!(
-                "{indent}that claim's lease ran until {}\n",
-                sparql::iso8601(until)
-            ));
-        }
+        out
+    }
+
+    /// The writer's account after its status, each line indented by `indent`.
+    pub fn plain_body(&self, indent: &str) -> String {
+        let mut out = String::new();
         out.push_str(&format!("{indent}next: {}\n", quoted_line(&self.next)));
         let code = |what: &str| match (&self.commit, &self.branch) {
             (Some(commit), Some(branch)) => format!(
