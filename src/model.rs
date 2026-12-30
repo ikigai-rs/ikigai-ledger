@@ -4301,10 +4301,24 @@ pub(crate) const DIGEST_FIELDS: [(&str, &str); 6] = [
 ];
 pub(crate) const DIGEST_VERSION: &str = "ledger-digest/1";
 
-/// The claim digest's fields (ledger #5487), framed exactly as [`DIGEST_FIELDS`] are under
-/// [`CLAIM_DIGEST_VERSION`]: the version string, then for each field in this order its
-/// lexical value's length in Unicode scalar values, a colon, and the value, an absent field
-/// being the empty string. The lease's end is left out, so a renewal does not move it.
+/// The claim digest's fields (ledger #5487), in order. See [`claim_digest_of`] for the frame.
+pub(crate) const CLAIM_DIGEST_FIELDS: [(&str, &str); 4] = [
+    ("holder", v::CLAIMED_BY),
+    ("principal", v::CLAIM_PRINCIPAL),
+    ("epoch", v::CLAIM_EPOCH),
+    ("awaiting", v::AWAITING),
+];
+pub(crate) const CLAIM_DIGEST_VERSION: &str = "ledger-claim-digest/1";
+
+/// The claim digest of these lexical values (ledger #5487): what a client in another language
+/// computes from an item's JSON face to check `claim_digest`, framed exactly as `digest` is.
+///
+/// The fields, in this order: the holder (`claim.holder`), the principal (`claim.principal`),
+/// the claim epoch (`claim.epoch`, in decimal) and what the item awaits (`awaiting` as its IRI:
+/// `dispatcher` is urn:iki:ledger:awaiting:dispatcher and `person` is
+/// urn:iki:ledger:awaiting:person). The frame is the version string `ledger-claim-digest/1`,
+/// then for each field its length in Unicode scalar values, a colon, and the value, an absent
+/// field being the empty string. The lease's end is left out, so a renewal does not move it.
 ///
 /// ```
 /// use sha2::{Digest, Sha256};
@@ -4314,25 +4328,13 @@ pub(crate) const DIGEST_VERSION: &str = "ledger-digest/1";
 ///     format!("sha256:{:x}", Sha256::digest(framed)),
 ///     ikigai_ledger::model::claim_digest_of(&[None, None, None, None]),
 /// );
-/// // A claim: the JSON face's `claim.holder`, `claim.principal`, `claim.epoch` (in
-/// // decimal), and `awaiting` as its IRI: `dispatcher` is urn:iki:ledger:awaiting:dispatcher
-/// // and `person` is urn:iki:ledger:awaiting:person.
+/// // A claim at epoch 3.
 /// let framed = "ledger-claim-digest/16:worker0:1:30:";
 /// assert_eq!(
 ///     format!("sha256:{:x}", Sha256::digest(framed)),
 ///     ikigai_ledger::model::claim_digest_of(&[Some("worker"), None, Some("3"), None]),
 /// );
 /// ```
-pub(crate) const CLAIM_DIGEST_FIELDS: [(&str, &str); 4] = [
-    ("holder", v::CLAIMED_BY),
-    ("principal", v::CLAIM_PRINCIPAL),
-    ("epoch", v::CLAIM_EPOCH),
-    ("awaiting", v::AWAITING),
-];
-pub(crate) const CLAIM_DIGEST_VERSION: &str = "ledger-claim-digest/1";
-
-/// The claim digest of these lexical values, in [`CLAIM_DIGEST_FIELDS`] order: what a client
-/// in another language computes from an item's JSON face to check `claim_digest`.
 pub fn claim_digest_of(values: &[Option<&str>; 4]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
