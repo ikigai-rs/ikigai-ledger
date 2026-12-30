@@ -14,10 +14,26 @@
   unclaimed item has one claim digest whatever its past, and a close with it is accepted
   after a claim and release in between.
   `digest` does not change. Tests: `tests/close_race/claim_digest.rs`.
+- The doctor's `priority-duplicate` check lists an item holding more than one priority, with
+  the remedy: set the priority again, which keeps one value. Nothing is rewritten.
+
+### Fixed
+
+- An item holding more than one value of a single-valued field reads the same whatever order
+  the store returns its rows in (ledger #5112). Until now the first row decided, so the rule
+  depended on the store. The rule now, applied in Rust after the rows are read: for priority,
+  the most urgent value (the lowest number); for status, open when any value is open; for
+  every other single-valued field, the value that sorts first. An item with one value of
+  each, which every current writer leaves, reads exactly as before.
+- `next`'s readiness read starts from the open items rather than testing every item. A cold
+  `next` with no filter takes 13% less at 20,000 open items with four closed for each, and
+  26% less on a queue of 537 open and 12,888 closed; the list of ledgers 11% and 20% less
+  (`docs/next-profile.md`). Every answer is the same: `tests/next_open_lead_oracle.rs`
+  compares each face, filter and `limit=` with the read it replaced.
 
 ### Upgrade from older versions
 
-- Nothing stored changes; no migration runs. An older client ignores the new field. An older
+- Nothing stored changes; no migration runs. An older client ignores `claim_digest`. An older
   ledger refuses `if_claim_digest` by name, so a client must look for the argument in the close
   action's contract (its Meta) before sending one. Redeploy the vocabulary at `/ns/ledger` for
   the new term `ledger:claimDigest`.

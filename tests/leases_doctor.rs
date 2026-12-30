@@ -630,7 +630,8 @@ fn a_clean_ledger_has_a_clean_bill() {
             "two-states",
             "awaiting-closed",
             "awaiting-stale",
-            "question-stale"
+            "question-stale",
+            "priority-duplicate"
         ])
     );
     let plain = source(&kernel, "urn:iki:ledger:doctor", &[]);
@@ -1074,4 +1075,45 @@ fn a_new_legacy_handback_after_an_answer_is_still_detected() {
     );
     clock.advance(3 * 24 * 60 * MINUTE);
     assert_eq!(findings(&kernel), [("awaiting-stale".to_string(), 1)]);
+}
+
+// ------------------------------------------------------------ priority-duplicate
+
+/// An item holding two priorities (ledger #5112) ranks by the more urgent one, whatever order
+/// the store returns them in, and the doctor lists it with the remedy; setting the priority
+/// again keeps one value and clears it.
+#[test]
+fn an_item_with_two_priorities_ranks_by_the_more_urgent_and_the_doctor_lists_it() {
+    let (kernel, _clock) = hand_kernel();
+    append(&kernel, "urgent", &[("priority", "2")]);
+    append(&kernel, "doubled", &[("priority", "4")]);
+    let next = next_json(&kernel);
+    assert_eq!(next["ranking"][0]["item"]["number"], 1, "{next}");
+    let iri = next["ranking"][1]["item"]["iri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    raw(
+        &kernel,
+        &format!("<{iri}> <https://ikigai-rs.dev/ns/ledger#priority> 1 ."),
+    );
+    let next = next_json(&kernel);
+    assert_eq!(next["ranking"][0]["item"]["number"], 2, "{next}");
+    assert_eq!(next["ranking"][0]["item"]["priority"], 1, "{next}");
+    assert_eq!(
+        findings(&kernel),
+        vec![("priority-duplicate".to_string(), 2)]
+    );
+    let plain = source(&kernel, "urn:iki:ledger:doctor", &[]);
+    assert!(
+        plain
+            .contains("#2 holds 2 priorities (1 and 4); the ledger ranks it by the most urgent, 1"),
+        "{plain}"
+    );
+    assert!(
+        plain.contains("set the priority again, which keeps one value (`sink urn:iki:ledger:item:2 priority=<0 to 4>`)"),
+        "{plain}"
+    );
+    sink(&kernel, "urn:iki:ledger:item:2", &[("priority", "1")]);
+    assert_eq!(findings(&kernel), Vec::<(String, i64)>::new());
 }

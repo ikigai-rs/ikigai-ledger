@@ -1230,3 +1230,89 @@ fn next_narrowed() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+/// Ledger #5112: what starting the readiness read from the open items saves. Times a cold
+/// `next` with no filter (plain face) and a cold `urn:iki:ledger:ledgers` (the list of
+/// ledgers, which runs the readiness read for each ledger) after a write, at 20,000 open
+/// items with one and with four closed for each, and at the operator's queue (537 open,
+/// 24 closed for each: 12,888), where `next kind=<the rare class> limit=0` is timed too.
+///
+/// The stores are kept under `NEXT_PROFILE_DIR` (an absolute path) between runs, so that two
+/// builds (main and a branch) time the same files in turns. `NEXT_PROFILE_RUNS` (default 3)
+/// cold calls per request per run; each prints a `SAMPLE` line for the caller to aggregate.
+/// A label, the resource and its arguments.
+type Timed<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+
+#[test]
+#[ignore]
+fn next_open_lead() {
+    let dir = std::env::var("NEXT_PROFILE_DIR").expect("NEXT_PROFILE_DIR");
+    let runs: usize = std::env::var("NEXT_PROFILE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let only = std::env::var("NEXT_PROFILE_SHAPES").ok();
+    let cases = [
+        ("20000x1", Shape::queue(20000)),
+        (
+            "20000x4",
+            Shape {
+                closed_per_open: 4,
+                ..Shape::queue(20000)
+            },
+        ),
+        (
+            "operator",
+            Shape {
+                rare: true,
+                closed_per_open: 24,
+                ..Shape::queue(537)
+            },
+        ),
+    ];
+    for (name, shape) in cases {
+        if only
+            .as_deref()
+            .is_some_and(|o| !o.split(',').any(|w| w == name))
+        {
+            continue;
+        }
+        let path = std::path::PathBuf::from(format!("{dir}/{name}"));
+        let marker = path.join("filled-by-next-open-lead");
+        let fresh = !marker.exists();
+        if fresh {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+        let store = ikigai_store::DurableStore::open(&path).unwrap();
+        if fresh {
+            let start = Instant::now();
+            fill(&kernel_over(store.clone()), &shape);
+            std::fs::write(&marker, "").unwrap();
+            eprintln!("filled {name} in {:?}", start.elapsed());
+        }
+        let b = bench(&store, true);
+        let mut requests: Vec<Timed> = vec![("next", "urn:iki:ledger:next", vec![])];
+        if shape.rare {
+            requests.push((
+                "next kind=Rare limit=0",
+                "urn:iki:ledger:next",
+                vec![("kind", "urn:example:ledger:Rare"), ("limit", "0")],
+            ));
+        }
+        requests.push(("ledgers", "urn:iki:ledger:ledgers", vec![]));
+        // One untimed call each, so the first sample is not the process's first read.
+        for (_, resource, args) in &requests {
+            touch(&b.kernel, 0);
+            try_verb(&b.kernel, Verb::Source, resource, args).unwrap();
+        }
+        for run in 0..runs {
+            for (label, resource, args) in &requests {
+                touch(&b.kernel, run + 1);
+                let start = Instant::now();
+                try_verb(&b.kernel, Verb::Source, resource, args)
+                    .unwrap_or_else(|e| panic!("{label}: {e}"));
+                println!("SAMPLE\t{name}\t{label}\t{}", ms(start.elapsed()));
+            }
+        }
+    }
+}
