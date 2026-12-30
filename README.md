@@ -2899,6 +2899,7 @@ ledger's lifecycle filled in as terms:
 | `lease-expired` | a claim whose lease ran out, judged on the kernel's clock; not while its holder's question waits for a person (since 0.28.2) |
 | `unknown-state` | a `ledger:state` the ledger's lifecycle does not declare (a hand edit, an import, a ledger whose lifecycle changed) |
 | `two-states` | an item holding more than one state, which only a raw store write can produce |
+| `priority-duplicate` | an item holding more than one priority, which only a raw store write can produce; it ranks by the most urgent, and setting the priority again keeps one |
 | `awaiting-closed` | a closed item still marked `ledger:awaiting` (since 0.8.0): a close clears a hand-back, so only a raw store write leaves one |
 | `awaiting-stale` | an open hand-back waiting strictly longer than `awaiting-age` (default `24h`, since 0.13.1); names its wait and asks the dispatcher to check the evidence, then close or reject |
 | `question-stale` | a question waiting for an answer strictly longer than `question-age` (default `24h`, since 0.28.2), by the question's own age; names the note that answers it |

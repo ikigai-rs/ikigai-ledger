@@ -938,7 +938,7 @@ impl Endpoint for LifecycleEndpoint {
 /// The doctor's stored queries, in the order they run and report. Each is a SELECT over one
 /// ledger's graph with `$GRAPH`, `$IN_FLIGHT`, `$STATES` and `$NOW` filled in as RDF terms, and
 /// `$IN_GRACE` and `$GRACE_ENDS` with the grace after an answer (ledger #5301).
-const CHECKS: [(&str, &str); 8] = [
+const CHECKS: [(&str, &str); 9] = [
     ("orphaned", include_str!("../doctor/orphaned.rq")),
     ("abandoned", include_str!("../doctor/abandoned.rq")),
     ("lease-expired", include_str!("../doctor/lease_expired.rq")),
@@ -955,6 +955,10 @@ const CHECKS: [(&str, &str); 8] = [
     (
         "question-stale",
         include_str!("../doctor/question_stale.rq"),
+    ),
+    (
+        "priority-duplicate",
+        include_str!("../doctor/priority_duplicate.rq"),
     ),
 ];
 
@@ -1237,6 +1241,32 @@ impl Endpoint for DoctorEndpoint {
                             ledger.graph()
                         ),
                     ),
+                    "priority-duplicate" => {
+                        let mut values: Vec<i64> = rows
+                            .iter()
+                            .filter_map(|r| r.get("priority").and_then(|b| b.as_i64()))
+                            .collect();
+                        values.sort_unstable();
+                        values.dedup();
+                        let listed = values
+                            .iter()
+                            .map(i64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" and ");
+                        (
+                            format!(
+                                "{short} holds {} priorities ({listed}); the ledger ranks it by \
+                                 the most urgent, {}",
+                                values.len(),
+                                values.first().map_or("?".to_string(), i64::to_string)
+                            ),
+                            format!(
+                                "set the priority again, which keeps one value \
+                                 (`sink {} priority=<0 to 4>`)",
+                                ledger.resource(&format!("item:{number}"))
+                            ),
+                        )
+                    }
                     _ => (
                         format!(
                             "{short} holds {} states ({}); a transition is one compare-and-set, \

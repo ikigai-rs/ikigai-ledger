@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- An item holding more than one value of a single-valued field reads the same whatever order
+  the store returns its rows in (ledger #5112). Until now the first row decided, so the rule
+  depended on the store. The rule now, applied in Rust after the rows are read: for priority,
+  the most urgent value (the lowest number); for status, open when any value is open; for
+  every other single-valued field, the value that sorts first. An item with one value of
+  each, which every current writer leaves, reads exactly as before.
+- `next`'s readiness read starts from the open items rather than testing every item.
+
+### Added
+
+- The doctor's `priority-duplicate` check lists an item holding more than one priority, with
+  the remedy: set the priority again, which keeps one value. Nothing is rewritten.
+
+### Upgrade from older versions
+
+- Nothing stored changes; no migration is needed.
+
 ## 0.28.5
 
 ### Fixed
