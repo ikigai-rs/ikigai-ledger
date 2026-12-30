@@ -4197,14 +4197,14 @@ pub struct CommentPage {
 /// when it is given, ending before the comment whose text would take the page's text past
 /// `max_bytes` but always holding one.
 ///
-/// ★ **The one order, reversed** (ledger #5496): [`commit_order`] descending, every key of it,
+/// ★ **The one order, reversed** (ledger #5496): `commit_order` descending, every key of it,
 /// so ties fall exactly the other way from [`load_comments`]. `before` is a position in that
 /// order, so a comment written while somebody pages is newer than every cursor and never
 /// moves an older one: none repeats and none is skipped.
 ///
 /// ★ **The page is chosen before any text is read.** The first query orders the item's
 /// comments by revision, stamp and IRI and keeps `limit + 1` of them, projecting only their
-/// IRIs; the second reads every field of those alone ([`load_comments_among`]). The comments
+/// IRIs; the second reads every field of those alone (`load_comments_among`). The comments
 /// the page leaves out are never decoded, so an item whose comments hold megabytes answers a
 /// page in the time its keys take to sort. ⚠ The `max_bytes` cut is made after the second
 /// read, over at most `limit` texts.
