@@ -331,7 +331,7 @@ impl Endpoint for HistoryEndpoint {
     }
 
     fn describe(&self) -> Description {
-        Description::new("ledger-item-history")
+        shared_by_scope_set(Description::new("ledger-item-history")
             .title("An item's history")
             .summary(
                 "Every event on one item, oldest first: its claims, releases, closes with their \
@@ -354,6 +354,6 @@ impl Endpoint for HistoryEndpoint {
                     .input(as_arg(&HISTORY_FACES))
                     .output(PLAIN)
                     .output(JSON),
-            ))
+            )))
     }
 }

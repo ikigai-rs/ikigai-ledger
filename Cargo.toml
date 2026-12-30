@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-ledger"
-version = "0.28.5"
+version = "0.28.6"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 authors = ["Brian Sletten <brian.sletten@gmail.com>"]
@@ -37,7 +37,7 @@ description = "The work ledger for ikigai: NAMED ledgers — one named graph and
 # read uncacheable, and `next`, `stalled`, `counts`, the doctor and a wait queue now read
 # `pinned_now`/`clock_pinned` or `operational_now` instead, all present in 0.5.7 (checked with
 # `cargo check --lib` against 0.5.7). The fix is NEEDED from 0.5.9 on, not REQUIRED by it.
-ikigai-core = "0.5.7"
+ikigai-core = "0.5.19"
 # The store's namespace, capability constants and term constructors, named rather than
 # copied: this crate declares `urn:cap:store:{read,write}:graph:*` on its own actions
 # because a ledger read and write really do need them (sub-requests carry the CALLER's

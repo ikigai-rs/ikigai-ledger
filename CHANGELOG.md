@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased: 0.28.6 (patch)
+
+### Changed
+
+- Nine reads now say their answer does not depend on who asks (ledger #5017; shared answers,
+  2 of 3): `items`, `count`, `counts`, `item:{id}`, `item:{id}:history`, `doctor`, `ledgers`,
+  `policy:{name}` and `lifecycle:{name}`, in the bare and the named-ledger forms. Each declares
+  `Sharing::ScopeSet` on its `Source`. Two callers whose grants hold the same scopes, apart
+  from the principal, now share one cached answer. The kernel runs these reads with the
+  principal removed, so nothing below them can read who asked. The cache key is still the
+  caller's whole scope set without the principal, so a caller with a different grant never
+  gets another caller's answer. `next`, claims, a claim's notes and every write are not
+  declared. Tests: `tests/shared_answers.rs`.
+- Requires ikigai-core 0.5.19, the first release with the declaration.
+
+### Upgrade from older versions
+
+- Nothing stored changes; no migration is needed. Redeploy the vocabulary at `/ns/ledger` for
+  its version change. A host built on ikigai-core older than 0.5.19 must upgrade it.
+
 ## 0.28.5
 
 ### Fixed
