@@ -236,7 +236,7 @@ called `default`. The capability column names the grant for **that** ledger.
 | `…:{ledger}:count` | Source | how many items the same filter admits, and nothing else | `read:{ledger}` |
 | `…:{ledger}:item:{id}` | Source · Sink · Delete · Exists | one item, edit it, delete it | `read` / `write` / `delete` of `{ledger}` |
 | `…:{ledger}:append` | Sink | file a new item | `write:{ledger}` |
-| `…:{ledger}:comment` | Sink | append a comment, optionally under your own key | `comment:{ledger}` or `write:{ledger}` |
+| `…:{ledger}:comment` | Source · Sink | a page of one item's comments, newest first / append a comment, optionally under your own key | `read:{ledger}` / `comment:{ledger}` or `write:{ledger}` |
 | `…:{ledger}:decision` | Sink | record a decision as a typed comment | `comment:{ledger}` or `write:{ledger}` |
 | `…:{ledger}:note` | Sink | a dispatch note to the holder of the item's current claim, at exactly the epoch named | `close:{ledger}` or `write:{ledger}`, with a principal |
 | `…:{ledger}:item:{id}:notes` | Source | the dispatch notes to the caller's current claim, oldest first | `read:{ledger}`, acting as the claim's principal |
@@ -1526,7 +1526,7 @@ source urn:iki:ledger:next limit=10 omit=body comments=none as=application/json
 The documents stay schema 1: an omitted `body` is `""`, omitted `comments` are `[]` (or the
 one latest comment), and an omitted `attribution` is absent (`null`), on the item and on any
 comment shown. Every item now ends with `omitted`, the sorted list of what that row left out,
-`[]` when nothing was (every row of `item:{id}`, and every row read without these inputs).
+`[]` when nothing was (every row read without these inputs).
 Under `comments=last` it names `comments` only when the item had more than the one shown.
 
 The work left out is not done. `comments=none` (or `omit=comments`) runs no comments query at
@@ -1539,6 +1539,52 @@ These inputs shape the JSON face only. The plain face's rows are item lines with
 comment in them, and the Turtle face is the items' triples, where a missing body would read as
 an item without one; so a shape that leaves anything out is refused on either face
 (InvalidArgument naming `as=application/json`), and the defaults are served unchanged.
+
+## Reading one item's comments a page at a time
+
+An item's comments could only be read all together, and an imported item can carry megabytes of
+them: a client that bounds its reads (the T3 adapter stops at 2 MiB) could not open one at all
+(ledger #5496). Two reads now bound it, since 0.28.6:
+
+- `item:{id}` takes `comments=` with the meaning, default and refusals it has on `items`:
+  `all` (the default; without the argument the answer is byte for byte what it was), `last`
+  (only the most recent, and the item's `omitted` says `comments` when it had more) or `none`
+  (the comments are not read). JSON face only; the plain and Turtle faces refuse `last` and
+  `none`. It takes no `omit=`.
+- `comment` answers Source: a page of one item's comments, newest first, under the grant that
+  reads the item (`read:{ledger}` and the ledger graph's read grant).
+
+```text
+source urn:iki:ledger:comment item=12 as=application/json
+source urn:iki:ledger:comment item=12 before=urn:iki:ledger:default:comment:01m… as=application/json
+```
+
+| argument | meaning |
+| --- | --- |
+| `item` | the item, in every spelling the comment Sink takes (required) |
+| `limit` | at most this many comments, 1 to 250 (default 50) |
+| `before` | a comment's IRI, the `next` of the page before: only comments older than it |
+| `max-bytes` | at most this many bytes of comment text (default 1048576); the page ends before the comment that would pass it, and always holds at least one |
+
+The JSON face (`schema` 1) is `ledger`, `item` (its IRI), `total` (every comment on the item),
+`comments` (each exactly as the item's own JSON writes it) and `next` (the `before` of the next
+page, or `null` at the end). The plain face starts with the count and the order in words
+(`#12: 50 of 812 comments, newest first:`), lists each comment as the item's detail does, and
+ends `older comments remain: read the next page with before=<iri>` or `no older comments`. The
+Turtle face is the page's comments.
+
+- **One order.** A page lists the comments in exactly the reverse of the order the item's own
+  document lists them (see "Commit order"), ties included, and `before` is a position in that
+  order. A comment written while somebody pages is newer than every page already read, so no
+  older comment repeats or is skipped.
+- **The page is chosen before any text is read.** One query sorts the item's comments by their
+  keys (revision, time, IRI) and keeps `limit + 1` IRIs; a second reads every field of those
+  alone. Leaving out megabytes of other comments costs their keys, not their text.
+- `before` naming a comment of another item, or none, is refused (InvalidArgument `before`), as
+  are a `limit` outside 1 to 250 and a `max-bytes` that is not a whole number from 1.
+- `decision` and `note`, which share `comment`'s code, answer no Source.
+- A page is cached on its ledger's graph, like the listings, and recomputed after any write to
+  that ledger, a new comment included.
 
 ## Searching bodies and comments, several words at once
 

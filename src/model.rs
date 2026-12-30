@@ -4062,12 +4062,25 @@ pub async fn find_tombstone(
 /// Either way the order is deterministic, which is what a listing owes its reader.
 /// `load_comments_for` breaks the tie the same way.
 pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<Comment>> {
+    load_comments_among(client, item, None).await
+}
+
+/// [`load_comments`], over only the comments `among` names when it is `Some` — a page's
+/// comments (ledger #5496), whose fields, text included, are read for them alone.
+async fn load_comments_among(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    among: Option<&str>,
+) -> Result<Vec<Comment>> {
     let query = format!(
         "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
         client.in_graph(&format!(
-            "?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
+            "{among}?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
              OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\
              OPTIONAL {{ ?comment <{rejects}> ?rejects }}\n{note}\n{decision}",
+            among = among
+                .map(|values| format!("VALUES ?comment {{ {values} }}\n"))
+                .unwrap_or_default(),
             note = note_optional("?comment"),
             decision = decision_optional("?comment"),
             provenance = comment_provenance("?comment"),
@@ -4110,6 +4123,172 @@ pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<V
         gather_comment(&mut comments, comment);
     }
     Ok(comments)
+}
+
+/// One page of an item's comments, newest first (ledger #5496): `comment` with `before=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentPage {
+    /// Every comment on the item, not only this page's.
+    pub total: u64,
+    /// This page's comments, newest first.
+    pub comments: Vec<Comment>,
+    /// The `before` of the next page: the IRI of this page's oldest comment, when older ones
+    /// remain; `None` at the end.
+    pub next: Option<String>,
+}
+
+/// A page of `item`'s comments: at most `limit` of them, newest first, older than `before`
+/// when it is given, ending before the comment whose text would take the page's text past
+/// `max_bytes` but always holding one.
+///
+/// ★ **The one order, reversed** (ledger #5496): [`commit_order`] descending, every key of it,
+/// so ties fall exactly the other way from [`load_comments`]. `before` is a position in that
+/// order, so a comment written while somebody pages is newer than every cursor and never
+/// moves an older one: none repeats and none is skipped.
+///
+/// ★ **The page is chosen before any text is read.** The first query orders the item's
+/// comments by revision, stamp and IRI and keeps `limit + 1` of them, projecting only their
+/// IRIs; the second reads every field of those alone ([`load_comments_among`]). The comments
+/// the page leaves out are never decoded, so an item whose comments hold megabytes answers a
+/// page in the time its keys take to sort. ⚠ The `max_bytes` cut is made after the second
+/// read, over at most `limit` texts.
+///
+/// `before` naming no comment of `item` (another item's, or none) is refused.
+pub async fn comment_page(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    before: Option<&str>,
+    limit: usize,
+    max_bytes: u64,
+) -> Result<CommentPage> {
+    let subject = sparql::iri(item, "item")?;
+    let total = client
+        .select(&format!(
+            "SELECT (COUNT(DISTINCT ?comment) AS ?n) WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "?comment <{}> {subject} ; <{}> ?body ; <{}> ?created .",
+                v::ON_ITEM,
+                v::BODY,
+                v::ext::CREATED
+            ))
+        ))
+        .await?
+        .first()
+        .and_then(|row| row.get("n"))
+        .and_then(|n| n.value.parse::<u64>().ok())
+        .unwrap_or_default();
+    // Where `before` stands in the order: its revision, when it has one.
+    let cursor = match before {
+        None => None,
+        Some(before) => {
+            let named = sparql::iri(before, "before")?;
+            let rows = client
+                .select(&format!(
+                    "SELECT ?rev WHERE {{ {} }} LIMIT 1",
+                    client.in_graph(&format!(
+                        "{named} <{}> {subject} ; <{}> ?body ; <{}> ?created .\n\
+                         OPTIONAL {{ {named} <{}> ?rev }}",
+                        v::ON_ITEM,
+                        v::BODY,
+                        v::ext::CREATED,
+                        v::ITEM_REVISION
+                    ))
+                ))
+                .await?;
+            let Some(row) = rows.first() else {
+                return Err(Error::InvalidArgument {
+                    name: "before".to_string(),
+                    detail: format!(
+                        "`{before}` is not a comment on `{item}`: `before` takes the IRI of one \
+                         of this item's comments, the `next` of the page before, and nothing \
+                         was read"
+                    ),
+                });
+            };
+            Some((named, row.contains_key("rev")))
+        }
+    };
+    // Older than the cursor in `commit_order`: (has a revision, revision, created, IRI).
+    let older = match &cursor {
+        None => String::new(),
+        Some((named, revised)) => {
+            let same_time = format!(
+                "(?created < ?cCreated || (?created = ?cCreated && STR(?comment) < STR({named})))"
+            );
+            let condition = if *revised {
+                format!(
+                    "(!BOUND(?itemRevision) || ?itemRevision < ?cRev || \
+                     (?itemRevision = ?cRev && {same_time}))"
+                )
+            } else {
+                format!("(!BOUND(?itemRevision) && {same_time})")
+            };
+            format!(
+                "{named} <{}> ?cCreated .\nOPTIONAL {{ {named} <{}> ?cRev }}\nFILTER({condition})",
+                v::ext::CREATED,
+                v::ITEM_REVISION
+            )
+        }
+    };
+    let rows = client
+        .select(&format!(
+            "SELECT ?comment WHERE {{ {} }} ORDER BY DESC(BOUND(?itemRevision)) \
+             DESC(?itemRevision) DESC(?created) DESC(?comment) LIMIT {}",
+            client.in_graph(&format!(
+                "?comment <{}> {subject} ; <{}> ?body ; <{}> ?created .\n\
+                 OPTIONAL {{ ?comment <{}> ?itemRevision }}\n{older}",
+                v::ON_ITEM,
+                v::BODY,
+                v::ext::CREATED,
+                v::ITEM_REVISION
+            )),
+            limit + 1
+        ))
+        .await?;
+    let mut chosen: Vec<String> = Vec::new();
+    for row in &rows {
+        if let Some(comment) = row.get("comment") {
+            if !chosen.contains(&comment.value) {
+                chosen.push(comment.value.clone());
+            }
+        }
+    }
+    let mut more = chosen.len() > limit;
+    chosen.truncate(limit);
+    if chosen.is_empty() {
+        return Ok(CommentPage {
+            total,
+            comments: Vec::new(),
+            next: None,
+        });
+    }
+    let values = chosen
+        .iter()
+        .map(|iri| sparql::iri(iri, "comment"))
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
+    let mut loaded = load_comments_among(client, item, Some(&values)).await?;
+    // Newest first: the reverse of the read's own order, which is the item's.
+    loaded.reverse();
+    let mut comments = Vec::new();
+    let mut bytes = 0u64;
+    for comment in loaded {
+        let size = comment.body.len() as u64;
+        if !comments.is_empty() && bytes + size > max_bytes {
+            more = true;
+            break;
+        }
+        bytes += size;
+        comments.push(comment);
+    }
+    let next = more
+        .then(|| comments.last().map(|c| c.iri.clone()))
+        .flatten();
+    Ok(CommentPage {
+        total,
+        comments,
+        next,
+    })
 }
 
 /// The OPTIONALs that read a comment's committer, its author's source and a claimed

@@ -1,0 +1,586 @@
+//! **One item's comments, a page at a time** (ledger #5496).
+//!
+//! An item's comments could only be read all together: `item:{id}` took no argument about
+//! them, and `items` and `next` took `comments=all|last|none`, never a page. An operator brought
+//! in items with 7 to 8 MB of comments each, and a client that bounds its reads (2 MiB) could
+//! not open one at all. `comment` now answers Source: a page of one item's comments, newest
+//! first, in the reverse of the item's own order, bounded by `limit` and `max-bytes`, with
+//! `before` for the next page. `item:{id}` takes `comments=` as `items` does.
+//!
+//! Each test here failed before the change: `comment` answered only Sink, and `item:{id}`
+//! ignored `comments=`.
+
+mod common;
+
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use common::*;
+use ikigai_core::{Capability, Error, Iri, Kernel, Request, TraceEvent, Tracer, Verb};
+
+const PAGE: &str = "urn:iki:ledger:comment";
+const MIB: usize = 1024 * 1024;
+
+fn json(kernel: &Kernel, iri: &str, args: &[(&str, &str)]) -> (serde_json::Value, usize) {
+    let mut all = vec![("as", "application/json")];
+    all.extend_from_slice(args);
+    let text = source(kernel, iri, &all);
+    let size = text.len();
+    (
+        serde_json::from_str(&text).expect("the JSON face parses"),
+        size,
+    )
+}
+
+fn ids(doc: &serde_json::Value) -> Vec<String> {
+    doc.as_array()
+        .expect("a list of comments")
+        .iter()
+        .map(|c| c["id"].as_str().expect("an id").to_string())
+        .collect()
+}
+
+/// Every comment on `item`, as the item's own JSON lists them.
+fn item_order(kernel: &Kernel, item: &str) -> Vec<String> {
+    let (doc, _) = json(kernel, &format!("urn:iki:ledger:item:{item}"), &[]);
+    ids(&doc["item"]["comments"])
+}
+
+/// Read every page of `item`'s comments, calling `between` after each page, and hand back the
+/// ids in the order the pages gave them, and each answer's size.
+fn read_all_pages(
+    kernel: &Kernel,
+    item: &str,
+    extra: &[(&str, &str)],
+    mut between: impl FnMut(usize),
+) -> (Vec<String>, Vec<usize>) {
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    let mut before: Option<String> = None;
+    for page in 0.. {
+        let mut args = vec![("item", item)];
+        args.extend_from_slice(extra);
+        if let Some(before) = &before {
+            args.push(("before", before));
+        }
+        let (doc, size) = json(kernel, PAGE, &args);
+        sizes.push(size);
+        assert_eq!(doc["schema"], 1);
+        assert_eq!(doc["ledger"], "default");
+        let got = ids(&doc["comments"]);
+        assert!(!got.is_empty(), "page {page} holds at least one comment");
+        seen.extend(got);
+        between(page);
+        match doc["next"].as_str() {
+            Some(next) => {
+                assert_eq!(Some(next), seen.last().map(String::as_str));
+                before = Some(next.to_string());
+            }
+            None => break,
+        }
+        assert!(page < 1_000, "paging does not end");
+    }
+    (seen, sizes)
+}
+
+/// ★ The report: an item with 8 MB of comments is read whole by pages, every answer under the
+/// T3 adapter's 2 MiB, newest first, none missing or repeated, also with a comment written
+/// halfway through.
+#[test]
+fn an_item_with_eight_megabytes_of_comments_reads_by_pages_under_two_mebibytes() {
+    let kernel = kernel();
+    append(&kernel, "An imported item with a long history", &[]);
+    // 128 comments of 64 KiB: 8 MiB of text.
+    for n in 0..128 {
+        let text = format!("comment {n:03} {}", "x".repeat(64 * 1024 - 12));
+        sink(&kernel, PAGE, &[("item", "#1"), ("content", &text)]);
+    }
+    let order = item_order(&kernel, "1");
+    assert_eq!(order.len(), 128);
+    let newest_first: Vec<String> = order.iter().rev().cloned().collect();
+
+    let (seen, sizes) = read_all_pages(&kernel, "#1", &[], |_| {});
+    assert_eq!(seen, newest_first, "every comment, newest first, once");
+    assert!(sizes.iter().all(|s| *s < 2 * MIB), "page sizes {sizes:?}");
+    assert!(sizes.len() > 4, "8 MiB took {} pages", sizes.len());
+
+    // A comment written while somebody pages: it is newer than every page already read, so it
+    // never shows up in an older one, and no older comment repeats or is skipped.
+    let mut written = false;
+    let (seen, sizes) = read_all_pages(&kernel, "#1", &[], |page| {
+        if page == 3 {
+            sink(
+                &kernel,
+                PAGE,
+                &[("item", "#1"), ("content", "written while somebody paged")],
+            );
+            written = true;
+        }
+    });
+    assert!(written);
+    assert_eq!(seen, newest_first, "the pages after the write");
+    assert!(sizes.iter().all(|s| *s < 2 * MIB), "page sizes {sizes:?}");
+    // And the next reader sees it first.
+    let (doc, _) = json(&kernel, PAGE, &[("item", "#1"), ("limit", "1")]);
+    assert_eq!(doc["total"], 129);
+    assert_eq!(doc["comments"][0]["text"], "written while somebody paged");
+}
+
+/// `limit` and `max-bytes` both bound a page, `max-bytes` never below one comment, and a page's
+/// comment is exactly what the item's own JSON writes for it.
+#[test]
+fn a_page_is_bounded_by_limit_and_bytes_and_its_comments_are_the_items_own() {
+    let kernel = kernel();
+    append(&kernel, "Short and long", &[]);
+    for n in 0..7 {
+        sink(
+            &kernel,
+            PAGE,
+            &[
+                ("item", "1"),
+                ("content", &format!("c{n} {}", "y".repeat(100))),
+            ],
+        );
+    }
+    let (item, _) = json(&kernel, "urn:iki:ledger:item:1", &[]);
+    let all = item["item"]["comments"].as_array().unwrap().clone();
+
+    let (page, _) = json(&kernel, PAGE, &[("item", "#1"), ("limit", "3")]);
+    assert_eq!(page["total"], 7);
+    assert_eq!(page["item"], item["item"]["iri"]);
+    let expected: Vec<serde_json::Value> = all.iter().rev().take(3).cloned().collect();
+    assert_eq!(page["comments"].as_array().unwrap(), &expected);
+    assert_eq!(page["next"], expected[2]["id"]);
+
+    // 250 bytes holds two 104-byte texts, not three; 1 byte still holds one.
+    let (page, _) = json(&kernel, PAGE, &[("item", "1"), ("max-bytes", "250")]);
+    assert_eq!(ids(&page["comments"]).len(), 2);
+    let (page, _) = json(&kernel, PAGE, &[("item", "1"), ("max-bytes", "1")]);
+    assert_eq!(ids(&page["comments"]).len(), 1);
+    assert_eq!(page["next"], page["comments"][0]["id"]);
+
+    // The whole set in one page ends with null.
+    let (page, _) = json(&kernel, PAGE, &[("item", "1"), ("limit", "250")]);
+    assert_eq!(ids(&page["comments"]).len(), 7);
+    assert!(page["next"].is_null());
+
+    // Every spelling the Sink takes.
+    let iri = item["item"]["iri"].as_str().unwrap().to_string();
+    for spelling in ["1", "#1", iri.as_str()] {
+        let (page, _) = json(&kernel, PAGE, &[("item", spelling), ("limit", "1")]);
+        assert_eq!(page["total"], 7, "item={spelling}");
+    }
+}
+
+/// Comments in one millisecond come back in exactly the reverse of the item's order: the one
+/// order, ties included.
+#[test]
+fn ties_fall_in_the_reverse_of_the_items_order() {
+    use ikigai_core::{Clock, Fallback, Space, Time};
+    use ikigai_store::DurableStore;
+    struct Frozen;
+    impl Clock for Frozen {
+        fn now(&self) -> Time {
+            Time::from_millis(1_789_430_400_000)
+        }
+    }
+    let space = Fallback::new(vec![
+        Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>,
+        Arc::new(ikigai_ledger::space()) as Arc<dyn Space>,
+    ]);
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(Frozen));
+    append(&kernel, "All at once", &[]);
+    for n in 0..20 {
+        sink(
+            &kernel,
+            PAGE,
+            &[("item", "1"), ("content", &format!("tied {n:02}"))],
+        );
+    }
+    let newest_first: Vec<String> = item_order(&kernel, "1").into_iter().rev().collect();
+    let (seen, _) = read_all_pages(&kernel, "1", &[("limit", "3")], |_| {});
+    assert_eq!(seen, newest_first);
+}
+
+#[test]
+fn a_before_of_another_item_or_of_nothing_is_refused() {
+    let kernel = kernel();
+    append(&kernel, "One", &[]);
+    append(&kernel, "Two", &[]);
+    sink(&kernel, PAGE, &[("item", "1"), ("content", "on one")]);
+    sink(&kernel, PAGE, &[("item", "2"), ("content", "on two")]);
+    let on_two = item_order(&kernel, "2").remove(0);
+    for before in [
+        on_two.as_str(),
+        "urn:iki:ledger:comment:nothing",
+        "not an iri",
+    ] {
+        let error = try_verb(
+            &kernel,
+            Verb::Source,
+            PAGE,
+            &[("item", "1"), ("before", before)],
+        )
+        .expect_err("refused");
+        assert!(
+            matches!(&error, Error::InvalidArgument { name, .. } if name == "before"),
+            "before={before}: {error}"
+        );
+    }
+    for limit in ["0", "251", "ten"] {
+        let error = try_verb(
+            &kernel,
+            Verb::Source,
+            PAGE,
+            &[("item", "1"), ("limit", limit)],
+        )
+        .expect_err("refused");
+        assert!(
+            matches!(&error, Error::InvalidArgument { name, .. } if name == "limit"),
+            "limit={limit}: {error}"
+        );
+    }
+    for bytes in ["0", "-1", "lots"] {
+        let error = try_verb(
+            &kernel,
+            Verb::Source,
+            PAGE,
+            &[("item", "1"), ("max-bytes", bytes)],
+        )
+        .expect_err("refused");
+        assert!(
+            matches!(&error, Error::InvalidArgument { name, .. } if name == "max-bytes"),
+            "max-bytes={bytes}: {error}"
+        );
+    }
+}
+
+/// The plain face says the count, the order and where the next page is in words; Turtle is the
+/// page's comments.
+#[test]
+fn the_plain_and_turtle_faces() {
+    let kernel = kernel();
+    append(&kernel, "Faces", &[]);
+    let (empty, _) = (source(&kernel, PAGE, &[("item", "1")]), ());
+    assert_eq!(empty, "#1: no comments (0 comments in all)\n");
+    for n in 0..3 {
+        sink(
+            &kernel,
+            PAGE,
+            &[("item", "1"), ("content", &format!("said {n}"))],
+        );
+    }
+    let first = source(&kernel, PAGE, &[("item", "1"), ("limit", "2")]);
+    assert!(
+        first.starts_with("#1: 2 of 3 comments, newest first:\n"),
+        "{first}"
+    );
+    assert!(first.find("said 2").unwrap() < first.find("said 1").unwrap());
+    assert!(!first.contains("said 0"));
+    let next = item_order(&kernel, "1")[1].clone();
+    assert!(
+        first.ends_with(&format!(
+            "\nolder comments remain: read the next page with before={next}\n"
+        )),
+        "{first}"
+    );
+    let last = source(&kernel, PAGE, &[("item", "1"), ("before", &next)]);
+    assert!(
+        last.starts_with(&format!(
+            "#1: 1 of 3 comments older than {next}, newest first:\n"
+        )),
+        "{last}"
+    );
+    assert!(last.contains("said 0") && last.ends_with("\nno older comments\n"));
+
+    let turtle = source(
+        &kernel,
+        PAGE,
+        &[("item", "1"), ("limit", "2"), ("as", "text/turtle")],
+    );
+    assert!(turtle.contains("said 2") && turtle.contains("said 1"));
+    assert!(!turtle.contains("said 0"), "{turtle}");
+}
+
+/// ★ A page of a 5,000-comment item does not get slower in proportion to the text it leaves
+/// out: the page is chosen by its keys, and only its own comments' text is read. Timings are
+/// printed (`--nocapture`), not asserted; the assertion is on the answer.
+#[test]
+fn a_page_of_five_thousand_comments_costs_its_own_text_not_the_items() {
+    const COMMENTS: usize = 5_000;
+    const NS: &str = "https://ikigai-rs.dev/ns/ledger#";
+    const DC: &str = "http://purl.org/dc/terms/";
+    const XSD_DATETIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
+    let kernel = kernel();
+    let mut timings = Vec::new();
+    for (number, text_size) in [(1, 16), (2, 2_048)] {
+        let item = append_iri(
+            &kernel,
+            &format!("{COMMENTS} comments of {text_size} bytes"),
+            &[],
+        );
+        let filler = "z".repeat(text_size);
+        let per_update = 300_000 / (text_size + 300);
+        let mut first = 0;
+        while first < COMMENTS {
+            let last = (first + per_update).min(COMMENTS);
+            let mut data = String::new();
+            for k in first..last {
+                let at = format!(
+                    "\"2020-02-01T{:02}:{:02}:{:02}Z\"^^<{XSD_DATETIME}>",
+                    k / 3600,
+                    (k / 60) % 60,
+                    k % 60
+                );
+                data.push_str(&format!(
+                    "<urn:iki:ledger:comment:bulk{number}x{k:06}> a <{NS}Comment> ; \
+                     <{NS}onItem> <{item}> ; <{NS}body> \"{k:06} {filler}\" ; \
+                     <{DC}created> {at} ; <{NS}itemRevision> {rev} .\n",
+                    rev = k + 10
+                ));
+            }
+            sink(
+                &kernel,
+                "urn:iki:store:graph-update",
+                &[
+                    ("graph", "urn:iki:ledger:graph:default"),
+                    (
+                        "content",
+                        &format!(
+                            "INSERT DATA {{ GRAPH <urn:iki:ledger:graph:default> {{ {data} }} }}"
+                        ),
+                    ),
+                ],
+            );
+            first = last;
+        }
+        let id = number.to_string();
+        // Warm once, then time a first page and a page from the middle, each a fresh read
+        // (`max-bytes` differs per run, so none is served from the cache).
+        let middle = format!("urn:iki:ledger:comment:bulk{number}x{:06}", COMMENTS / 2);
+        let _ = json(&kernel, PAGE, &[("item", &id), ("max-bytes", "1048000")]);
+        let mut first_page = Vec::new();
+        let mut middle_page = Vec::new();
+        for run in 0..3 {
+            let bytes = (1_048_576 - run).to_string();
+            let started = Instant::now();
+            let (doc, _) = json(&kernel, PAGE, &[("item", &id), ("max-bytes", &bytes)]);
+            first_page.push(started.elapsed());
+            assert_eq!(doc["total"], COMMENTS);
+            assert_eq!(ids(&doc["comments"]).len(), 50);
+            assert_eq!(
+                doc["comments"][0]["id"],
+                format!("urn:iki:ledger:comment:bulk{number}x{:06}", COMMENTS - 1)
+            );
+            let started = Instant::now();
+            let (doc, _) = json(
+                &kernel,
+                PAGE,
+                &[("item", &id), ("before", &middle), ("max-bytes", &bytes)],
+            );
+            middle_page.push(started.elapsed());
+            assert_eq!(
+                doc["comments"][0]["id"],
+                format!(
+                    "urn:iki:ledger:comment:bulk{number}x{:06}",
+                    COMMENTS / 2 - 1
+                )
+            );
+        }
+        let started = Instant::now();
+        let whole = source(&kernel, &format!("urn:iki:ledger:item:{id}"), &[]);
+        let whole_time = started.elapsed();
+        timings.push((
+            text_size,
+            COMMENTS * (text_size + 7),
+            first_page.into_iter().min().unwrap(),
+            middle_page.into_iter().min().unwrap(),
+            whole_time,
+            whole.len(),
+        ));
+    }
+    for (text, total, first, middle, whole, whole_len) in &timings {
+        eprintln!(
+            "{COMMENTS} comments of {text} bytes ({total} bytes of text): first page {first:?}, \
+             middle page {middle:?}; the whole item read {whole:?} ({whole_len} bytes)"
+        );
+    }
+}
+
+/// The read grant the README publishes for one ledger reads a page there, and is refused on
+/// another ledger.
+#[test]
+fn the_published_read_grant_reads_a_page_on_its_ledger_only() {
+    let kernel = kernel();
+    for ledger in ["alpha", "beta"] {
+        sink(
+            &kernel,
+            &format!("urn:iki:ledger:{ledger}:append"),
+            &[("content", "Read me")],
+        );
+        sink(
+            &kernel,
+            &format!("urn:iki:ledger:{ledger}:comment"),
+            &[("item", "1"), ("content", "a comment")],
+        );
+    }
+    let reader = Capability::scoped(["urn:cap:ledger:read:alpha".to_string(), graph_read("alpha")]);
+    let page = try_as(
+        &kernel,
+        &reader,
+        Verb::Source,
+        "urn:iki:ledger:alpha:comment",
+        &[("item", "1"), ("as", "application/json")],
+    )
+    .expect("a page on alpha");
+    assert!(page.contains("a comment"), "{page}");
+    let refused = try_as(
+        &kernel,
+        &reader,
+        Verb::Source,
+        "urn:iki:ledger:beta:comment",
+        &[("item", "1")],
+    )
+    .expect_err("refused on beta");
+    assert!(
+        matches!(refused, Error::Denied(_)),
+        "refused as a denial: {refused}"
+    );
+    // The read grant writes nothing.
+    try_as(
+        &kernel,
+        &reader,
+        Verb::Sink,
+        "urn:iki:ledger:alpha:comment",
+        &[("item", "1"), ("content", "no")],
+    )
+    .expect_err("a read grant does not comment");
+}
+
+/// `decision` shares `comment`'s code and gains no Source.
+#[test]
+fn decision_does_not_answer_source() {
+    let kernel = kernel();
+    append(&kernel, "Decided", &[]);
+    try_verb(
+        &kernel,
+        Verb::Source,
+        "urn:iki:ledger:decision",
+        &[("item", "1")],
+    )
+    .expect_err("decision answers no Source");
+}
+
+#[derive(Default)]
+struct Trace(Mutex<Vec<TraceEvent>>);
+impl Tracer for Trace {
+    fn wants_dependencies(&self) -> bool {
+        true
+    }
+    fn record(&self, event: TraceEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+/// The bytes and whether the read was a cache hit.
+fn traced(kernel: &Kernel, args: &[(&str, &str)]) -> (Vec<u8>, bool) {
+    let trace = Arc::new(Trace::default());
+    let mut request = Request::new(Verb::Source, Iri::parse(PAGE).unwrap());
+    for (name, value) in args {
+        request = request.with_arg(
+            *name,
+            ikigai_core::ArgRef::Inline(value.as_bytes().to_vec()),
+        );
+    }
+    let repr = futures::executor::block_on(kernel.issue_traced(
+        request,
+        &Capability::root(),
+        trace.clone(),
+    ))
+    .unwrap();
+    let events = trace.0.lock().unwrap();
+    (repr.bytes, events.len() == 1 && events[0].cache_hit)
+}
+
+#[test]
+fn a_cached_page_is_recomputed_after_a_new_comment() {
+    let kernel = kernel();
+    append(&kernel, "Cached", &[]);
+    sink(&kernel, PAGE, &[("item", "1"), ("content", "first")]);
+    for face in ["application/json", "text/plain", "text/turtle"] {
+        let args = [("item", "1"), ("as", face)];
+        let (before, _) = traced(&kernel, &args);
+        let (again, hit) = traced(&kernel, &args);
+        assert!(hit, "{face}: a second read is served from the cache");
+        assert_eq!(again, before);
+        sink(
+            &kernel,
+            PAGE,
+            &[("item", "1"), ("content", &format!("after {face}"))],
+        );
+        let (after, hit) = traced(&kernel, &args);
+        assert!(!hit, "{face}: recomputed after a new comment");
+        assert!(
+            String::from_utf8_lossy(&after).contains(&format!("after {face}")),
+            "{face}: the new comment is on the page"
+        );
+    }
+}
+
+/// `comments=` on the item read, as `items` reads it.
+#[test]
+fn the_item_read_takes_comments_as_items_does() {
+    let kernel = kernel();
+    append(&kernel, "Shaped", &[]);
+    for n in 0..3 {
+        sink(
+            &kernel,
+            PAGE,
+            &[("item", "1"), ("content", &format!("note {n}"))],
+        );
+    }
+    let item = "urn:iki:ledger:item:1";
+    let whole = source(&kernel, item, &[("as", "application/json")]);
+    // Without the argument, and with its default, the same bytes.
+    assert_eq!(
+        source(
+            &kernel,
+            item,
+            &[("as", "application/json"), ("comments", "all")]
+        ),
+        whole
+    );
+    assert_eq!(
+        source(&kernel, item, &[("comments", "all")]),
+        source(&kernel, item, &[])
+    );
+
+    let (last, _) = json(&kernel, item, &[("comments", "last")]);
+    let last_ids = ids(&last["item"]["comments"]);
+    assert_eq!(last_ids, vec![item_order(&kernel, "1")[2].clone()]);
+    assert_eq!(last["item"]["omitted"], serde_json::json!(["comments"]));
+    // `items` writes the same row.
+    let (listing, _) = json(&kernel, "urn:iki:ledger:items", &[("comments", "last")]);
+    assert_eq!(listing["items"][0]["comments"], last["item"]["comments"]);
+
+    let (none, _) = json(&kernel, item, &[("comments", "none")]);
+    assert!(ids(&none["item"]["comments"]).is_empty());
+
+    // The refusals `items` makes.
+    for (args, face) in [
+        (vec![("comments", "last")], "plain"),
+        (vec![("comments", "none"), ("as", "text/turtle")], "Turtle"),
+        (
+            vec![("comments", "some"), ("as", "application/json")],
+            "JSON",
+        ),
+    ] {
+        let error = try_verb(&kernel, Verb::Source, item, &args).expect_err("refused");
+        assert!(
+            matches!(&error, Error::InvalidArgument { name, .. } if name == "comments"),
+            "{face}: {error}"
+        );
+    }
+}

@@ -278,6 +278,13 @@ fn script() -> Vec<Step> {
             at("comment"),
             &[("item", "#1"), ("content", "A note on it.")],
         ),
+        // A page of #1's comments (ledger #5496), under what reading the item needs.
+        step(
+            "ledger-comment",
+            Verb::Source,
+            at("comment"),
+            &[("item", "#1"), ("limit", "1")],
+        ),
         step(
             "ledger-decision",
             Verb::Sink,

@@ -6,7 +6,7 @@
 //! urn:iki:ledger:{ledger}:items          Source              the list, filtered
 //! urn:iki:ledger:{ledger}:item:{id}      Source Sink Delete  one item, edit it, delete it
 //! urn:iki:ledger:{ledger}:append         Sink                file a new item
-//! urn:iki:ledger:{ledger}:comment        Sink                append a comment
+//! urn:iki:ledger:{ledger}:comment        Source Sink         a page of comments / append one
 //! urn:iki:ledger:{ledger}:note           Sink                a dispatcher's note to the holder
 //! urn:iki:ledger:{ledger}:close          Sink                close with a reason
 //! urn:iki:ledger:{ledger}:reopen         Sink                undo a close
@@ -2278,9 +2278,20 @@ mod listing_sort;
 /// that leaves anything out is refused there, naming the face it applies to. The defaults
 /// (`comments=all`, an empty `omit=`) change nothing and are served by every face.
 fn listing_shape(inv: &Invocation<'_>, want: &str) -> Result<json::Shape> {
-    let shape = json::Shape::parse(present_str(inv, "omit")?, present_str(inv, "comments")?)?;
+    face_shape(
+        present_str(inv, "omit")?,
+        present_str(inv, "comments")?,
+        want,
+    )
+}
+
+/// [`listing_shape`] from the arguments themselves: `item:{id}` takes `comments=` and no
+/// `omit=` (ledger #5496), and reads it through here, so its meaning and its refusals are
+/// `items`'.
+fn face_shape(omit: Option<&str>, comments: Option<&str>, want: &str) -> Result<json::Shape> {
+    let shape = json::Shape::parse(omit, comments)?;
     if want != JSON && !shape.is_whole() {
-        let name = if present_str(inv, "omit")?.is_some_and(|o| !o.trim().is_empty()) {
+        let name = if omit.is_some_and(|o| !o.trim().is_empty()) {
             "omit"
         } else {
             "comments"
@@ -2313,19 +2324,22 @@ fn shape_args(description: Description) -> Description {
                 .class(v::ext::XSD_STRING)
                 .optional(),
         )
-        .input(
-            ArgSpec::new("comments")
-                .summary(
-                    "Which comments each JSON row carries: all (default), last (only the \
-                     most recent; the row's `omitted` names comments when it had more) or \
-                     none (the comments are not read at all). JSON face only: the plain and \
-                     Turtle faces refuse last and none.",
-                )
-                .class(v::ext::XSD_STRING)
-                .one_of(json::COMMENTS_VALUES)
-                .default_value(json::COMMENTS_VALUES[0])
-                .optional(),
-        )
+        .input(comments_arg("each JSON row carries", "the row's"))
+}
+
+/// The `comments` ArgSpec: on `items` and `next` for each row, and on `item:{id}` for the item
+/// (ledger #5496), with one meaning.
+fn comments_arg(carries: &str, whose: &str) -> ArgSpec {
+    ArgSpec::new("comments")
+        .summary(format!(
+            "Which comments {carries}: all (default), last (only the most recent; \
+             {whose} `omitted` names comments when it had more) or none (the comments are not \
+             read at all). JSON face only: the plain and Turtle faces refuse last and none."
+        ))
+        .class(v::ext::XSD_STRING)
+        .one_of(json::COMMENTS_VALUES)
+        .default_value(json::COMMENTS_VALUES[0])
+        .optional()
 }
 
 // --------------------------------------------------------------------------- items
@@ -3325,6 +3339,8 @@ impl Endpoint for ItemEndpoint {
         match inv.request.verb {
             Verb::Source => {
                 let want = wanted_face(inv, &READ_FACES)?;
+                // `comments=` as `items` reads it (ledger #5496), checked before anything is.
+                let shape = face_shape(None, present_str(inv, "comments")?, want)?;
                 let mut item = require_item(&client, id).await?;
                 across::decorate(inv, &client, &mut item).await?;
                 let ready =
@@ -3351,15 +3367,10 @@ impl Endpoint for ItemEndpoint {
                         },
                         revisit: revisit_json(&client, &item, &self.kinds).await?,
                         ledger: client.ledger().name().to_string(),
-                        item: json::items(
-                            &client,
-                            &[&item],
-                            json::Shape::default(),
-                            &Filter::default(),
-                        )
-                        .await?
-                        .pop()
-                        .expect("one rendered item"),
+                        item: json::items(&client, &[&item], shape, &Filter::default())
+                            .await?
+                            .pop()
+                            .expect("one rendered item"),
                     };
                     return Ok(json_face(json::render(&doc)?));
                 }
@@ -3639,6 +3650,7 @@ impl Endpoint for ItemEndpoint {
                          for a date an import principal claimed, absent otherwise.",
                     )
                     .input(id_input())
+                    .input(comments_arg("the JSON item carries", "the item's"))
                     .input(as_arg(&READ_FACES))
                     .output(PLAIN)
                     .output(TURTLE)
@@ -5441,6 +5453,11 @@ struct CommentEndpoint {
 #[async_trait]
 impl Endpoint for CommentEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        // ★ A page of an item's comments (ledger #5496) is `comment`'s own, never `decision`'s.
+        if inv.request.verb == Verb::Source && !self.decision {
+            let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
+            return comment_page(inv, &client).await;
+        }
         if inv.request.verb != Verb::Sink {
             return Err(unsupported(self.name(), inv.request.verb));
         }
@@ -5860,7 +5877,55 @@ impl CommentEndpoint {
                 ));
         }
         Description::new(self.name())
-            .title("Comment on a ledger item")
+            .title("Comment on a ledger item, or read its comments a page at a time")
+            .action(read_action(
+                ikigai_core::ActionSpec::new(Verb::Source)
+                    .input(ledger_arg("comment"))
+                    .summary(
+                        "A page of one item's comments, newest first (since 0.28.6, ledger \
+                         #5496): the reverse of the order the item's own document lists them \
+                         in, ties included. Read the first page without `before`, then each \
+                         next with the `next` the page before gave; a comment written \
+                         meanwhile is newer than every page and moves none. JSON: `schema`, \
+                         `ledger`, `item` (its IRI), `total` (every comment on the item), \
+                         `comments` (each as the item's document writes it) and `next` (the \
+                         `before` of the next page, or null at the end). Needs what reading \
+                         the item needs.",
+                    )
+                    .input(item_arg("The item whose comments to read."))
+                    .input(
+                        ArgSpec::new("limit")
+                            .summary("At most this many comments on the page: 1 to 250, default 50.")
+                            .class(v::ext::XSD_INTEGER)
+                            .default_value("50")
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("before")
+                            .summary(
+                                "A comment's IRI, the `next` of the page before: only comments \
+                                 older than it. A comment of another item, or no comment at \
+                                 all, is refused.",
+                            )
+                            .class(v::ext::XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("max-bytes")
+                            .summary(
+                                "At most this many bytes of comment text on the page (default \
+                                 1048576): the page ends before the comment that would pass it, \
+                                 and always holds at least one comment.",
+                            )
+                            .class(v::ext::XSD_INTEGER)
+                            .default_value("1048576")
+                            .optional(),
+                    )
+                    .input(as_arg(&READ_FACES))
+                    .output(PLAIN)
+                    .output(TURTLE)
+                    .output(JSON),
+            ))
             .summary(
                 "Append a comment. Comments are append-only — there is no edit and no \
                  delete short of deleting the item, because a record that can be quietly \
@@ -6000,6 +6065,113 @@ impl CommentEndpoint {
                 CAP_ANY,
             ))
     }
+}
+
+/// The most comments one page holds, and how many it holds by default (ledger #5496).
+const COMMENT_PAGE_MOST: usize = 250;
+const COMMENT_PAGE_DEFAULT: usize = 50;
+/// How many bytes of comment text one page holds by default (ledger #5496).
+const COMMENT_PAGE_BYTES: u64 = 1_048_576;
+
+/// `comment`'s Source (ledger #5496): one page of an item's comments, newest first.
+///
+/// ★ Every argument is checked before the item is read, and the page is chosen before any
+/// comment's text is: [`model::comment_page`].
+async fn comment_page(
+    inv: &Invocation<'_>,
+    client: &StoreClient<'_, '_>,
+) -> Result<Representation> {
+    let want = wanted_face(inv, &READ_FACES)?;
+    let limit = parse_count(inv, "limit", COMMENT_PAGE_DEFAULT)?;
+    if !(1..=COMMENT_PAGE_MOST).contains(&limit) {
+        return Err(Error::InvalidArgument {
+            name: "limit".to_string(),
+            detail: format!(
+                "`{limit}` comments is not a page: a page holds 1 to {COMMENT_PAGE_MOST} \
+                 comments (default {COMMENT_PAGE_DEFAULT}), and nothing was read"
+            ),
+        });
+    }
+    let max_bytes = match inv.optional_str("max-bytes")? {
+        None => COMMENT_PAGE_BYTES,
+        Some(text) => match text.trim().parse::<u64>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                return Err(Error::InvalidArgument {
+                    name: "max-bytes".to_string(),
+                    detail: format!(
+                        "`{text}` is not a number of bytes: max-bytes takes a whole number from \
+                         1 (default {COMMENT_PAGE_BYTES}), and nothing was read"
+                    ),
+                })
+            }
+        },
+    };
+    let before = inv
+        .optional_str("before")?
+        .map(str::trim)
+        .filter(|b| !b.is_empty());
+    let item = require_item(client, inv.inline_str("item")?).await?;
+    let page = model::comment_page(client, &item.iri, before, limit, max_bytes).await?;
+    if want == JSON {
+        let doc = json::CommentPage {
+            schema: json::SCHEMA,
+            ledger: client.ledger().name().to_string(),
+            item: item.iri.clone(),
+            total: page.total,
+            comments: page.comments.iter().map(json::page_comment).collect(),
+            next: page.next.clone(),
+        };
+        return Ok(cached_in(
+            json_repr(json::render(&doc)?),
+            &client.ledger().graph(),
+        ));
+    }
+    if want == TURTLE {
+        let mut graph = Graph::new();
+        for comment in &page.comments {
+            comment.triples(&mut graph);
+        }
+        return Ok(cached_in(
+            uncached_face(String::new(), Some(graph), want)?,
+            &client.ledger().graph(),
+        ));
+    }
+    // ★ Words first, then the comments, then where the next page is (ACCESSIBILITY.md): the
+    // count and the order are said, never implied by layout.
+    let total = page.total;
+    let noun = |n: u64| if n == 1 { "comment" } else { "comments" };
+    let older = before
+        .map(|b| format!(" older than {b}"))
+        .unwrap_or_default();
+    let mut text = if page.comments.is_empty() {
+        format!(
+            "{}: no comments{older} ({total} {} in all)\n",
+            item.short(),
+            noun(total)
+        )
+    } else {
+        format!(
+            "{}: {} of {total} {}{older}, newest first:\n",
+            item.short(),
+            page.comments.len(),
+            noun(total)
+        )
+    };
+    for comment in &page.comments {
+        text.push_str(&comment.render());
+    }
+    match &page.next {
+        Some(next) => text.push_str(&format!(
+            "\nolder comments remain: read the next page with before={next}\n"
+        )),
+        None if !page.comments.is_empty() => text.push_str("\nno older comments\n"),
+        None => {}
+    }
+    Ok(cached_in(
+        uncached_face(text, None, PLAIN)?,
+        &client.ledger().graph(),
+    ))
 }
 
 /// A keyed comment's "nothing was written": the comment the key already names, and the
