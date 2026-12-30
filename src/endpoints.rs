@@ -10081,12 +10081,43 @@ async fn ready_count(
     now: u64,
     kinds: &[crate::condition::EvidenceKind],
 ) -> Result<(usize, Option<u64>)> {
-    match select::ready_iris(client, kinds).await? {
+    let small = match select::ready_iris(client, kinds).await? {
         Some(mut ready) => {
             let offers = wait::standing_offers(client, now).await?;
             let offer_ends = wait::remove_offered(&mut ready, &offers, now);
-            Ok((ready.len(), offer_ends))
+            Some((ready.len(), offer_ends))
         }
+        None => None,
+    };
+    #[cfg(feature = "test-hooks")]
+    {
+        use select::test_hooks as hooks;
+        use std::sync::atomic::Ordering;
+        if hooks::COMPARE_READY.load(Ordering::SeqCst) {
+            let whole = dispatch_ready(client, &Filter::default(), now, false, None, kinds)
+                .await
+                .map(|(set, ends)| (set.ready.len(), ends));
+            hooks::READY_COMPARED.fetch_add(1, Ordering::SeqCst);
+            if let Some(small) = small {
+                hooks::READY_SMALL.fetch_add(1, Ordering::SeqCst);
+                if small.1.is_some() {
+                    hooks::READY_WITH_DEADLINE.fetch_add(1, Ordering::SeqCst);
+                }
+                let agrees = matches!(&whole, Ok(whole) if *whole == small);
+                if !agrees {
+                    hooks::READY_MISMATCHES
+                        .lock()
+                        .expect("mismatch lock")
+                        .push(format!(
+                            "{} at {now}: small reads {small:?}, whole read {whole:?}",
+                            client.ledger().name()
+                        ));
+                }
+            }
+        }
+    }
+    match small {
+        Some(small) => Ok(small),
         None => {
             let (set, offer_ends) =
                 dispatch_ready(client, &Filter::default(), now, false, None, kinds).await?;

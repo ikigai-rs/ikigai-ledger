@@ -956,6 +956,19 @@ pub mod test_hooks {
     pub(super) static NARROWED_READS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static WHOLE_READS: AtomicUsize = AtomicUsize::new(0);
 
+    /// Whether the list of ledgers also runs the whole readiness read for each row and
+    /// compares it with the count from small reads (ledger #5467).
+    pub static COMPARE_READY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// How many rows were compared.
+    pub static READY_COMPARED: AtomicUsize = AtomicUsize::new(0);
+    /// How many of the compared rows took the small reads.
+    pub static READY_SMALL: AtomicUsize = AtomicUsize::new(0);
+    /// How many of those had an instant at which an offer changes the count.
+    pub static READY_WITH_DEADLINE: AtomicUsize = AtomicUsize::new(0);
+    /// Every disagreement found, in words.
+    pub static READY_MISMATCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
     /// Whether a filter admitting `admitted` items gets the narrowed reads under `cutoff`.
     pub fn reads_narrowed_under(admitted: usize, cutoff: usize) -> bool {
         super::reads_narrowed_under(admitted, cutoff)
@@ -1109,7 +1122,9 @@ pub(crate) async fn ready_iris(
     }
     free.retain(|item| {
         !held.contains(item)
-            && deferred.get(item).is_none_or(|d| d.as_deref() != Some("true"))
+            && deferred
+                .get(item)
+                .is_none_or(|d| d.as_deref() != Some("true"))
             && !blocked.contains(item)
             && !elsewhere.contains_key(item)
             && !holds.contains_key(item)
