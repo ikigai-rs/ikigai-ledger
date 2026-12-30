@@ -121,8 +121,13 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   `next` of the page before, and nothing was read ``; an empty `before=` is refused in the same
   way, never read as the first page). An item deleted while its page is read is not found
   (`` no ledger item `<iri>`: it was deleted while its comments were read, and nothing was read
-  ``), never an empty page. `comments=` on `item:{id}` refuses with the sentences it has on
-  `items`.
+  ``), never an empty page. A refusal whose own words do not say it, such as `as=text/html`'s
+  list of faces, gets "Nothing was read" as a sentence of its own, so it never reads as the
+  last entry of the list. Past what the store answers, the refusal is about the item
+  (`` `<item>` has too many comments to page here: … Nothing was read ``) or the comment
+  (`` the comment `<iri>` on `<item>` is too large to read here: … Nothing was read ``), never
+  the store's sentence about `query`, an argument the reader never sent. `comments=` on
+  `item:{id}` refuses with the sentences it has on `items`.
 - **The transition feed** (`src/endpoints/transition.rs`, ledger #4116): a first line in words with
   a real singular or plural, the position read from, how far the read got when that differs, and
   the last number (`5 transitions after 0. The last is 5.`, `1 transition after 3, read through 4.
