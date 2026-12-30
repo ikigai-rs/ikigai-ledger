@@ -956,6 +956,19 @@ pub mod test_hooks {
     pub(super) static NARROWED_READS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static WHOLE_READS: AtomicUsize = AtomicUsize::new(0);
 
+    /// Whether the list of ledgers also runs the whole readiness read for each row and
+    /// compares it with the count from small reads (ledger #5467).
+    pub static COMPARE_READY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// How many rows were compared.
+    pub static READY_COMPARED: AtomicUsize = AtomicUsize::new(0);
+    /// How many of the compared rows took the small reads.
+    pub static READY_SMALL: AtomicUsize = AtomicUsize::new(0);
+    /// How many of those had an instant at which an offer changes the count.
+    pub static READY_WITH_DEADLINE: AtomicUsize = AtomicUsize::new(0);
+    /// Every disagreement found, in words.
+    pub static READY_MISMATCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
     /// Whether a filter admitting `admitted` items gets the narrowed reads under `cutoff`.
     pub fn reads_narrowed_under(admitted: usize, cutoff: usize) -> bool {
         super::reads_narrowed_under(admitted, cutoff)
@@ -1002,6 +1015,121 @@ async fn remember_numbers(
         numbers.insert(item.iri, item.number);
     }
     Ok(())
+}
+
+/// The unfiltered ready set of this ledger, before offers, as IRIs only (ledger #5467): what
+/// [`ready_for_host`] with no filter leaves ready, from small reads that load no item's fields.
+///
+/// ★ **Why.** The list of ledgers needs only how many items are ready. The whole read loads
+/// thirteen fields of every open item, sorted, and on a ledger of 26,000 items that one query
+/// was about 400 ms of a 650 ms row. These reads are the open items' IRIs, the items that are
+/// claimed, awaiting or deferred, the `blocks` edges, the blockers elsewhere and the ready
+/// conditions; the rest is set arithmetic in Rust.
+///
+/// `None` when the whole read must decide: a `blocks` cycle among open items or a ready
+/// condition with an open party (the whole read refuses in its own words, or walks the
+/// waits), or an item with more than one `deferred` value (the whole read takes the one the
+/// store gives first). The caller then calls the whole read.
+///
+/// ⚠ Not one `COUNT` with a `NOT EXISTS` for each reason: tried in review, it took 13.7 s.
+pub(crate) async fn ready_iris(
+    client: &StoreClient<'_, '_>,
+    kinds: &[EvidenceKind],
+) -> Result<Option<BTreeSet<String>>> {
+    let holds = ready_holds(client, kinds).await?;
+    if holds.values().any(|hold| !hold.open_parties.is_empty()) {
+        return Ok(None);
+    }
+    let elsewhere = open_blockers_elsewhere(client).await?;
+    let column = |rows: Vec<sparql::Row>, name: &str| -> Vec<(String, Option<String>)> {
+        rows.into_iter()
+            .filter_map(|mut row| {
+                let item = row.remove("item")?.value;
+                Some((item, row.remove(name).map(|b| b.value)))
+            })
+            .collect()
+    };
+    // The same subjects `load_open_for_readiness` reads: `listed_pattern` and an open status.
+    let mut free: BTreeSet<String> = column(
+        client
+            .select(&format!(
+                "SELECT DISTINCT ?item WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "?item <{}> <{}> ; <{}> <{}> ; <{}> ?number ; <{}> ?title ; <{}> ?status .",
+                    v::STATUS,
+                    v::OPEN,
+                    v::ext::TYPE,
+                    v::ITEM_CLASS,
+                    v::NUMBER,
+                    v::ext::TITLE,
+                    v::STATUS,
+                ))
+            ))
+            .await?,
+        "",
+    )
+    .into_iter()
+    .map(|(item, _)| item)
+    .collect();
+    let edges = model::blocks_edges(client).await?;
+    let among: BTreeMap<&str, Vec<&str>> = edges
+        .iter()
+        .filter(|(from, _)| free.contains(*from))
+        .map(|(from, to)| {
+            (
+                from.as_str(),
+                to.iter()
+                    .filter(|t| free.contains(*t))
+                    .map(String::as_str)
+                    .collect(),
+            )
+        })
+        .collect();
+    if find_cycle(&among).is_some() {
+        return Ok(None);
+    }
+    let blocked: BTreeSet<String> = among.values().flatten().map(|s| s.to_string()).collect();
+    // Claimed (a lease run out or not: both leave the item out) or awaiting anyone.
+    let held: BTreeSet<String> = column(
+        client
+            .select(&format!(
+                "SELECT DISTINCT ?item WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "{{ ?item <{}> ?c }} UNION {{ ?item <{}> ?a }}",
+                    v::CLAIMED_BY,
+                    v::AWAITING,
+                ))
+            ))
+            .await?,
+        "",
+    )
+    .into_iter()
+    .map(|(item, _)| item)
+    .collect();
+    let mut deferred: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for (item, value) in column(
+        client
+            .select(&format!(
+                "SELECT ?item ?d WHERE {{ {} }}",
+                client.in_graph(&format!("?item <{}> ?d .", v::DEFERRED))
+            ))
+            .await?,
+        "d",
+    ) {
+        if deferred.insert(item, value).is_some() {
+            return Ok(None);
+        }
+    }
+    free.retain(|item| {
+        !held.contains(item)
+            && deferred
+                .get(item)
+                .is_none_or(|d| d.as_deref() != Some("true"))
+            && !blocked.contains(item)
+            && !elsewhere.contains_key(item)
+            && !holds.contains_key(item)
+    });
+    Ok(Some(free))
 }
 
 /// Every item of this ledger an open item of another ledger blocks, with those blockers'

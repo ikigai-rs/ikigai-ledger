@@ -828,3 +828,104 @@ Each line is a shape (open items × closed per open), filter, face and read that
 - 50,000 x 4, 33%, plain, A
 - 50,000 x 4, 33%, json, B
 - 50,000 x 4, 33%, json, A
+
+## The list of ledgers (ledger #5467)
+
+An operator with about 26,300 items reported that reading the list of ledgers
+(`urn:iki:ledger:ledgers`) cost about 13 times more after moving to 0.28 than in 0.27.6.
+
+### In plain words
+
+- **The cause.** 0.27.8 added `ready` and `condition_stuck` to each row. For `ready` the list
+  runs the whole readiness read behind `next` (`dispatch_ready`, with no filter) for every
+  ledger the caller may read. The list is one cached answer, hung from every one of those
+  ledgers' graphs, so a write to any of them dropped all of it, and the next read computed every
+  ledger again.
+- **Where the time goes.** Timed inside the list with every ledger written before the read
+  (the benchmark's first case below, `measure_inventory`, quiet machine, three runs): readiness
+  is about four fifths of the list, 0.70 s for the 20,000-item ledger and 0.18 s for each
+  5,000-item one. The close conditions cost about 0.15 s, all in the one ledger that has
+  conditions. The totals cost about 0.12 s for all five, and the standing-offers query under
+  0.5 ms per ledger.
+- **The fix.** Each row's `ready` is counted from small reads (`select::ready_iris`): the IRIs
+  of the open items, the items that are claimed, awaiting or deferred, the `blocks` edges, the
+  blockers in other ledgers, the ready conditions and the standing offers, subtracted in Rust.
+  None of them loads an item's fields. A `blocks` cycle among open items, a ready condition
+  with an open party, or an item with more than one `deferred` value takes the whole read as
+  before, so its refusals are word for word. Not one `COUNT` with a `NOT EXISTS` for each
+  reason: tried in review, that took 13.7 s.
+- **Cached for unwritten ledgers.** Every small read is a kernel sub-request that names no
+  instant. The standing-offers query named it (`FILTER(?live > now)`), so it was a new query
+  at every instant and never a cache hit; the list now uses a form that compares a place's end in Rust
+  (`wait::standing_offers_uncut`); `next` keeps its query word for word. A ledger nobody wrote to answers every read of its row from the kernel's cache.
+- **No kept state.** The first round kept each ledger's count with a tape of the reads it came
+  from (`Tape`, `ReadyMemo`). With small reads, an unwritten ledger's row costs about 2.1 ms
+  (5,000 items, every read a cache hit), four of them about 8.5 ms of a 310 ms read: the most
+  a kept count could save. Both are removed.
+- **Unchanged:** the fields and numbers of every face, for every caller, and when an offer
+  that runs out changes `ready`. `tests/ledgers_ready_oracle.rs` makes 400 random writes
+  (claim, release, close, reopen, defer, links inside and across ledgers, wait and offer,
+  hand-back, parent links and ready conditions, comments, time passing, and one `blocks`
+  cycle) in two ledgers, reads the list after each under root and under a worker, and compares
+  every row's count and offer instant with the whole read's: 1,068 rows, 819 from small reads,
+  83 with an offer's instant, no difference.
+
+### Where the time goes now
+
+One read of the list after a claim, timed inside it (release build, quiet, Apple silicon,
+2026-12-30):
+
+| Ledger | Totals and close conditions | `ready` |
+|---|---:|---:|
+| one ledger of 26,000 | 38 ms | 213 ms |
+| `default` of the five (20,000, written to) | 128 ms | 170 ms |
+| each other ledger of the five (5,000, not written to) | 0.01 ms | 2.1 ms |
+
+Of the 213 ms: ready conditions 22 ms, blockers in other ledgers 45 ms, `blocks` edges 19 ms,
+and about 127 ms for the open items' IRIs, the held and deferred items and the offers.
+
+### Running it
+
+```sh
+cargo test --release --test next_benchmark measure_inventory -- --ignored --nocapture --test-threads=1
+```
+
+`measure_inventory`: five ledgers, `default` with 20,000 items (one in 25 with a close
+condition) and four with 5,000 each, read under explicit read grants for all five, in the JSON
+face, three runs each, quiet and with four CPU-bound threads per core:
+
+- **every ledger written:** a triple about nothing is written to all five graphs, then a read.
+- **a claim in the largest ledger:** `claim` of an open item of `default`, then a read.
+- **a comment in the largest ledger:** `comment` on that item, then a read.
+
+`measure_inventory_one_ledger_26000`: one ledger of 26,000 items alone; a claim then a read,
+and a comment then a read, nine of each, medians.
+
+### What it measured
+
+Before is the whole read for every row (main's `dispatch_ready`, with this branch's offers
+query), after is the small reads; same checkout, same machine (Apple silicon, release build),
+one after the other on 2026-12-30.
+
+| Case | Whole read | Small reads |
+|---|---:|---:|
+| one ledger of 26,000: claim, then a read (median of 9) | 573 ms | 260 ms |
+| one ledger of 26,000: comment, then a read (median of 9) | 572 ms | 260 ms |
+| five ledgers, every ledger written (quiet) | 1.01, 1.01 s | 537, 537 ms |
+| five ledgers, claim in the largest (quiet) | 579, 571, 572 ms | 315, 311, 311 ms |
+| five ledgers, comment in the largest (quiet) | 573, 569, 571 ms | 311, 308, 310 ms |
+| five ledgers, every ledger written (loaded) | 4.12, 4.51, 4.66 s | 1.12, 1.69, 1.58 s |
+| five ledgers, claim in the largest (loaded) | 3.08, 2.95, 3.53 s | 1.20, 1.30, 1.36 s |
+| five ledgers, comment in the largest (loaded) | 3.09, 3.33, 3.55 s | 1.43, 1.47, 1.28 s |
+
+- The row of the ledger that changed costs less than half of what it did, and a claim or a
+  comment costs the same: either cuts every read of that ledger. It still costs about four
+  times what 0.27.6's row did (64 ms in the review's measurement), which had no `ready`.
+- The first round's numbers (an x86-64 machine shared with other work) are not comparable with
+  these and are left out; its "one ledger written" case wrote a triple no real write makes.
+
+### `next` is not slower
+
+`next` runs main's code: its queries are unchanged and nothing is hashed. `measure_next`, 20,000 items, quiet, three runs, same machine,
+2026-12-30: main's offers query 478, 473 and 471 ms; this change 473, 471 and 471 ms. At 1,000
+and 5,000 items the runs overlap too (58 to 62 ms, 141 to 148 ms).

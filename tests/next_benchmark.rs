@@ -664,12 +664,120 @@ fn measure_inventory() {
                 start.elapsed()
             );
             assert!(result.is_ok());
+            // Ledger #5467: real writes to the LARGEST ledger (`default`, 20,001 items), then a
+            // read: a claim, and a comment.
+            let number = claim_one(&kernel, "default", 100 * usize::from(loaded) + 10 * run + 2);
+            let start = Instant::now();
+            let result = read();
+            println!(
+                "inventory claim-in-largest loaded={loaded} run={run}: {:?}",
+                start.elapsed()
+            );
+            assert!(result.is_ok());
+            sink(
+                &kernel,
+                "urn:iki:ledger:comment",
+                &[("item", &number), ("content", "A benchmark note")],
+            );
+            let start = Instant::now();
+            let result = read();
+            println!(
+                "inventory comment-in-largest loaded={loaded} run={run}: {:?}",
+                start.elapsed()
+            );
+            assert!(result.is_ok());
         }
         stop.store(true, Ordering::Relaxed);
         for worker in workers {
             worker.join().unwrap();
         }
     }
+    drop(kernel);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+/// Claim the first item from `from` on that accepts a claim, and say its number.
+fn claim_one(kernel: &ikigai_core::Kernel, ledger: &str, from: usize) -> String {
+    let at = if ledger == "default" {
+        "urn:iki:ledger:claim".to_string()
+    } else {
+        format!("urn:iki:ledger:{ledger}:claim")
+    };
+    (from..)
+        .map(|k| k.to_string())
+        .find(|number| {
+            try_verb(
+                kernel,
+                ikigai_core::Verb::Sink,
+                &at,
+                &[
+                    ("item", number),
+                    ("content", "bench-worker"),
+                    ("lease", "30m"),
+                ],
+            )
+            .is_ok()
+        })
+        .unwrap()
+}
+
+/// Ledger #5467: one ledger of 26,000 items alone, the operator's case. A claim, then a read of
+/// the list; a comment, then a read. Nine of each; the median is printed.
+#[test]
+#[ignore]
+fn measure_inventory_one_ledger_26000() {
+    let path = std::path::Path::new("target/inventory-one-bench");
+    let _ = std::fs::remove_dir_all(path);
+    let kernel = kernel_over(ikigai_store::DurableStore::open(path).unwrap());
+    sink(
+        &kernel,
+        "urn:iki:ledger:append",
+        &[("content", "Inventory benchmark")],
+    );
+    bulk(&kernel, 26_000);
+    let read = || {
+        source(
+            &kernel,
+            "urn:iki:ledger:ledgers",
+            &[("as", "application/json")],
+        )
+    };
+    read();
+    let median = |mut times: Vec<std::time::Duration>| {
+        times.sort();
+        times[times.len() / 2]
+    };
+    let (mut claims, mut comments) = (Vec::new(), Vec::new());
+    for run in 0..9 {
+        let number = claim_one(&kernel, "default", 10 * run + 2);
+        let start = Instant::now();
+        read();
+        claims.push(start.elapsed());
+        sink(
+            &kernel,
+            "urn:iki:ledger:comment",
+            &[("item", &number), ("content", "A benchmark note")],
+        );
+        let start = Instant::now();
+        read();
+        comments.push(start.elapsed());
+    }
+    println!(
+        "one ledger of 26,000: claim then list {:?} {claims:?}",
+        median(claims.clone())
+    );
+    println!(
+        "one ledger of 26,000: comment then list {:?} {comments:?}",
+        median(comments.clone())
+    );
+    // The list of a ledger nobody wrote to since its last read: the kernel's cached answer.
+    let mut quiet = Vec::new();
+    for _ in 0..9 {
+        let start = Instant::now();
+        read();
+        quiet.push(start.elapsed());
+    }
+    println!("one ledger of 26,000: list again {:?}", median(quiet));
     drop(kernel);
     std::fs::remove_dir_all(path).unwrap();
 }
