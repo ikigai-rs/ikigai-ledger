@@ -457,3 +457,148 @@ fn a_line_break_in_a_checkpoint_cannot_pass_for_a_line_the_ledger_wrote() {
 fn checkpoint_is_a_reserved_ledger_name() {
     assert!(ikigai_ledger::Ledger::parse("checkpoint").is_err());
 }
+
+/// The JSON faces carry a checkpoint as one (ledger #5456, second round): the item page lists
+/// both of two checkpoints as `kind` `checkpoint` with their facts, and the items and next
+/// lists, with every comment or the last, do the same. Before the fix all three said
+/// `"kind": "comment"` and had no `checkpoint` object.
+#[test]
+fn the_json_faces_show_every_checkpoint_as_one() {
+    let (kernel, _clock) = held_at_epoch_3();
+    write(&kernel, "3", &first()).expect("the first checkpoint");
+    let mut second = first();
+    second["status"] = json!("All 5 tests pass.");
+    write(&kernel, "3", &second).expect("the second checkpoint");
+
+    let page: Value = serde_json::from_str(&source(
+        &kernel,
+        &at("item:1"),
+        &[("as", "application/json")],
+    ))
+    .expect("JSON");
+    let checkpoints: Vec<&Value> = page["item"]["comments"]
+        .as_array()
+        .expect("comments")
+        .iter()
+        .filter(|c| c["kind"] == "checkpoint")
+        .collect();
+    assert_eq!(checkpoints.len(), 2, "{page}");
+    let first_iri = checkpoints[0]["id"].as_str().expect("an id").to_string();
+    assert_eq!(checkpoints[0]["checkpoint"]["epoch"], 3, "{page}");
+    assert_eq!(
+        checkpoints[0]["checkpoint"]["findings"]
+            .as_array()
+            .map(Vec::len),
+        Some(2),
+        "{page}"
+    );
+    assert_eq!(checkpoints[1]["text"], "All 5 tests pass.");
+    assert_eq!(
+        checkpoints[1]["checkpoint"]["supersedes"],
+        first_iri.as_str(),
+        "{page}"
+    );
+
+    for list in ["items", "next"] {
+        for comments in ["all", "last"] {
+            let answer: Value = serde_json::from_str(&source(
+                &kernel,
+                &at(list),
+                &[("as", "application/json"), ("comments", comments)],
+            ))
+            .expect("JSON");
+            // `next` lists a held item among the excluded, under `item`.
+            let row = answer["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .chain(
+                    answer["excluded"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|e| &e["item"]),
+                )
+                .find(|r| r["number"] == 1)
+                .unwrap_or_else(|| panic!("{list} comments={comments}: no #1 in {answer}"));
+            let last = row["comments"]
+                .as_array()
+                .and_then(|c| c.last())
+                .unwrap_or_else(|| panic!("{list} comments={comments}: {row}"));
+            assert_eq!(
+                last["kind"], "checkpoint",
+                "{list} comments={comments}: {row}"
+            );
+            assert_eq!(
+                last["checkpoint"]["supersedes"],
+                first_iri.as_str(),
+                "{list} comments={comments}: {row}"
+            );
+        }
+    }
+}
+
+/// The cost of the JSON reads that carry checkpoints (ledger #5456, second round): the item
+/// page and the items and next lists over 200 items with three comments each, one of them
+/// holding two checkpoints. Run with `--ignored --nocapture`; it prints, it does not assert.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn measure_the_json_reads_with_checkpoints() {
+    let (kernel, _clock) = held_at_epoch_3();
+    write(&kernel, "3", &first()).expect("the first checkpoint");
+    write(&kernel, "3", &first()).expect("the second checkpoint");
+    for n in 2..=200 {
+        sink(&kernel, &at("append"), &[("content", "Another item")]);
+        let item = n.to_string();
+        for _ in 0..3 {
+            sink(
+                &kernel,
+                &at("comment"),
+                &[("item", item.as_str()), ("content", "A note.")],
+            );
+        }
+    }
+    let json = ("as", "application/json");
+    let reads: [(&str, String, Vec<(&str, &str)>); 5] = [
+        ("item:1", at("item:1"), vec![json]),
+        (
+            "items comments=all",
+            at("items"),
+            vec![json, ("comments", "all")],
+        ),
+        (
+            "items comments=last",
+            at("items"),
+            vec![json, ("comments", "last")],
+        ),
+        (
+            "next comments=all",
+            at("next"),
+            vec![json, ("comments", "all")],
+        ),
+        (
+            "next comments=last",
+            at("next"),
+            vec![json, ("comments", "last")],
+        ),
+    ];
+    for (name, iri, args) in &reads {
+        let mut times = Vec::new();
+        for _ in 0..7 {
+            // A write first, so no answer is served from the listing cache.
+            sink(
+                &kernel,
+                &at("comment"),
+                &[("item", "200"), ("content", "A note.")],
+            );
+            let start = std::time::Instant::now();
+            source(&kernel, iri, args);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "{name}: median {:.1} ms (min {:.1}, max {:.1})",
+            times[3], times[0], times[6]
+        );
+    }
+}

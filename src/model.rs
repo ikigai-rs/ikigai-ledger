@@ -3821,6 +3821,11 @@ pub async fn load_comments_for(
         let comments = by_item.entry(comment.on_item.clone()).or_default();
         gather_comment(comments, comment);
     }
+    // ★ The page's checkpoints in one read (ledger #5456), not one per item.
+    let mut checkpoints = load_checkpoints_for(client, items).await?;
+    for comment in by_item.values_mut().flatten() {
+        comment.checkpoint = checkpoints.remove(&comment.iri);
+    }
     Ok(by_item)
 }
 
@@ -3877,7 +3882,7 @@ pub async fn load_last_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers ?count {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers ?count ?isCheckpoint {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
             client.in_graph(&format!(
                 "{{ SELECT ?item ?count ?top (MAX(STR(?atLatest)) AS ?latest) WHERE {{\n\
                  {{ SELECT ?item (MAX(?stamp) AS ?created) (MAX(?revision) AS ?top) \
@@ -3893,7 +3898,8 @@ pub async fn load_last_comments_for(
                  BIND(COALESCE(?revised, IRI(?latest)) AS ?comment)\n\
                  ?comment <{on_item}> ?item ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
                  OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\
-                 OPTIONAL {{ ?comment <{rejects}> ?rejects }}\n{note}\n{decision}",
+                 OPTIONAL {{ ?comment <{rejects}> ?rejects }}\n{note}\n{decision}\n\
+                 OPTIONAL {{ ?comment <{type_}> <{checkpoint}> BIND(true AS ?isCheckpoint) }}",
                 note = note_optional("?comment"),
                 decision = decision_optional("?comment"),
                 provenance = comment_provenance("?comment"),
@@ -3903,10 +3909,13 @@ pub async fn load_last_comments_for(
                 created = v::ext::CREATED,
                 author = v::AUTHOR,
                 item_revision = v::ITEM_REVISION,
+                type_ = v::ext::TYPE,
+                checkpoint = v::CHECKPOINT_CLASS,
             ))
         );
         rows.extend(client.select(&query).await?);
     }
+    let mut is_checkpoint = BTreeSet::new();
     for row in rows {
         let more = row
             .get("count")
@@ -3915,11 +3924,16 @@ pub async fn load_last_comments_for(
         let Some(comment) = comment_on_item(&row) else {
             continue;
         };
+        if row.contains_key("isCheckpoint") {
+            is_checkpoint.insert(comment.iri.clone());
+        }
         let (comments, any_more) = by_item.entry(comment.on_item.clone()).or_default();
         *any_more |= more;
         gather_comment(comments, comment);
     }
-    Ok(by_item
+    // ★ The checkpoints among the page's last comments in one read (ledger #5456): only the
+    // items whose last comment is a checkpoint are asked, none when no last comment is one.
+    let mut lasts: BTreeMap<String, (Comment, bool)> = by_item
         .into_iter()
         .filter_map(|(item, (mut comments, more))| {
             // One comment per item, unless two shared a stamp AND an IRI, which they cannot;
@@ -3927,7 +3941,17 @@ pub async fn load_last_comments_for(
             let more = more || comments.len() > 1;
             comments.pop().map(|last| (item, (last, more)))
         })
-        .collect())
+        .collect();
+    let checkpointed: Vec<String> = lasts
+        .iter()
+        .filter(|(_, (last, _))| is_checkpoint.contains(&last.iri))
+        .map(|(item, _)| item.clone())
+        .collect();
+    let mut checkpoints = load_checkpoints_for(client, &checkpointed).await?;
+    for (last, _) in lasts.values_mut() {
+        last.checkpoint = checkpoints.remove(&last.iri);
+    }
+    Ok(lasts)
 }
 
 /// Resolve `{id}` — a short number (`12`, `#12`, `acme#12`) or an opaque id (`01k5…`) —
@@ -4836,19 +4860,37 @@ pub async fn load_checkpoints(
     client: &StoreClient<'_, '_>,
     item: &str,
 ) -> Result<BTreeMap<String, Checkpoint>> {
-    let subject = sparql::iri(item, "item")?;
-    let rows = client
-        .select(&format!(
-            "SELECT ?cp ?p ?o WHERE {{ {} }}",
-            client.in_graph(&format!(
-                "?cp <{}> <{}> ; <{}> {subject} ; ?p ?o .",
-                v::ext::TYPE,
-                v::CHECKPOINT_CLASS,
-                v::ON_ITEM
-            ))
-        ))
-        .await?;
+    load_checkpoints_for(client, &[item.to_string()]).await
+}
+
+/// Every checkpoint on any of `items`, by its comment IRI (ledger #5456): the same two narrow
+/// reads as [`load_checkpoints`] for a whole page, each over a `VALUES` list of the page's
+/// items (split under the store's bound, see [`values_lists`]), never one read per item.
+pub async fn load_checkpoints_for(
+    client: &StoreClient<'_, '_>,
+    items: &[String],
+) -> Result<BTreeMap<String, Checkpoint>> {
     let mut found: BTreeMap<String, Checkpoint> = BTreeMap::new();
+    if items.is_empty() {
+        return Ok(found);
+    }
+    let lists = values_lists(items)?;
+    let mut rows = Vec::new();
+    for values in &lists {
+        rows.extend(
+            client
+                .select(&format!(
+                    "SELECT ?cp ?p ?o WHERE {{ {} }}",
+                    client.in_graph(&format!(
+                        "VALUES ?item {{ {values} }}\n?cp <{}> <{}> ; <{}> ?item ; ?p ?o .",
+                        v::ext::TYPE,
+                        v::CHECKPOINT_CLASS,
+                        v::ON_ITEM
+                    ))
+                ))
+                .await?,
+        );
+    }
     for row in &rows {
         let (Some(cp), Some(p), Some(o)) = (row.get("cp"), row.get("p"), row.get("o")) else {
             continue;
@@ -4876,23 +4918,29 @@ pub async fn load_checkpoints(
     if found.is_empty() {
         return Ok(found);
     }
-    let rows = client
-        .select(&format!(
-            "SELECT ?f ?of ?order ?text ?verified ?evidence WHERE {{ {} }}",
-            client.in_graph(&format!(
-                "?f <{}> <{}> ; <{}> {subject} ; <{}> ?of ; <{}> ?order ; <{}> ?text ; \
-                 <{}> ?verified . OPTIONAL {{ ?f <{}> ?evidence }}",
-                v::ext::TYPE,
-                v::CHECKPOINT_FINDING_CLASS,
-                v::ON_ITEM,
-                v::FINDING_OF,
-                v::FINDING_ORDER,
-                v::FINDING_TEXT,
-                v::FINDING_VERIFIED,
-                v::FINDING_EVIDENCE
-            ))
-        ))
-        .await?;
+    let mut rows = Vec::new();
+    for values in &lists {
+        rows.extend(
+            client
+                .select(&format!(
+                    "SELECT ?f ?of ?order ?text ?verified ?evidence WHERE {{ {} }}",
+                    client.in_graph(&format!(
+                        "VALUES ?item {{ {values} }}\n\
+                         ?f <{}> <{}> ; <{}> ?item ; <{}> ?of ; <{}> ?order ; <{}> ?text ; \
+                         <{}> ?verified . OPTIONAL {{ ?f <{}> ?evidence }}",
+                        v::ext::TYPE,
+                        v::CHECKPOINT_FINDING_CLASS,
+                        v::ON_ITEM,
+                        v::FINDING_OF,
+                        v::FINDING_ORDER,
+                        v::FINDING_TEXT,
+                        v::FINDING_VERIFIED,
+                        v::FINDING_EVIDENCE
+                    ))
+                ))
+                .await?,
+        );
+    }
     for row in &rows {
         let (Some(f), Some(of), Some(order), Some(text), Some(verified)) = (
             row.get("f"),
