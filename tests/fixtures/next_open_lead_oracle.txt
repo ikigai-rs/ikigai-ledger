@@ -1,0 +1,270 @@
+seed=5112 [] limit=0 text/plain excluded=all	3044 57502093baaa7575
+seed=5112 [] limit=0 text/plain excluded=count	2154 1d18b0148fbe22ea
+seed=5112 [] limit=0 text/plain excluded=none	2052 a9160b3b3ae65dd5
+seed=5112 [] limit=0 application/json excluded=all	32834 9a951374a8ffdf85
+seed=5112 [] limit=0 omit excluded=all	34198 b8fc6d448f723653
+seed=5112 [] limit=3 text/plain excluded=all	1400 76f89fe090fc947b
+seed=5112 [] limit=3 text/plain excluded=count	510 e38bea50173e86f8
+seed=5112 [] limit=3 text/plain excluded=none	408 6dc3443612f42e5b
+seed=5112 [] limit=3 application/json excluded=all	22926 35615daeae749200
+seed=5112 [] limit=3 omit excluded=all	23856 3ee8589c6aefc7aa
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=0 text/plain excluded=all	1114 77176daec2da558f
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=0 text/plain excluded=count	937 ceedf3717929058c
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=0 text/plain excluded=none	871 17ee9c3f79a99081
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=0 application/json excluded=all	10381 17b4e16e6b7ebcfd
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=0 omit excluded=all	10815 c96292d1cc9d8357
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=3 text/plain excluded=all	658 8523e340609fc203
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=3 text/plain excluded=count	481 42a750ab00fdf038
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=3 text/plain excluded=none	415 4f296e67049d5b85
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=3 application/json excluded=all	7522 2aeab5bd6a3d05b3
+seed=5112 [("kind", "urn:example:ledger:Job")] limit=3 omit excluded=all	7832 7c58ae52ca6ed8d1
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=0 text/plain excluded=all	1094 445cad91a330bde8
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=0 text/plain excluded=count	875 b2ccdeb0373c4070
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=0 text/plain excluded=none	796 49d24d46d520f44b
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=0 application/json excluded=all	11647 1055bcd524323a30
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=0 omit excluded=all	12143 f7dbe272b79e63da
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=3 text/plain excluded=all	717 dd25b9cc1748f7b9
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=3 text/plain excluded=count	498 0e60f75464f8f5e3
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=3 text/plain excluded=none	419 f2980b1801288836
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=3 application/json excluded=all	9703 1b37ed0cdd7dc787
+seed=5112 [("kind", "urn:example:ledger:Finding")] limit=3 omit excluded=all	10106 7aa0a07baeca5446
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=all	1004 d7624a0c4407c06b
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=count	611 f0daad9f0725433b
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=none	524 b46aa92a556d7ed4
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=0 application/json excluded=all	11153 1461a0665933cbe9
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=0 omit excluded=all	11587 3def2e13445f5c31
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=all	889 4ba456cdcd297215
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=count	496 fa56d0f69070e281
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=none	409 33efdd7d6299c042
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=3 application/json excluded=all	10394 28316524c961eb7b
+seed=5112 [("kind", "urn:example:ledger:Task")] limit=3 omit excluded=all	10797 38d714885f286c80
+seed=5112 [("labels", "rust")] limit=0 text/plain excluded=all	1395 c7bf9284c00c405c
+seed=5112 [("labels", "rust")] limit=0 text/plain excluded=count	1111 c68b0932eb68ab2a
+seed=5112 [("labels", "rust")] limit=0 text/plain excluded=none	1045 f9a02de287ecd108
+seed=5112 [("labels", "rust")] limit=0 application/json excluded=all	13727 4313436babe35558
+seed=5112 [("labels", "rust")] limit=0 omit excluded=all	14285 4df56b0efea84538
+seed=5112 [("labels", "rust")] limit=3 text/plain excluded=all	792 ec56870a35592011
+seed=5112 [("labels", "rust")] limit=3 text/plain excluded=count	508 936379c60be666bb
+seed=5112 [("labels", "rust")] limit=3 text/plain excluded=none	442 9cdd59228a61d629
+seed=5112 [("labels", "rust")] limit=3 application/json excluded=all	10158 057a2297ac4f6d72
+seed=5112 [("labels", "rust")] limit=3 omit excluded=all	10561 c25ac5a79ea8de7f
+seed=5112 [("without", "rust")] limit=0 text/plain excluded=all	1733 551c174f969933f8
+seed=5112 [("without", "rust")] limit=0 text/plain excluded=count	1176 5238cbac324ffdb9
+seed=5112 [("without", "rust")] limit=0 text/plain excluded=none	1076 e60da1bc8aa2c6b2
+seed=5112 [("without", "rust")] limit=0 application/json excluded=all	19276 e44c8435b1e93ec6
+seed=5112 [("without", "rust")] limit=0 omit excluded=all	20082 d33aff3a7e662322
+seed=5112 [("without", "rust")] limit=3 text/plain excluded=all	1064 ffba7265654efc7a
+seed=5112 [("without", "rust")] limit=3 text/plain excluded=count	507 67f869dc9833847f
+seed=5112 [("without", "rust")] limit=3 text/plain excluded=none	407 0955ed44fad69f0c
+seed=5112 [("without", "rust")] limit=3 application/json excluded=all	15386 4b50cb2a4e994e0d
+seed=5112 [("without", "rust")] limit=3 omit excluded=all	16006 6e12abfb42684b0d
+seed=5112 [("labels", "docs")] limit=0 text/plain excluded=all	852 256c660e345c45c9
+seed=5112 [("labels", "docs")] limit=0 text/plain excluded=count	636 db7bb195b467b0a2
+seed=5112 [("labels", "docs")] limit=0 text/plain excluded=none	557 372ee2b831361984
+seed=5112 [("labels", "docs")] limit=0 application/json excluded=all	8425 07d472b77541f8a5
+seed=5112 [("labels", "docs")] limit=0 omit excluded=all	8766 be0f05120af47dfc
+seed=5112 [("labels", "docs")] limit=3 text/plain excluded=all	737 715df147ffd6c314
+seed=5112 [("labels", "docs")] limit=3 text/plain excluded=count	521 6da21e9eb6db7143
+seed=5112 [("labels", "docs")] limit=3 text/plain excluded=none	442 5228a1cbdccbd2d3
+seed=5112 [("labels", "docs")] limit=3 application/json excluded=all	7764 c2731266c0bcb77c
+seed=5112 [("labels", "docs")] limit=3 omit excluded=all	8074 59efef7658ac079c
+seed=5112 [("without", "docs")] limit=0 text/plain excluded=all	2276 ea6b5faaf0bd14a6
+seed=5112 [("without", "docs")] limit=0 text/plain excluded=count	1652 00192608b7a52d18
+seed=5112 [("without", "docs")] limit=0 text/plain excluded=none	1565 fd50875ff56e7c7b
+seed=5112 [("without", "docs")] limit=0 application/json excluded=all	24583 af08357c26d1bff0
+seed=5112 [("without", "docs")] limit=0 omit excluded=all	25606 eefb6a82c7780695
+seed=5112 [("without", "docs")] limit=3 text/plain excluded=all	1116 39bdd79c9b9741a6
+seed=5112 [("without", "docs")] limit=3 text/plain excluded=count	492 47aa075af9809a18
+seed=5112 [("without", "docs")] limit=3 text/plain excluded=none	405 a2ed3b2bfe13137b
+seed=5112 [("without", "docs")] limit=3 application/json excluded=all	17459 454b7757beeb637f
+seed=5112 [("without", "docs")] limit=3 omit excluded=all	18172 ee1054865923cdaa
+seed=5112 [("labels", "ops")] limit=0 text/plain excluded=all	1106 e2a5267ed0ee88f6
+seed=5112 [("labels", "ops")] limit=0 text/plain excluded=count	967 93ee408e5ab29d3e
+seed=5112 [("labels", "ops")] limit=0 text/plain excluded=none	920 210a36f3c7a494a7
+seed=5112 [("labels", "ops")] limit=0 application/json excluded=all	9834 766357ef2e7c6d7d
+seed=5112 [("labels", "ops")] limit=0 omit excluded=all	10268 7ffe94fcd2e62407
+seed=5112 [("labels", "ops")] limit=3 text/plain excluded=all	626 960668a2b57705e2
+seed=5112 [("labels", "ops")] limit=3 text/plain excluded=count	487 3c99bdd411ce35a2
+seed=5112 [("labels", "ops")] limit=3 text/plain excluded=none	440 e015763f52542ca3
+seed=5112 [("labels", "ops")] limit=3 application/json excluded=all	7151 192f140584c5eff9
+seed=5112 [("labels", "ops")] limit=3 omit excluded=all	7461 255421f9c99f5803
+seed=5112 [("without", "ops")] limit=0 text/plain excluded=all	2022 64e122669de3adbc
+seed=5112 [("without", "ops")] limit=0 text/plain excluded=count	1302 a8978ca578b1131b
+seed=5112 [("without", "ops")] limit=0 text/plain excluded=none	1202 d82b68d7fbc17bf5
+seed=5112 [("without", "ops")] limit=0 application/json excluded=all	23171 83e2c1df7ae7b229
+seed=5112 [("without", "ops")] limit=0 omit excluded=all	24101 7d75699c01e6e643
+seed=5112 [("without", "ops")] limit=3 text/plain excluded=all	1228 3a043d2660847a71
+seed=5112 [("without", "ops")] limit=3 text/plain excluded=count	508 5068a96c94eb373a
+seed=5112 [("without", "ops")] limit=3 text/plain excluded=none	408 6dd4423613029e28
+seed=5112 [("without", "ops")] limit=3 application/json excluded=all	18169 7cc7c878709e8330
+seed=5112 [("without", "ops")] limit=3 omit excluded=all	18882 34f882bb29141b5b
+seed=5112 [("labels", "ui")] limit=0 text/plain excluded=all	1025 4d2971f17921ffbc
+seed=5112 [("labels", "ui")] limit=0 text/plain excluded=count	649 9913abb9a3afca03
+seed=5112 [("labels", "ui")] limit=0 text/plain excluded=none	562 db8296c69ff29517
+seed=5112 [("labels", "ui")] limit=0 application/json excluded=all	9400 2cef663002f499e4
+seed=5112 [("labels", "ui")] limit=0 omit excluded=all	9741 4cf00dd9ca46acdd
+seed=5112 [("labels", "ui")] limit=3 text/plain excluded=all	902 e084bb803afeb5b0
+seed=5112 [("labels", "ui")] limit=3 text/plain excluded=count	526 356e845f4b2531e7
+seed=5112 [("labels", "ui")] limit=3 text/plain excluded=none	439 9f7bab32224df03b
+seed=5112 [("labels", "ui")] limit=3 application/json excluded=all	8536 6f745d07a7fa0eeb
+seed=5112 [("labels", "ui")] limit=3 omit excluded=all	8846 fcb7bd2699350ae7
+seed=5112 [("without", "ui")] limit=0 text/plain excluded=all	2103 be319b3cfa6832b3
+seed=5112 [("without", "ui")] limit=0 text/plain excluded=count	1621 e9b17908a753054e
+seed=5112 [("without", "ui")] limit=0 text/plain excluded=none	1560 84a11573927687fe
+seed=5112 [("without", "ui")] limit=0 application/json excluded=all	23608 e9cf7831f50b56f3
+seed=5112 [("without", "ui")] limit=0 omit excluded=all	24631 0dc30e8e49072100
+seed=5112 [("without", "ui")] limit=3 text/plain excluded=all	951 1cbc4acb6813a00c
+seed=5112 [("without", "ui")] limit=3 text/plain excluded=count	469 da927e022d27a4bd
+seed=5112 [("without", "ui")] limit=3 text/plain excluded=none	408 6dd0cc3612ff9fcf
+seed=5112 [("without", "ui")] limit=3 application/json excluded=all	16687 4875f42b944c27b8
+seed=5112 [("without", "ui")] limit=3 omit excluded=all	17400 f101da2f87fd1ae3
+seed=5112 [("labels", "rust,docs")] limit=0 text/plain excluded=all	517 03e63a7f9dcc645e
+seed=5112 [("labels", "rust,docs")] limit=0 text/plain excluded=count	375 130704882dbe5e63
+seed=5112 [("labels", "rust,docs")] limit=0 text/plain excluded=none	323 fbdb7cb434fb56a1
+seed=5112 [("labels", "rust,docs")] limit=0 application/json excluded=all	4301 e011284ff77cf29f
+seed=5112 [("labels", "rust,docs")] limit=0 omit excluded=all	4456 b239c2e014a3ae16
+seed=5112 [("labels", "rust,docs")] limit=3 text/plain excluded=all	517 03e63a7f9dcc645e
+seed=5112 [("labels", "rust,docs")] limit=3 text/plain excluded=count	375 130704882dbe5e63
+seed=5112 [("labels", "rust,docs")] limit=3 text/plain excluded=none	323 fbdb7cb434fb56a1
+seed=5112 [("labels", "rust,docs")] limit=3 application/json excluded=all	4301 e011284ff77cf29f
+seed=5112 [("labels", "rust,docs")] limit=3 omit excluded=all	4456 b239c2e014a3ae16
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=0 text/plain excluded=all	376 199926019320486f
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=0 text/plain excluded=count	338 db1593b0451eb70a
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=0 text/plain excluded=none	305 e4c97510c5f424bd
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=0 application/json excluded=all	2862 2671d2870af49f7c
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=0 omit excluded=all	2986 86a82ffdac15b448
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=3 text/plain excluded=all	376 199926019320486f
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=3 text/plain excluded=count	338 db1593b0451eb70a
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=3 text/plain excluded=none	305 e4c97510c5f424bd
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=3 application/json excluded=all	2862 2671d2870af49f7c
+seed=5112 [("kind", "urn:example:ledger:Job"), ("labels", "ops")] limit=3 omit excluded=all	2986 86a82ffdac15b448
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=0 text/plain excluded=all	859 d8c2bf5a86e82143
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=0 text/plain excluded=count	725 a7ad03e3126780b0
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=0 text/plain excluded=none	665 bb32f6c491c861d5
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=0 application/json excluded=all	9171 d583290c148626c2
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=0 omit excluded=all	9574 9e5d3182b8716e0b
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=3 text/plain excluded=all	613 f9d7eadef7d0c85f
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=3 text/plain excluded=count	479 d5d3c513a0a99b4c
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=3 text/plain excluded=none	419 f2a24d1801314ce1
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=3 application/json excluded=all	8009 16152413b50bac9d
+seed=5112 [("kind", "urn:example:ledger:Finding"), ("without", "ui")] limit=3 omit excluded=all	8350 03daa30ddcb5d72e
+seed=5112 [("text", "Item 1")] limit=0 text/plain excluded=all	548 9a6d2c0092978dc6
+seed=5112 [("text", "Item 1")] limit=0 text/plain excluded=count	455 1b15fb112507bb6c
+seed=5112 [("text", "Item 1")] limit=0 text/plain excluded=none	400 f732f3fa811a2622
+seed=5112 [("text", "Item 1")] limit=0 application/json excluded=all	5016 39a796ecad952284
+seed=5112 [("text", "Item 1")] limit=0 omit excluded=all	5202 ae5b2819123545fc
+seed=5112 [("text", "Item 1")] limit=3 text/plain excluded=all	548 9a6d2c0092978dc6
+seed=5112 [("text", "Item 1")] limit=3 text/plain excluded=count	455 1b15fb112507bb6c
+seed=5112 [("text", "Item 1")] limit=3 text/plain excluded=none	400 f732f3fa811a2622
+seed=5112 [("text", "Item 1")] limit=3 application/json excluded=all	5016 39a796ecad952284
+seed=5112 [("text", "Item 1")] limit=3 omit excluded=all	5202 ae5b2819123545fc
+seed=5112 [("about", "urn:example:target:alpha")] limit=0 text/plain excluded=all	223 7e25f7215dc25abc
+seed=5112 [("about", "urn:example:target:alpha")] limit=0 text/plain excluded=count	223 d53ac6e643d5bff2
+seed=5112 [("about", "urn:example:target:alpha")] limit=0 text/plain excluded=none	189 9ae0f9a22a6f8e95
+seed=5112 [("about", "urn:example:target:alpha")] limit=0 application/json excluded=all	1664 4143dc611c62d651
+seed=5112 [("about", "urn:example:target:alpha")] limit=0 omit excluded=all	1726 71fbcc83a14087ad
+seed=5112 [("about", "urn:example:target:alpha")] limit=3 text/plain excluded=all	223 7e25f7215dc25abc
+seed=5112 [("about", "urn:example:target:alpha")] limit=3 text/plain excluded=count	223 d53ac6e643d5bff2
+seed=5112 [("about", "urn:example:target:alpha")] limit=3 text/plain excluded=none	189 9ae0f9a22a6f8e95
+seed=5112 [("about", "urn:example:target:alpha")] limit=3 application/json excluded=all	1664 4143dc611c62d651
+seed=5112 [("about", "urn:example:target:alpha")] limit=3 omit excluded=all	1726 71fbcc83a14087ad
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=all	79 764bcdb471322fcb
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=count	134 035ba00a0563a3e5
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=none	100 f9cd0a6cc1108c0a
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=0 application/json excluded=all	773 1c7febb7d7a0b7ea
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=0 omit excluded=all	804 86c37518fc9096a1
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=all	79 764bcdb471322fcb
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=count	134 035ba00a0563a3e5
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=none	100 f9cd0a6cc1108c0a
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=3 application/json excluded=all	773 1c7febb7d7a0b7ea
+seed=5112 [("about", "urn:example:target:alpha"), ("kind", "urn:example:ledger:Task")] limit=3 omit excluded=all	804 86c37518fc9096a1
+seed=5112 [("about", "urn:example:target:beta")] limit=0 text/plain excluded=all	404 b5c5735e07b60d3d
+seed=5112 [("about", "urn:example:target:beta")] limit=0 text/plain excluded=count	346 a4c1117642a26ba5
+seed=5112 [("about", "urn:example:target:beta")] limit=0 text/plain excluded=none	293 2301cc32ed8b6c1d
+seed=5112 [("about", "urn:example:target:beta")] limit=0 application/json excluded=all	3237 271521c31f8c8600
+seed=5112 [("about", "urn:example:target:beta")] limit=0 omit excluded=all	3361 8b1bed9a2ad37c68
+seed=5112 [("about", "urn:example:target:beta")] limit=3 text/plain excluded=all	404 b5c5735e07b60d3d
+seed=5112 [("about", "urn:example:target:beta")] limit=3 text/plain excluded=count	346 a4c1117642a26ba5
+seed=5112 [("about", "urn:example:target:beta")] limit=3 text/plain excluded=none	293 2301cc32ed8b6c1d
+seed=5112 [("about", "urn:example:target:beta")] limit=3 application/json excluded=all	3237 271521c31f8c8600
+seed=5112 [("about", "urn:example:target:beta")] limit=3 omit excluded=all	3361 8b1bed9a2ad37c68
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=all	212 defced7e3560ed02
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=count	212 6b247705584d23d0
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=0 text/plain excluded=none	178 82a6cdc16c1dfe6f
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=0 application/json excluded=all	1537 cb8d9e5c3d5d6885
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=0 omit excluded=all	1599 6b64289fb82ebae5
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=all	212 defced7e3560ed02
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=count	212 6b247705584d23d0
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=3 text/plain excluded=none	178 82a6cdc16c1dfe6f
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=3 application/json excluded=all	1537 cb8d9e5c3d5d6885
+seed=5112 [("about", "urn:example:target:beta"), ("kind", "urn:example:ledger:Task")] limit=3 omit excluded=all	1599 6b64289fb82ebae5
+seed=5112 [("parent", "#3")] limit=0 text/plain excluded=all	3044 57502093baaa7575
+seed=5112 [("parent", "#3")] limit=0 text/plain excluded=count	2154 1d18b0148fbe22ea
+seed=5112 [("parent", "#3")] limit=0 text/plain excluded=none	2052 a9160b3b3ae65dd5
+seed=5112 [("parent", "#3")] limit=0 application/json excluded=all	32834 9a951374a8ffdf85
+seed=5112 [("parent", "#3")] limit=0 omit excluded=all	34198 b8fc6d448f723653
+seed=5112 [("parent", "#3")] limit=3 text/plain excluded=all	1400 76f89fe090fc947b
+seed=5112 [("parent", "#3")] limit=3 text/plain excluded=count	510 e38bea50173e86f8
+seed=5112 [("parent", "#3")] limit=3 text/plain excluded=none	408 6dc3443612f42e5b
+seed=5112 [("parent", "#3")] limit=3 application/json excluded=all	22926 35615daeae749200
+seed=5112 [("parent", "#3")] limit=3 omit excluded=all	23856 3ee8589c6aefc7aa
+seed=5112 [("parent", "#12")] limit=0 text/plain excluded=all	3044 57502093baaa7575
+seed=5112 [("parent", "#12")] limit=0 text/plain excluded=count	2154 1d18b0148fbe22ea
+seed=5112 [("parent", "#12")] limit=0 text/plain excluded=none	2052 a9160b3b3ae65dd5
+seed=5112 [("parent", "#12")] limit=0 application/json excluded=all	32834 9a951374a8ffdf85
+seed=5112 [("parent", "#12")] limit=0 omit excluded=all	34198 b8fc6d448f723653
+seed=5112 [("parent", "#12")] limit=3 text/plain excluded=all	1400 76f89fe090fc947b
+seed=5112 [("parent", "#12")] limit=3 text/plain excluded=count	510 e38bea50173e86f8
+seed=5112 [("parent", "#12")] limit=3 text/plain excluded=none	408 6dc3443612f42e5b
+seed=5112 [("parent", "#12")] limit=3 application/json excluded=all	22926 35615daeae749200
+seed=5112 [("parent", "#12")] limit=3 omit excluded=all	23856 3ee8589c6aefc7aa
+seed=5112 [("parent", "#30")] limit=0 text/plain excluded=all	3044 57502093baaa7575
+seed=5112 [("parent", "#30")] limit=0 text/plain excluded=count	2154 1d18b0148fbe22ea
+seed=5112 [("parent", "#30")] limit=0 text/plain excluded=none	2052 a9160b3b3ae65dd5
+seed=5112 [("parent", "#30")] limit=0 application/json excluded=all	32834 9a951374a8ffdf85
+seed=5112 [("parent", "#30")] limit=0 omit excluded=all	34198 b8fc6d448f723653
+seed=5112 [("parent", "#30")] limit=3 text/plain excluded=all	1400 76f89fe090fc947b
+seed=5112 [("parent", "#30")] limit=3 text/plain excluded=count	510 e38bea50173e86f8
+seed=5112 [("parent", "#30")] limit=3 text/plain excluded=none	408 6dc3443612f42e5b
+seed=5112 [("parent", "#30")] limit=3 application/json excluded=all	22926 35615daeae749200
+seed=5112 [("parent", "#30")] limit=3 omit excluded=all	23856 3ee8589c6aefc7aa
+seed=5112 [("parent", "#41")] limit=0 text/plain excluded=all	3044 57502093baaa7575
+seed=5112 [("parent", "#41")] limit=0 text/plain excluded=count	2154 1d18b0148fbe22ea
+seed=5112 [("parent", "#41")] limit=0 text/plain excluded=none	2052 a9160b3b3ae65dd5
+seed=5112 [("parent", "#41")] limit=0 application/json excluded=all	32834 9a951374a8ffdf85
+seed=5112 [("parent", "#41")] limit=0 omit excluded=all	34198 b8fc6d448f723653
+seed=5112 [("parent", "#41")] limit=3 text/plain excluded=all	1400 76f89fe090fc947b
+seed=5112 [("parent", "#41")] limit=3 text/plain excluded=count	510 e38bea50173e86f8
+seed=5112 [("parent", "#41")] limit=3 text/plain excluded=none	408 6dc3443612f42e5b
+seed=5112 [("parent", "#41")] limit=3 application/json excluded=all	22926 35615daeae749200
+seed=5112 [("parent", "#41")] limit=3 omit excluded=all	23856 3ee8589c6aefc7aa
+seed=5112 [("parent", "#55")] limit=0 text/plain excluded=all	3044 57502093baaa7575
+seed=5112 [("parent", "#55")] limit=0 text/plain excluded=count	2154 1d18b0148fbe22ea
+seed=5112 [("parent", "#55")] limit=0 text/plain excluded=none	2052 a9160b3b3ae65dd5
+seed=5112 [("parent", "#55")] limit=0 application/json excluded=all	32834 9a951374a8ffdf85
+seed=5112 [("parent", "#55")] limit=0 omit excluded=all	34198 b8fc6d448f723653
+seed=5112 [("parent", "#55")] limit=3 text/plain excluded=all	1400 76f89fe090fc947b
+seed=5112 [("parent", "#55")] limit=3 text/plain excluded=count	510 e38bea50173e86f8
+seed=5112 [("parent", "#55")] limit=3 text/plain excluded=none	408 6dc3443612f42e5b
+seed=5112 [("parent", "#55")] limit=3 application/json excluded=all	22926 35615daeae749200
+seed=5112 [("parent", "#55")] limit=3 omit excluded=all	23856 3ee8589c6aefc7aa
+seed=5112 [("parent", "#62")] limit=0 text/plain excluded=all	3044 57502093baaa7575
+seed=5112 [("parent", "#62")] limit=0 text/plain excluded=count	2154 1d18b0148fbe22ea
+seed=5112 [("parent", "#62")] limit=0 text/plain excluded=none	2052 a9160b3b3ae65dd5
+seed=5112 [("parent", "#62")] limit=0 application/json excluded=all	32834 9a951374a8ffdf85
+seed=5112 [("parent", "#62")] limit=0 omit excluded=all	34198 b8fc6d448f723653
+seed=5112 [("parent", "#62")] limit=3 text/plain excluded=all	1400 76f89fe090fc947b
+seed=5112 [("parent", "#62")] limit=3 text/plain excluded=count	510 e38bea50173e86f8
+seed=5112 [("parent", "#62")] limit=3 text/plain excluded=none	408 6dc3443612f42e5b
+seed=5112 [("parent", "#62")] limit=3 application/json excluded=all	22926 35615daeae749200
+seed=5112 [("parent", "#62")] limit=3 omit excluded=all	23856 3ee8589c6aefc7aa
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=0 text/plain excluded=all	116 c9354e9a7955281f
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=0 text/plain excluded=count	128 ed0b904cd9bee203
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=0 text/plain excluded=none	128 ed0b904cd9bee203
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=0 application/json excluded=all	180 30f6bb5e2437b43c
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=0 omit excluded=all	180 30f6bb5e2437b43c
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=3 text/plain excluded=all	116 c9354e9a7955281f
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=3 text/plain excluded=count	128 ed0b904cd9bee203
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=3 text/plain excluded=none	128 ed0b904cd9bee203
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=3 application/json excluded=all	180 30f6bb5e2437b43c
+seed=5112 [("kind", "urn:example:ledger:Nothing")] limit=3 omit excluded=all	180 30f6bb5e2437b43c
