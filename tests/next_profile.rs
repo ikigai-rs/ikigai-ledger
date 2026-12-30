@@ -1240,6 +1240,9 @@ fn next_narrowed() {
 /// The stores are kept under `NEXT_PROFILE_DIR` (an absolute path) between runs, so that two
 /// builds (main and a branch) time the same files in turns. `NEXT_PROFILE_RUNS` (default 3)
 /// cold calls per request per run; each prints a `SAMPLE` line for the caller to aggregate.
+/// A label, the resource and its arguments.
+type Timed<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+
 #[test]
 #[ignore]
 fn next_open_lead() {
@@ -1288,8 +1291,7 @@ fn next_open_lead() {
             eprintln!("filled {name} in {:?}", start.elapsed());
         }
         let b = bench(&store, true);
-        let mut requests: Vec<(&str, &str, Vec<(&str, &str)>)> =
-            vec![("next", "urn:iki:ledger:next", vec![])];
+        let mut requests: Vec<Timed> = vec![("next", "urn:iki:ledger:next", vec![])];
         if shape.rare {
             requests.push((
                 "next kind=Rare limit=0",

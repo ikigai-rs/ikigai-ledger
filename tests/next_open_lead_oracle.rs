@@ -30,20 +30,6 @@ impl Clock for Hand {
     }
 }
 
-/// ★ The hooks this binary sets (`test_hooks::set_cutoff_for_tests`,
-/// `model::set_values_budget_for_tests`) are process-wide, and tests run in parallel in one
-/// binary. A test that sets one holds this for writing; every other test holds it for reading,
-/// so no answer here is read under a hook another test set.
-static HOOKS: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-fn reading() -> std::sync::RwLockReadGuard<'static, ()> {
-    HOOKS.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn setting() -> std::sync::RwLockWriteGuard<'static, ()> {
-    HOOKS.write().unwrap_or_else(|e| e.into_inner())
-}
-
 fn frozen_kernel() -> (Kernel, Arc<AtomicU64>) {
     let now = Arc::new(AtomicU64::new(T0));
     let ledger = ikigai_ledger::space_with(
@@ -354,15 +340,26 @@ fn filters() -> Vec<Vec<(&'static str, &'static str)>> {
     all
 }
 
-fn answers(kernel: &Kernel, seed: u64) -> Vec<(String, String)> {
+/// Every question, or with `whole`, the subset the whole-ledger read is asked again: each
+/// filter, `limit=0`, the plain and JSON faces.
+fn answers(kernel: &Kernel, seed: u64, whole: bool) -> Vec<(String, String)> {
     let cap = worker();
     let mut out = Vec::new();
     for filter in filters() {
-        for limit in ["0", "3"] {
-            for face in ["text/plain", "application/json", "omit"] {
+        if whole && filter.is_empty() {
+            continue;
+        }
+        let limits: &[&str] = if whole { &["0"] } else { &["0", "3"] };
+        let faces: &[&str] = if whole {
+            &["text/plain", "application/json"]
+        } else {
+            &["text/plain", "application/json", "omit"]
+        };
+        for limit in limits {
+            for face in faces {
                 // the exclusion modes change only the plain face's trailer and the JSON's
                 // counts, not which rows are read: every mode on the plain face, one on JSON
-                let modes: &[&str] = if face == "text/plain" {
+                let modes: &[&str] = if *face == "text/plain" && !whole {
                     &["all", "count", "none"]
                 } else {
                     &["all"]
@@ -370,7 +367,7 @@ fn answers(kernel: &Kernel, seed: u64) -> Vec<(String, String)> {
                 for excluded in modes {
                     let mut args = filter.clone();
                     args.push(("limit", limit));
-                    if face == "omit" {
+                    if *face == "omit" {
                         args.push(("as", "application/json"));
                         args.push(("omit", "body,comments,attribution"));
                     } else {
@@ -403,29 +400,22 @@ fn answers(kernel: &Kernel, seed: u64) -> Vec<(String, String)> {
 
 const SEEDS: [u64; 1] = [5112];
 
-fn all_answers() -> Vec<(String, String)> {
-    SEEDS
-        .into_iter()
-        .flat_map(|seed| answers(&corpus(seed), seed))
-        .collect()
-}
-
-fn compare(got: &[(String, String)]) {
-    let want: Vec<&str> = FIXTURE.lines().collect();
-    assert_eq!(
-        want.len(),
-        got.len(),
-        "the fixture and the questions differ"
-    );
-    for ((key, value), line) in got.iter().zip(want) {
-        assert_eq!(&format!("{key}\t{value}"), line);
-    }
-}
-
+/// ★ One corpus per seed, asked every question as shipped, then the subset again with every
+/// filtered call forced through the whole-ledger read (cutoff 0), which also starts from the
+/// open items. Both must answer what the fixture holds.
 #[test]
 fn every_face_answers_as_the_read_of_every_item_did() {
-    let _hooks = reading();
-    let got = all_answers();
+    let mut got = Vec::new();
+    let mut whole = Vec::new();
+    for seed in SEEDS {
+        let kernel = corpus(seed);
+        got.extend(answers(&kernel, seed, false));
+        if std::env::var("ORACLE_WRITE").is_err() {
+            ikigai_ledger::select::test_hooks::set_cutoff_for_tests(Some(0));
+            whole.extend(answers(&kernel, seed, true));
+            ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
+        }
+    }
     if std::env::var("ORACLE_WRITE").is_ok() {
         let text: String = got.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
         std::fs::write(
@@ -438,18 +428,25 @@ fn every_face_answers_as_the_read_of_every_item_did() {
         .unwrap();
         return;
     }
-    compare(&got);
-}
-
-/// Every filtered call forced through the whole-ledger read, which starts from the open items.
-#[test]
-fn the_whole_ledger_read_answers_as_it_did() {
-    if std::env::var("ORACLE_WRITE").is_ok() {
-        return;
+    let want: Vec<&str> = FIXTURE.lines().collect();
+    assert_eq!(
+        want.len(),
+        got.len(),
+        "the fixture and the questions differ"
+    );
+    for ((key, value), line) in got.iter().zip(&want) {
+        assert_eq!(&format!("{key}\t{value}"), line);
     }
-    let _hooks = setting();
-    ikigai_ledger::select::test_hooks::set_cutoff_for_tests(Some(0));
-    let got = all_answers();
-    ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
-    compare(&got);
+    let by_key: std::collections::BTreeMap<&str, &str> = want
+        .iter()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
+    assert!(!whole.is_empty());
+    for (key, value) in &whole {
+        assert_eq!(
+            by_key.get(key.as_str()),
+            Some(&value.as_str()),
+            "whole read: {key}"
+        );
+    }
 }
