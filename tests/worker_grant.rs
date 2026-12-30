@@ -587,3 +587,61 @@ fn the_store_token_a_worker_holds_is_still_raw_authority_without_a_door_rule() {
     let doc: serde_json::Value = serde_json::from_str(&view).expect("JSON");
     assert_eq!(doc["item"]["status"], "closed", "{view}");
 }
+
+/// ★ Ledger #5487 under the narrow published grants: a closer holding only read, close and the
+/// two store grants reads the item's claim digest and closes with `if_claim_digest`; a claim
+/// made after its read is refused under the same grants, with nothing written.
+#[test]
+fn a_closer_grant_reads_the_claim_digest_and_closes_with_it() {
+    let kernel = ledger_with_an_item();
+    let c = closer();
+    let w = worker();
+    let claim_digest = |kernel: &Kernel| -> String {
+        let read = try_as(
+            kernel,
+            &c,
+            Verb::Source,
+            &at("item:1"),
+            &[("as", "application/json")],
+        )
+        .expect("a closer reads the item");
+        let json: serde_json::Value = serde_json::from_str(&read).unwrap();
+        json["item"]["claim_digest"].as_str().unwrap().to_string()
+    };
+    let seen = claim_digest(&kernel);
+    try_as(
+        &kernel,
+        &w,
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "1"), ("content", "worker-1"), ("lease", "1h")],
+    )
+    .expect("a worker claims after the closer's read");
+    match try_as(
+        &kernel,
+        &c,
+        Verb::Sink,
+        &at("close"),
+        &[("item", "1"), ("if_claim_digest", &seen)],
+    ) {
+        Err(Error::Conflict(message)) => assert!(
+            message.contains("is now held by worker-1") && message.contains("nothing was written"),
+            "{message}"
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let view = source(&kernel, &at("item:1"), &[]);
+    assert!(view.contains("worker-1"), "the claim is intact: {view}");
+
+    let now = claim_digest(&kernel);
+    assert_ne!(now, seen);
+    let closed = try_as(
+        &kernel,
+        &c,
+        Verb::Sink,
+        &at("close"),
+        &[("item", "1"), ("if_claim_digest", &now)],
+    )
+    .expect("a closer closes with the claim digest it read");
+    assert!(closed.contains("closed"), "{closed}");
+}
