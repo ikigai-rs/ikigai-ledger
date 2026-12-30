@@ -4354,7 +4354,7 @@ fn framed_digest(rows: &[&Row], version: &str, fields: &[(&str, &str)]) -> Optio
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
     hash.update(version);
-    for (field, _) in fields {
+    for &(field, _) in fields {
         let binding = rows.first()?.get(field);
         if rows.iter().skip(1).any(|r| r.get(field) != binding) {
             return None;

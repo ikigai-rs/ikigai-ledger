@@ -6542,6 +6542,7 @@ impl CloseEndpoint {
                 )
                 .input(ledger_arg("close"))
                     .input(guard::argument())
+                    .input(guard::claim_argument())
                     .summary(
                         "Set the status to closed, record why, and release any claim. Needs \
                          `urn:cap:ledger:close:{ledger}` or `urn:cap:ledger:write:{ledger}`.",
