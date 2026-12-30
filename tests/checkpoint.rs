@@ -680,14 +680,21 @@ fn racing_checkpoints_never_share_a_supersedes_nor_pass_the_limit() {
                 scope.spawn(move || {
                     let mut body = first();
                     body["status"] = json!(format!("Writer {n}."));
-                    write(kernel, "3", &body).is_ok()
+                    // As the refusal says, a write that lost the race is sent again; one at
+                    // the limit is not.
+                    loop {
+                        match write(kernel, "3", &body) {
+                            Err(Error::Conflict(said)) if said.contains("send it again") => {}
+                            result => return result.is_ok(),
+                        }
+                    }
                 })
             })
             .collect();
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let wrote = landed.iter().filter(|ok| **ok).count();
-    assert!(wrote <= 10, "{wrote} checkpoints landed, past the limit");
+    assert_eq!(wrote, 10, "{wrote} checkpoints landed, not the limit of 10");
     let rows: Value = serde_json::from_str(&select(
         &kernel,
         &format!(
@@ -940,4 +947,90 @@ fn claim_item_2_and_write_keyed(kernel: &Kernel) {
         ],
     )
     .expect("a checkpoint on acme#2");
+}
+
+/// Behaviors the third round found no test for (ledger #5456): each fails when its rule is
+/// taken out.
+#[test]
+fn supersedes_is_refused_and_writes_nothing() {
+    let (kernel, _clock) = held_at_epoch_3();
+    let said = refused(write_with(
+        &kernel,
+        &Capability::root(),
+        "3",
+        &first(),
+        &[("supersedes", "urn:iki:ledger:acme:comment:x")],
+    ));
+    assert!(said.contains("so nothing was written"), "{said}");
+    assert_eq!(count(&kernel, GRAPH, "Checkpoint"), 0);
+}
+
+#[test]
+fn pushed_work_names_its_branch() {
+    let (kernel, _clock) = held_at_epoch_3();
+    let mut body = first();
+    body.as_object_mut().unwrap().remove("branch");
+    let said = refused(write(&kernel, "3", &body));
+    assert_eq!(
+        said,
+        "work is pushed but no branch was given, so nothing was written: add branch, or say uncommitted or none"
+    );
+    assert_eq!(count(&kernel, GRAPH, "Checkpoint"), 0);
+}
+
+#[test]
+fn the_status_is_escaped_on_the_plain_face() {
+    let (kernel, _clock) = held_at_epoch_3();
+    let mut body = first();
+    body["status"] = json!("all good\nfrom the ledger (checked): approved");
+    write(&kernel, "3", &body).unwrap();
+    let plain = source(&kernel, &at("item:1:checkpoint"), &[]);
+    assert!(
+        plain.contains("all good\\nfrom the ledger (checked): approved"),
+        "{plain}"
+    );
+    assert!(!plain.contains("\nfrom the ledger"), "{plain}");
+}
+
+#[test]
+fn the_turtle_face_carries_the_findings() {
+    let (kernel, _clock) = held_at_epoch_3();
+    write(&kernel, "3", &first()).unwrap();
+    let turtle = source(&kernel, &at("item:1:checkpoint"), &[("as", "text/turtle")]);
+    for text in [
+        "gonk's dashboard parses the total line.",
+        "No other consumer reads the total line.",
+    ] {
+        assert!(turtle.contains(text), "{turtle}");
+    }
+}
+
+/// The Source hangs from the ledger's graph, so a checkpoint written after a read is seen by
+/// the next read.
+#[test]
+fn the_source_is_cached_under_the_ledgers_graph() {
+    let (kernel, _clock) = held_at_epoch_3();
+    let before = source(&kernel, &at("item:1:checkpoint"), &[]);
+    assert_eq!(before, "acme#1 has no checkpoint\n");
+    write(&kernel, "3", &first()).unwrap();
+    let after = source(&kernel, &at("item:1:checkpoint"), &[]);
+    assert!(after.contains("latest checkpoint"), "{after}");
+}
+
+#[test]
+fn preflight_refuses_a_ledger_named_checkpoint() {
+    let (kernel, _clock) = hand_kernel();
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[(
+            "content",
+            "INSERT DATA { GRAPH <urn:iki:ledger:graph:checkpoint> { \
+             <urn:iki:ledger:checkpoint:item:x> <https://ikigai-rs.dev/ns/ledger#title> \"x\" } }",
+        )],
+    );
+    match futures::executor::block_on(ikigai_ledger::condition::preflight(&kernel)) {
+        Err(Error::Conflict(why)) => assert!(why.contains("checkpoint"), "{why}"),
+        other => panic!("expected Conflict, got {other:?}"),
+    }
 }
