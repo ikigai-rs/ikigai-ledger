@@ -30,6 +30,22 @@
   26% less on a queue of 537 open and 12,888 closed; the list of ledgers 11% and 20% less
   (`docs/next-profile.md`). Every answer is the same: `tests/next_open_lead_oracle.rs`
   compares each face, filter and `limit=` with the read it replaced.
+- The list of ledgers (`urn:iki:ledger:ledgers`) counts each row's `ready` from small reads
+  (ledger #5467). Since 0.27.8 each row ran the whole readiness read behind `next`, which loads
+  thirteen fields of every open item, sorted, and the list is one cached answer that a write to
+  any ledger it shows drops. The count now comes from the open items' IRIs, the items that are
+  claimed, awaiting or deferred, the `blocks` edges, the blockers in other ledgers, the ready
+  conditions and the standing offers, subtracted in Rust. A `blocks` cycle, a ready condition
+  with an open party, or an item with more than one `deferred` value still takes the whole read,
+  with its refusals word for word. Each small read is a kernel sub-request that names no
+  instant, so a ledger nobody wrote to answers them from the kernel's cache; the list asks the
+  standing offers in a form that names no instant and compares a place's end in Rust (`next`
+  keeps its query). One ledger of
+  26,000 items, a claim, then a read of the list: 573 ms before, 260 ms after (medians of 9, same
+  machine). The list answers the same fields and numbers on every face, for every caller, and an
+  offer that runs out still changes `ready` at its end. Tests: `tests/ledgers_ready_oracle.rs`
+  (the count and its instant against the whole read after random writes),
+  `tests/ledgers_row_cache.rs`. Measurements: `docs/next-profile.md`, "The list of ledgers".
 
 ### Upgrade from older versions
 

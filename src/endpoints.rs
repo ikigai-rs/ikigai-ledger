@@ -10073,6 +10073,60 @@ async fn dispatch_ready(
     Ok((set, offer_ends))
 }
 
+/// How many items an unfiltered `next` with no waiter would find ready, and when an offer
+/// changes that: `dispatch_ready(.., &Filter::default(), now, false, None, ..)`'s count and
+/// instant, from small reads (ledger #5467, [`select::ready_iris`]). When those cannot decide,
+/// the whole read answers, with its refusals.
+async fn ready_count(
+    client: &StoreClient<'_, '_>,
+    now: u64,
+    kinds: &[crate::condition::EvidenceKind],
+) -> Result<(usize, Option<u64>)> {
+    let small = match select::ready_iris(client, kinds).await? {
+        Some(mut ready) => {
+            let offers = wait::standing_offers_uncut(client, now).await?;
+            let offer_ends = wait::remove_offered(&mut ready, &offers, now);
+            Some((ready.len(), offer_ends))
+        }
+        None => None,
+    };
+    #[cfg(feature = "test-hooks")]
+    {
+        use select::test_hooks as hooks;
+        use std::sync::atomic::Ordering;
+        if hooks::COMPARE_READY.load(Ordering::SeqCst) {
+            let whole = dispatch_ready(client, &Filter::default(), now, false, None, kinds)
+                .await
+                .map(|(set, ends)| (set.ready.len(), ends));
+            hooks::READY_COMPARED.fetch_add(1, Ordering::SeqCst);
+            if let Some(small) = small {
+                hooks::READY_SMALL.fetch_add(1, Ordering::SeqCst);
+                if small.1.is_some() {
+                    hooks::READY_WITH_DEADLINE.fetch_add(1, Ordering::SeqCst);
+                }
+                let agrees = matches!(&whole, Ok(whole) if *whole == small);
+                if !agrees {
+                    hooks::READY_MISMATCHES
+                        .lock()
+                        .expect("mismatch lock")
+                        .push(format!(
+                            "{} at {now}: small reads {small:?}, whole read {whole:?}",
+                            client.ledger().name()
+                        ));
+                }
+            }
+        }
+    }
+    match small {
+        Some(small) => Ok(small),
+        None => {
+            let (set, offer_ends) =
+                dispatch_ready(client, &Filter::default(), now, false, None, kinds).await?;
+            Ok((set.ready.len(), offer_ends))
+        }
+    }
+}
+
 #[async_trait]
 impl Endpoint for NextEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
@@ -10598,21 +10652,13 @@ impl Endpoint for LedgersEndpoint {
             );
             let rows = client.select(&query).await?;
             if let Some(row) = rows.iter().find(|row| row.contains_key("g")) {
-                let (set, offer_ends) = dispatch_ready(
-                    &client,
-                    &Filter::default(),
-                    clock.now,
-                    false,
-                    None,
-                    &self.kinds,
-                )
-                .await?;
+                let (ready, offer_ends) = ready_count(&client, clock.now, &self.kinds).await?;
                 deadline = deadline.into_iter().chain(offer_ends).min();
                 found.push((
                     ledger,
                     count(row, "items"),
                     count(row, "open"),
-                    set.ready.len(),
+                    ready,
                     condition::stuck_open(&rows, &self.kinds).len(),
                 ));
             }
