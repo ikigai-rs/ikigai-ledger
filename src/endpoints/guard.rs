@@ -15,7 +15,10 @@ pub(super) fn argument() -> ArgSpec {
 pub(super) fn claim_argument() -> ArgSpec {
     ArgSpec::new("if_claim_digest")
         .summary(
-            "Close only if the item still holds this claim digest from its JSON or Turtle face.",
+            "Close only if the item still holds this claim digest from its JSON or Turtle face. \
+             The claim epoch counts only while somebody holds the item, so the digest of an \
+             unclaimed item still matches after a claim and release in between: nobody holds \
+             it, so nothing is lost.",
         )
         .class(v::ext::XSD_STRING)
         .optional()
@@ -116,6 +119,7 @@ impl Guard {
                 model::DIGEST_VERSION,
                 &model::DIGEST_FIELDS,
                 &["title", "status"],
+                None,
                 expected,
             ));
         }
@@ -126,6 +130,7 @@ impl Guard {
                 model::CLAIM_DIGEST_VERSION,
                 &model::CLAIM_DIGEST_FIELDS,
                 &[],
+                Some(model::CLAIM_DIGEST_COUNTED_WITH),
                 expected,
             ));
         }
@@ -252,12 +257,15 @@ fn claim_refusal(item: &Item, verb: &str, expected: &str) -> String {
 }
 
 /// One digest's in-update check: each field bound at most once, framed as the read frames it.
+/// `counted_with` names a field that counts only while another is bound, as
+/// [`model::claim_digest_of`] counts the epoch only while there is a holder.
 fn framed(
     item: &str,
     prefix: &str,
     version: &str,
     fields: &[(&str, &str)],
     required: &[&str],
+    counted_with: Option<(&str, &str)>,
     expected: &str,
 ) -> String {
     let mut pattern = String::new();
@@ -274,7 +282,12 @@ fn framed(
         pattern.push_str(&format!(
             " FILTER NOT EXISTS {{ <{item}> <{predicate}> {other} FILTER(!sameTerm({other}, {var})) }} "
         ));
-        let value = format!("COALESCE(STR({var}), \"\")");
+        let value = match counted_with {
+            Some((counted, with)) if counted == field => {
+                format!("COALESCE(IF(BOUND(?{prefix}_{with}), STR({var}), \"\"), \"\")")
+            }
+            _ => format!("COALESCE(STR({var}), \"\")"),
+        };
         frame.push_str(&format!(", STR(STRLEN({value})), \":\", {value}"));
     }
     format!(

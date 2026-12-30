@@ -660,8 +660,8 @@ the target. Even a single space is refused.
 `digest` does not cover claims, so a close guarded by it alone still releases a claim made
 after your read. Read the item's JSON `item.claim_digest` or Turtle `ledger:claimDigest` and
 send it as `if_claim_digest=` on close. The close's update checks it in its first operation,
-beside `if_digest`, so a claim, hand-back or release that lands between your read and the
-write leaves nothing written. It works alone, with `if_digest` and with `epoch=`. To close
+beside `if_digest`, so a claim or hand-back that lands between your read and the write, or
+the release of a claim you saw, leaves nothing written. It works alone, with `if_digest` and with `epoch=`. To close
 an item you know is claimed, send the claim digest you saw. A close without it behaves as
 before.
 
@@ -669,6 +669,11 @@ The claim digest covers holder, principal, claim epoch and what the item awaits,
 lease's end, so a renewal by the same holder leaves it unchanged. It is framed as `digest`
 is: SHA-256 over `ledger-claim-digest/1`, then for each of holder, principal, epoch and
 awaiting the value's length in characters, `:`, and the value, an absent field being empty.
+The epoch counts only while somebody holds the item: a release keeps the epoch in the store
+while the JSON shows `claim: null`, so an unclaimed item has one claim digest whatever its
+past. A close sent with the digest of an unclaimed item is therefore accepted when somebody
+claimed and released it in between: nobody holds it, so nothing is lost. A new claim after a
+release still moves it, because a held claim carries its epoch.
 From the JSON face those are `claim.holder`, `claim.principal`, `claim.epoch` in decimal, and
 `awaiting` as its IRI (`urn:iki:ledger:awaiting:dispatcher` or `…:person`). The JSON
 Conflict payload adds `expected_claim` and `held_claim`. Older hosts refuse the argument by

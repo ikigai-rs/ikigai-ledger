@@ -331,3 +331,92 @@ fn the_contract_lists_the_argument_on_close() {
     let meta = ok(k, Verb::Meta, CLOSE, &[]);
     assert!(meta.contains("if_claim_digest"), "{meta}");
 }
+
+/// The claim digest a client computes from what the JSON face shows.
+fn computed_from_json(item: &serde_json::Value) -> String {
+    let claim = &item["claim"];
+    let epoch = claim["epoch"].as_u64().map(|e| e.to_string());
+    let awaiting = item["awaiting"]
+        .as_str()
+        .map(|a| format!("urn:iki:ledger:awaiting:{a}"));
+    ikigai_ledger::model::claim_digest_of(&[
+        claim["holder"].as_str(),
+        claim["principal"].as_str(),
+        epoch.as_deref(),
+        awaiting.as_deref(),
+    ])
+}
+
+/// Second round of #5487: the epoch counts only while there is a holder, so an unclaimed item
+/// has one claim digest whatever its past, and the JSON face, the read and the update agree on
+/// it: never claimed, claimed and released, and taken over.
+#[test]
+fn the_json_the_read_and_the_update_agree_never_claimed_released_and_taken_over() {
+    let unclaimed = ikigai_ledger::model::claim_digest_of(&[None, None, None, None]);
+
+    // Never claimed.
+    let (cell, _) = scheduled();
+    let k = cell.get().unwrap();
+    append_iri(k, "probe", &[]);
+    let item = read(k);
+    assert_eq!(item["claim"], serde_json::Value::Null);
+    assert_eq!(item["claim_digest"].as_str().unwrap(), unclaimed);
+    assert_eq!(computed_from_json(&item), unclaimed);
+    close(k, &[("if_claim_digest", &unclaimed)]).expect("the update agrees");
+    assert_eq!(read(k)["status"], "closed");
+
+    // Claimed and released: the store keeps the epoch, the JSON shows no claim, and the digest
+    // is the never-claimed one. A close sent with the digest read before the claim is
+    // accepted: nobody holds it, so nothing is lost.
+    let (cell, _) = scheduled();
+    let k = cell.get().unwrap();
+    append_iri(k, "probe", &[]);
+    let before = claim_digest(k);
+    sink(k, CLAIM, &[("item", "#1"), ("content", "worker-1")]);
+    assert_ne!(claim_digest(k), before, "a held claim carries its epoch");
+    delete(k, CLAIM, &[("item", "#1")]);
+    let item = read(k);
+    assert_eq!(item["claim"], serde_json::Value::Null);
+    assert_eq!(item["claim_digest"].as_str().unwrap(), unclaimed);
+    assert_eq!(computed_from_json(&item), unclaimed);
+    // A new claim after the release still moves it.
+    sink(k, CLAIM, &[("item", "#1"), ("content", "worker-1")]);
+    let held = read(k);
+    assert_ne!(held["claim_digest"].as_str().unwrap(), unclaimed);
+    assert_eq!(
+        computed_from_json(&held),
+        held["claim_digest"].as_str().unwrap()
+    );
+    delete(k, CLAIM, &[("item", "#1")]);
+    close(k, &[("if_claim_digest", &before)]).expect("the update agrees after a release");
+    assert_eq!(read(k)["status"], "closed");
+
+    // Taken over: the new holder at the new epoch, computed from the JSON, closes it.
+    let (cell, _) = scheduled();
+    let k = cell.get().unwrap();
+    append_iri(k, "probe", &[]);
+    sink(
+        k,
+        CLAIM,
+        &[("item", "#1"), ("content", "worker-1"), ("lease", "1s")],
+    );
+    let first = claim_digest(k);
+    sink(
+        k,
+        CLAIM,
+        &[
+            ("item", "#1"),
+            ("content", "worker-2"),
+            ("takeover", "true"),
+            ("from", "worker-1"),
+        ],
+    );
+    let item = read(k);
+    assert_eq!(item["claim"]["holder"], "worker-2");
+    let taken = item["claim_digest"].as_str().unwrap().to_string();
+    assert_ne!(taken, first);
+    assert_eq!(computed_from_json(&item), taken);
+    refused(close(k, &[("if_claim_digest", &first)]));
+    close(k, &[("if_claim_digest", &taken)]).expect("the update agrees after a takeover");
+    assert_eq!(read(k)["status"], "closed");
+}
