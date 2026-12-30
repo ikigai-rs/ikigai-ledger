@@ -1512,12 +1512,16 @@ pub(crate) async fn standing_offers(
     // #5009): joined, the store started from the `status open` pattern and probed the union
     // once per open item, which was 0.47 s of a 5.2 s `next` at 50,000 open items, with no
     // offer or place anywhere. As a filter it costs what the offers and places cost.
+    //
+    // ★ The place's end is compared in Rust, not in the query (ledger #5467): a query that
+    // names the instant is a new query at every instant, and the kernel cache never answers
+    // it, so the list of ledgers asked it again of every ledger nobody wrote to.
     let rows = client
         .select(&format!(
-            "SELECT DISTINCT ?item WHERE {{ {} }}",
+            "SELECT DISTINCT ?item ?live WHERE {{ {} }}",
             client.in_graph(&format!(
                 "{{ ?item <{to}> ?to }} UNION \
-                 {{ ?place <{on}> ?item ; <{expires}> ?live . FILTER(?live > {at}) }}\n\
+                 {{ ?place <{on}> ?item ; <{expires}> ?live }}\n\
                  FILTER EXISTS {{ ?item <{status}> <{open}> }}\n\
                  FILTER NOT EXISTS {{ ?item <{by}> ?held }}",
                 to = v::OFFERED_TO,
@@ -1526,15 +1530,22 @@ pub(crate) async fn standing_offers(
                 status = v::STATUS,
                 open = v::OPEN,
                 by = v::CLAIMED_BY,
-                at = datetime(now),
             ))
         ))
         .await?;
     let mut offers = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for row in &rows {
         let Some(iri) = row.get("item") else {
             continue;
         };
+        let live = match row.get("live") {
+            None => true,
+            Some(live) => model::millis(&live.value).is_some_and(|live| live > now),
+        };
+        if !live || !seen.insert(iri.value.clone()) {
+            continue;
+        }
         let Some(item) = model::load_item(client, &iri.value).await? else {
             continue;
         };
@@ -1595,6 +1606,38 @@ pub(crate) fn exclude_offered(
         return Some(now);
     }
     // A made-up offer that is not shown is not bounded by its moving end, only by its place.
+    offers
+        .iter()
+        .map(|o| {
+            if o.synthesized {
+                o.lapses
+            } else {
+                o.ends.min(o.lapses)
+            }
+        })
+        .min()
+}
+
+/// [`exclude_offered`] with no waiter, over a ready set of IRIs (ledger #5467): every offered
+/// item leaves `ready`, whoever asks, since an offer is honored only for the waiter it names.
+/// Returns the same instant [`exclude_offered`] would.
+pub(crate) fn remove_offered(
+    ready: &mut std::collections::BTreeSet<String>,
+    offers: &[Standing],
+    now: u64,
+) -> Option<u64> {
+    if offers.is_empty() {
+        return None;
+    }
+    let mut shown_moving = false;
+    for o in offers {
+        if ready.remove(&o.item) {
+            shown_moving |= o.synthesized;
+        }
+    }
+    if shown_moving {
+        return Some(now);
+    }
     offers
         .iter()
         .map(|o| {

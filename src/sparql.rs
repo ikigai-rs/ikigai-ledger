@@ -235,94 +235,12 @@ pub type Row = BTreeMap<String, Binding>;
 pub struct StoreClient<'a, 'i> {
     inv: &'a Invocation<'i>,
     ledger: Ledger,
-    /// Where this client's reads are written down, when a computation over them is to be
-    /// reused (ledger #5467): see [`Tape`].
-    tape: Option<&'a Tape>,
-}
-
-/// One read a [`StoreClient`] made: the store door, the graph and the query text.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct Read {
-    endpoint: &'static str,
-    graph: String,
-    query: String,
-}
-
-/// The SHA-256 of a store answer's bytes.
-pub(crate) type Digest = [u8; 32];
-
-fn digest(bytes: &[u8]) -> Digest {
-    use sha2::{Digest as _, Sha256};
-    Sha256::digest(bytes).into()
-}
-
-/// The reads one computation made, in order, each with a digest of what the store answered
-/// (ledger #5467).
-///
-/// ★ **What it proves.** A computation that reads only through its [`StoreClient`] is a
-/// function of the answers it got, in the order it asked, and of the arguments it was given.
-/// So if the same queries, asked again in the same order under the caller's own capability,
-/// answer the same bytes, computing again would ask the same queries, get the same answers
-/// and reach the same result. [`Tape::replay`] asks them again. Each is a kernel sub-request
-/// like any other: a ledger nobody wrote to answers it from the kernel's cache, and a write to
-/// the ledger's graph cuts it, so the replay reaches the store only for a ledger that changed.
-///
-/// What a replay fetched is kept ([`Tape::prefetched`]): when it finds a difference, the
-/// computation that follows is served those answers again rather than asking twice, so a
-/// changed ledger costs the reads a fresh computation makes and no more.
-#[derive(Default)]
-pub(crate) struct Tape {
-    reads: std::sync::Mutex<Vec<(Read, Digest)>>,
-    prefetched: std::sync::Mutex<std::collections::HashMap<Read, Vec<u8>>>,
-}
-
-impl Tape {
-    /// Ask `reads` again through `client`, in order, and say whether every answer is the one
-    /// recorded. Stops at the first difference. What was fetched is kept for the computation
-    /// that follows a difference.
-    pub(crate) async fn replay(
-        &self,
-        client: &StoreClient<'_, '_>,
-        reads: &[(Read, Digest)],
-    ) -> Result<bool> {
-        for (read, recorded) in reads {
-            let bytes = query_in(client.inv, read.endpoint, &read.graph, &read.query).await?;
-            let same = digest(&bytes) == *recorded;
-            self.prefetched
-                .lock()
-                .expect("tape lock")
-                .insert(read.clone(), bytes);
-            if !same {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
-    /// The reads recorded so far, in order.
-    pub(crate) fn into_reads(self) -> Vec<(Read, Digest)> {
-        self.reads.into_inner().expect("tape lock")
-    }
 }
 
 impl<'a, 'i> StoreClient<'a, 'i> {
     /// A client over this invocation's kernel, reading and writing one ledger's graph.
     pub fn new(inv: &'a Invocation<'i>, ledger: Ledger) -> Self {
-        StoreClient {
-            inv,
-            ledger,
-            tape: None,
-        }
-    }
-
-    /// The same client, writing every read down on `tape` (ledger #5467). Reads only: a
-    /// computation that writes is not one to reuse.
-    pub(crate) fn taped(&self, tape: &'a Tape) -> StoreClient<'a, 'i> {
-        StoreClient {
-            inv: self.inv,
-            ledger: self.ledger.clone(),
-            tape: Some(tape),
-        }
+        StoreClient { inv, ledger }
     }
 
     /// The ledger this client is scoped to.
@@ -437,29 +355,11 @@ impl<'a, 'i> StoreClient<'a, 'i> {
     }
 
     async fn update_graph(&self, graph: &str, update: &str) -> Result<()> {
-        debug_assert!(self.tape.is_none(), "a taped computation must not write");
         update_in(self.inv, graph, update).await
     }
 
-    async fn query(&self, endpoint: &'static str, graph: &str, query: &str) -> Result<Vec<u8>> {
-        let Some(tape) = self.tape else {
-            return query_in(self.inv, endpoint, graph, query).await;
-        };
-        let read = Read {
-            endpoint,
-            graph: graph.to_string(),
-            query: query.to_string(),
-        };
-        let fetched = tape.prefetched.lock().expect("tape lock").remove(&read);
-        let bytes = match fetched {
-            Some(bytes) => bytes,
-            None => query_in(self.inv, endpoint, graph, query).await?,
-        };
-        tape.reads
-            .lock()
-            .expect("tape lock")
-            .push((read, digest(&bytes)));
-        Ok(bytes)
+    async fn query(&self, endpoint: &str, graph: &str, query: &str) -> Result<Vec<u8>> {
+        query_in(self.inv, endpoint, graph, query).await
     }
 }
 

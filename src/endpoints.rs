@@ -664,8 +664,6 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
         kinds: config.evidence_kinds,
         query_bytes: config.condition_query_bytes,
     });
-    // Each ledger's unfiltered readiness, shared by `next` and the list of ledgers (ledger #5467).
-    let ready: Arc<ReadyMemo> = Arc::default();
     // ⚠ **Bind order is resolution order** (`EndpointSpace` takes the first grammar that
     // matches), and the two ledger-less resources go FIRST. `urn:iki:ledger:policy:next`
     // would otherwise be read as the `next` resource of a ledger called `policy` — which
@@ -676,7 +674,6 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             Exact::new("urn:iki:ledger:ledgers"),
             LedgersEndpoint {
                 kinds: Arc::clone(&kinds),
-                ready: Arc::clone(&ready),
             },
         )
         .bind(
@@ -925,7 +922,6 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
                 policies,
                 lifecycles,
                 kinds,
-                ready,
             },
         )
 }
@@ -10026,8 +10022,6 @@ struct NextEndpoint {
     policies: Arc<Policies>,
     lifecycles: Arc<Lifecycles>,
     kinds: condition::Kinds,
-    /// Where an unfiltered `next` leaves its ready count for the list of ledgers.
-    ready: Arc<ReadyMemo>,
 }
 
 /// An inline argument, or `None` when it is absent.
@@ -10056,128 +10050,6 @@ fn named_drain<'a>(lifecycle: &crate::lifecycle::Lifecycle, name: &'a str) -> Re
     })
 }
 
-/// Each ledger's unfiltered readiness, kept between reads of the list of ledgers (ledger #5467).
-///
-/// ★ **Why the list keeps its own.** The list's answer is one kernel entry hung from every
-/// ledger's graph thread, so a write to any one ledger drops all of it. Until this, the next
-/// read ran [`dispatch_ready`] again for every ledger: the whole readiness read behind `next`,
-/// five times over for one comment. Each ledger's count is kept here instead, with the
-/// [`Tape`](crate::sparql::Tape) of the reads it was computed from. A read of the list asks
-/// those reads again, under its own capability
-/// ([`Tape::replay`](crate::sparql::Tape::replay)). For a ledger nobody wrote to they are
-/// kernel cache hits that answer the same bytes, and the count is reused. For the ledger that
-/// was written to, the first changed answer ends the replay, and the count is computed again
-/// from what was fetched and what is still to fetch.
-///
-/// ★ **Shared with `next`.** A `next` with no filter and no waiter computes the same ready set
-/// for the same principal, so it leaves its count here too, and a list read after it replays
-/// that ledger's reads rather than computing them again. They are cache hits when the list's
-/// caller holds the same capability as `next`'s.
-///
-/// ⚠ **Keyed by the caller's principal**, because an offer is ready only for the principal it
-/// names ([`wait::exclude_offered`]). The capability itself needs no key: every count is used
-/// only after the caller's own reads answered what it was computed from, so a caller who may
-/// not read a ledger is refused by the replay, as by a fresh computation.
-///
-/// ⚠ **Time.** A count holds from the instant it was computed until the first offer in it runs
-/// out: the same window the list's kernel entry had before, now for each ledger on its own. Time
-/// moves an item between `claimed` and `lease expired`, and both leave it out, so only an offer's
-/// end changes the count with nothing written. A read under a pinned instant neither uses nor
-/// leaves a count: it computes as it did before.
-#[derive(Default)]
-struct ReadyMemo(std::sync::Mutex<std::collections::HashMap<ReadyKey, Arc<ReadyEntry>>>);
-
-/// A ledger's graph and the caller's principal (`None` for root or a capability without one).
-type ReadyKey = (String, Option<String>);
-
-/// One ledger's ready count, for one principal, and what it was computed from.
-struct ReadyEntry {
-    reads: Vec<(crate::sparql::Read, crate::sparql::Digest)>,
-    ready: usize,
-    offer_ends: Option<u64>,
-    at: u64,
-}
-
-impl ReadyEntry {
-    fn holds_at(&self, now: u64) -> bool {
-        self.at <= now && self.offer_ends.is_none_or(|ends| now < ends)
-    }
-}
-
-/// How many principal and ledger pairs [`ReadyMemo`] keeps before it starts over. A host
-/// answers few principals and fewer ledgers; the bound is for one that does not.
-const READY_MEMO_ENTRIES: usize = 4096;
-
-impl ReadyMemo {
-    fn key(client: &StoreClient<'_, '_>) -> ReadyKey {
-        (
-            client.ledger().graph(),
-            client
-                .invocation()
-                .capability
-                .principal()
-                .map(str::to_string),
-        )
-    }
-
-    fn keep(&self, client: &StoreClient<'_, '_>, entry: ReadyEntry) {
-        let mut map = self.0.lock().expect("ready memo lock");
-        if map.len() >= READY_MEMO_ENTRIES {
-            map.clear();
-        }
-        map.insert(Self::key(client), Arc::new(entry));
-    }
-
-    /// The unfiltered ready count of `client`'s ledger for its caller at `now`, and when an
-    /// offer in it runs out: kept, if the reads it came from still answer the same, or
-    /// computed, and kept.
-    async fn ready(
-        &self,
-        client: &StoreClient<'_, '_>,
-        clock: &ReadClock,
-        kinds: &[crate::condition::EvidenceKind],
-    ) -> Result<(usize, Option<u64>)> {
-        let now = clock.now;
-        if clock.pinned {
-            let (set, offer_ends) =
-                dispatch_ready(client, &Filter::default(), now, false, None, kinds).await?;
-            return Ok((set.ready.len(), offer_ends));
-        }
-        let kept = self
-            .0
-            .lock()
-            .expect("ready memo lock")
-            .get(&Self::key(client))
-            .cloned();
-        let tape = crate::sparql::Tape::default();
-        if let Some(kept) = kept.filter(|kept| kept.holds_at(now)) {
-            if tape.replay(client, &kept.reads).await? {
-                return Ok((kept.ready, kept.offer_ends));
-            }
-        }
-        let (set, offer_ends) = dispatch_ready(
-            &client.taped(&tape),
-            &Filter::default(),
-            now,
-            false,
-            None,
-            kinds,
-        )
-        .await?;
-        let ready = set.ready.len();
-        self.keep(
-            client,
-            ReadyEntry {
-                reads: tape.into_reads(),
-                ready,
-                offer_ends,
-                at: now,
-            },
-        );
-        Ok((ready, offer_ends))
-    }
-}
-
 /// The same eligible items for next and the inventory. The inventory asks with no filter
 /// or waiter and does not rank. An offer is visible only to the waiter and principal it names.
 async fn dispatch_ready(
@@ -10198,6 +10070,29 @@ async fn dispatch_ready(
         now,
     );
     Ok((set, offer_ends))
+}
+
+/// How many items an unfiltered `next` with no waiter would find ready, and when an offer
+/// changes that: `dispatch_ready(.., &Filter::default(), now, false, None, ..)`'s count and
+/// instant, from small reads (ledger #5467, [`select::ready_iris`]). When those cannot decide,
+/// the whole read answers, with its refusals.
+async fn ready_count(
+    client: &StoreClient<'_, '_>,
+    now: u64,
+    kinds: &[crate::condition::EvidenceKind],
+) -> Result<(usize, Option<u64>)> {
+    match select::ready_iris(client, kinds).await? {
+        Some(mut ready) => {
+            let offers = wait::standing_offers(client, now).await?;
+            let offer_ends = wait::remove_offered(&mut ready, &offers, now);
+            Ok((ready.len(), offer_ends))
+        }
+        None => {
+            let (set, offer_ends) =
+                dispatch_ready(client, &Filter::default(), now, false, None, kinds).await?;
+            Ok((set.ready.len(), offer_ends))
+        }
+    }
 }
 
 #[async_trait]
@@ -10255,44 +10150,15 @@ impl Endpoint for NextEndpoint {
             .map(str::trim)
             .filter(|w| !w.is_empty());
         // ★ Slim records unless the face shows every excluded item whole (ledger #3257).
-        let full = want == JSON && excluded == "all";
-        // ★ The list of ledgers asks this same question of every ledger: no filter, no waiter,
-        // slim records, at a live instant. Answered here, it is left for the list with the reads
-        // it came from (ledger #5467), so a list read after this `next` does not compute it again.
-        let unfiltered = !full
-            && !clock.pinned
-            && waiter.is_none()
-            && filter.kind.is_none()
-            && filter.labels.is_empty()
-            && filter.without.is_empty()
-            && filter.about.is_none()
-            && filter.parent.is_none()
-            && !filter.searches();
-        let tape = crate::sparql::Tape::default();
-        let (mut set, offer_ends) = if unfiltered {
-            dispatch_ready(
-                &client.taped(&tape),
-                &filter,
-                now,
-                full,
-                waiter,
-                &self.kinds,
-            )
-            .await?
-        } else {
-            dispatch_ready(&client, &filter, now, full, waiter, &self.kinds).await?
-        };
-        if unfiltered {
-            self.ready.keep(
-                &client,
-                ReadyEntry {
-                    reads: tape.into_reads(),
-                    ready: set.ready.len(),
-                    offer_ends,
-                    at: now,
-                },
-            );
-        }
+        let (mut set, offer_ends) = dispatch_ready(
+            &client,
+            &filter,
+            now,
+            want == JSON && excluded == "all",
+            waiter,
+            &self.kinds,
+        )
+        .await?;
         // ★ After the ready set, like `labels=`: blocked, the cycle check and leverage have been
         // computed over the whole ledger, so these only choose which items are being asked about.
         // Before the horizons below, because an item this leaves out cannot change this answer.
@@ -10651,8 +10517,6 @@ impl Endpoint for PolicyEndpoint {
 #[derive(Clone)]
 struct LedgersEndpoint {
     kinds: condition::Kinds,
-    /// Each row's readiness, kept until that ledger is written to (ledger #5467).
-    ready: Arc<ReadyMemo>,
 }
 
 #[async_trait]
@@ -10756,7 +10620,7 @@ impl Endpoint for LedgersEndpoint {
             );
             let rows = client.select(&query).await?;
             if let Some(row) = rows.iter().find(|row| row.contains_key("g")) {
-                let (ready, offer_ends) = self.ready.ready(&client, &clock, &self.kinds).await?;
+                let (ready, offer_ends) = ready_count(&client, clock.now, &self.kinds).await?;
                 deadline = deadline.into_iter().chain(offer_ends).min();
                 found.push((
                     ledger,

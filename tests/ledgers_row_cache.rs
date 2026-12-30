@@ -1,8 +1,8 @@
 //! Ledger #5467: the list of ledgers (`urn:iki:ledger:ledgers`) is one kernel entry hung from
-//! every ledger's graph thread, so a write to any one ledger drops all of it. Until 0.28.6 the
-//! next read then ran the whole readiness read behind `next` again for every ledger. Each row's
-//! readiness is now kept with the reads it came from, and a read of the list asks those reads
-//! again: a ledger nobody wrote to answers them from the kernel's cache.
+//! every ledger's graph thread, so a write to any one ledger drops all of it. Before this change
+//! the next read ran the whole readiness read behind `next` again for every ledger. Each row's
+//! ready count now comes from small reads that name no instant, each a kernel sub-request: a
+//! ledger nobody wrote to answers them from the kernel's cache.
 //!
 //! These tests count the work, not the clock. Every read goes through `Kernel::issue_traced`,
 //! and a sub-request that was not a cache hit is one that ran. Each is attributed to a ledger
@@ -158,31 +158,6 @@ fn a_write_to_one_of_five_ledgers_runs_only_that_ledgers_reads_again() {
     }
 }
 
-#[test]
-fn an_unfiltered_next_after_the_write_answers_the_rows_readiness() {
-    let kernel = five_ledgers();
-    let cap = reader(&NAMES);
-    traced(&kernel, &cap, "text/plain");
-    sink(
-        &kernel,
-        "urn:iki:ledger:beta:claim",
-        &[("item", "1"), ("content", "worker-1"), ("lease", "30m")],
-    );
-    // `next` with no query string, under the same capability, computes beta's ready set.
-    let next = try_as(&kernel, &cap, Verb::Source, "urn:iki:ledger:beta:next", &[]).unwrap();
-    assert!(next.contains("ready: 2"), "{next}");
-    let (after, events) = traced(&kernel, &cap, "text/plain");
-    assert!(
-        after.contains("beta                          3 open      3 total      2 ready"),
-        "{after}"
-    );
-    // Only beta's totals and close conditions ran: its readiness came from `next`.
-    let ran = ran(&events);
-    assert_eq!(ran.len(), 1, "{ran:?}");
-    assert_eq!(ran[0].0, "urn:iki:store:graph-select");
-    assert_eq!(ran[0].1, BTreeSet::from(["beta"]));
-}
-
 /// A clock the test moves by hand.
 struct HandClock(Arc<AtomicU64>);
 impl Clock for HandClock {
@@ -294,8 +269,8 @@ fn an_offer_that_runs_out_changes_ready_for_its_own_ledgers_row_only() {
     let (list, events) = traced(&kernel, &someone, "application/json");
     assert_eq!(ready(&list, "alpha"), 2, "{list}");
     assert_eq!(ready(&list, "beta"), 2);
+    // Every read the row makes names no instant, so the answer may come from cached reads.
     let ran = ran(&events);
-    assert!(!ran.is_empty(), "the offer's end did not recompute alpha");
     for (target, read) in &ran {
         assert_eq!(
             read,
