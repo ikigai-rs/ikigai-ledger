@@ -71,7 +71,8 @@
   25 open, 95 ms, was 135 ms; with a ready condition on 1 item in 10, 250 ms, was 352 ms (Apple
   silicon, release build, medians of 9; `docs/next-profile.md`). `tests/read_cost.rs`: the list
   makes more store requests (81, was 66, cold over 8 items per ledger) and reads fewer rows (70,
-  was 105). `next` is unchanged. `items` and `open` are computed as before. Tests:
+  was 105). `next` is unchanged. `items` and `open` are computed as before: counting reads would take
+  them from 35 ms to about 19 ms at 26,000 items (`measure_inventory_totals_26000`), not yet wired in. Tests:
   `tests/ledgers_ready_oracle.rs` now also runs other seeds and damaged data (an item losing its
   title, number or type, a stray open subject, two `deferred` values, two claims, a link to a
   missing item, an item with both statuses).

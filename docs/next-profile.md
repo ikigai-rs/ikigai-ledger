@@ -950,8 +950,14 @@ small reads, and also by the whole read, which prefers `open` among one subject'
 (`model::prefer`, ledger #5112). The gap the item named does not occur on this main, so no
 detection read was added; `tests/ledgers_ready_oracle.rs` pins the agreement.
 
-**Totals.** `items` and `open` are left as they were: not measured in this change for lack of
-time (ledger #5503 left it to a follow-up).
+**Totals.** `items` and `open` are left as they were. `measure_inventory_totals_26000` times
+each query alone through the store at 26,000 items (3 in 4 open), median of 9, cache defeated
+by a write: today's join of every item to its status takes 35 ms. Four counting reads (typed
+Item 3.6 ms; typed Item with no status, a `MINUS`, 8.3 ms; open 2.8 ms; open and not typed Item,
+a `MINUS`, 7.2 ms) take 22 ms together, or about 19 ms when the open count the ready read
+already makes is reused. That saves 13 to 16 ms of a 127 ms row. It is not wired in by this
+change: it needs the totals split out of the query that also reads the close conditions, and a
+totals oracle with a second counter subject, which did not fit in the time.
 
 ### What it measured
 
