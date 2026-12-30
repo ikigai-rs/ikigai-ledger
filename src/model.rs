@@ -4865,7 +4865,7 @@ pub async fn load_checkpoints(
 
 /// Every checkpoint on any of `items`, by its comment IRI (ledger #5456): the same two narrow
 /// reads as [`load_checkpoints`] for a whole page, each over a `VALUES` list of the page's
-/// items (split under the store's bound, see [`values_lists`]), never one read per item.
+/// items (split under the store's bound, see `values_lists`), never one read per item.
 pub async fn load_checkpoints_for(
     client: &StoreClient<'_, '_>,
     items: &[String],
