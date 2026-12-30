@@ -5959,9 +5959,10 @@ impl CommentEndpoint {
                     .input(
                         ArgSpec::new("max-bytes")
                             .summary(
-                                "At most this many bytes of comment text on the page (default \
-                                 1048576): the page ends before the comment that would pass it, \
-                                 and always holds at least one comment.",
+                                "At most this many bytes of comments on the page (default \
+                                 1048576), each comment counted as the JSON writes it, all its \
+                                 fields included: the page ends before the comment that would \
+                                 pass it, and always holds at least one comment, whole.",
                             )
                             .class(v::ext::XSD_INTEGER)
                             .default_value("1048576")
@@ -6116,7 +6117,9 @@ impl CommentEndpoint {
 /// The most comments one page holds, and how many it holds by default (ledger #5496).
 const COMMENT_PAGE_MOST: usize = 250;
 const COMMENT_PAGE_DEFAULT: usize = 50;
-/// How many bytes of comment text one page holds by default (ledger #5496).
+/// How many bytes one page's comments take by default (ledger #5496): each comment counted as
+/// the JSON writes it, all its fields included, so the JSON answer is at most this and a
+/// small envelope unless one comment alone is larger.
 const COMMENT_PAGE_BYTES: u64 = 1_048_576;
 
 /// `comment`'s Source (ledger #5496): one page of an item's comments, newest first.
@@ -6132,19 +6135,20 @@ async fn comment_page(
         .map_err(nothing_was_read)
 }
 
-/// A page's refusal says that nothing was read (ledger #5496), whichever check made it.
+/// A page's refusal says that nothing was read (ledger #5496), whichever check made it: in
+/// its own sentence, so it never reads as the last entry of a list the refusal ends with.
 fn nothing_was_read(error: Error) -> Error {
-    const SAID: &str = "nothing was read";
+    let said = |detail: &str| detail.to_lowercase().contains("nothing was read");
+    let add = |detail: String| {
+        let detail = detail.trim_end().trim_end_matches(['.', ',', ';', ':']).to_string();
+        format!("{detail}. Nothing was read")
+    };
     match error {
-        Error::InvalidArgument { name, detail } if !detail.contains(SAID) => {
-            Error::InvalidArgument {
-                name,
-                detail: format!("{detail}, and {SAID}"),
-            }
-        }
-        Error::NotFound(detail) if !detail.contains(SAID) => {
-            Error::NotFound(format!("{detail}, and {SAID}"))
-        }
+        Error::InvalidArgument { name, detail } if !said(&detail) => Error::InvalidArgument {
+            name,
+            detail: add(detail),
+        },
+        Error::NotFound(detail) if !said(&detail) => Error::NotFound(add(detail)),
         other => other,
     }
 }

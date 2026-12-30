@@ -982,7 +982,7 @@ fn every_refusal_says_nothing_was_read() {
             Error::InvalidArgument { name: said, detail } => {
                 assert_eq!(said, name, "{name}={value:?}: {error}");
                 assert!(
-                    detail.contains("nothing was read"),
+                    detail.to_lowercase().contains("nothing was read"),
                     "{name}={value:?}: {detail}"
                 );
             }
