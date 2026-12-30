@@ -445,6 +445,54 @@ term! {
     SESSION_SUMMARY_CLASS => "SessionSummary";
     /// `ledger:SessionSummaryShape` — the closed SHACL shape every summary is checked against.
     SESSION_SUMMARY_SHAPE => "SessionSummaryShape";
+    /// `ledger:Checkpoint` — a holder's bounded record of where its work stands (ledger #5456).
+    CHECKPOINT_CLASS => "Checkpoint";
+    /// `ledger:CheckpointShape` — the closed SHACL shape every checkpoint is checked against.
+    CHECKPOINT_SHAPE => "CheckpointShape";
+    /// `ledger:CheckpointFinding` — one finding of a checkpoint.
+    CHECKPOINT_FINDING_CLASS => "CheckpointFinding";
+    /// `ledger:CheckpointFindingShape` — the closed SHACL shape every finding is checked against.
+    CHECKPOINT_FINDING_SHAPE => "CheckpointFindingShape";
+    /// `ledger:checkpointEpoch` — the claim epoch a checkpoint was written at.
+    CHECKPOINT_EPOCH => "checkpointEpoch";
+    /// `ledger:checkpointHolder` — the holder label of that claim.
+    CHECKPOINT_HOLDER => "checkpointHolder";
+    /// `ledger:checkpointLeaseUntil` — the claim's lease end, read in the writing update.
+    CHECKPOINT_LEASE_UNTIL => "checkpointLeaseUntil";
+    /// `ledger:supersedes` — the item's latest checkpoint before this one.
+    SUPERSEDES => "supersedes";
+    /// `ledger:checkpointBy` — `agent` or `loop`, as the poster claims.
+    CHECKPOINT_BY => "checkpointBy";
+    /// `ledger:checkpointNext` — the next action.
+    CHECKPOINT_NEXT => "checkpointNext";
+    /// `ledger:checkpointWork` — where the code is.
+    CHECKPOINT_WORK => "checkpointWork";
+    /// `ledger:checkpointBranch`
+    CHECKPOINT_BRANCH => "checkpointBranch";
+    /// `ledger:checkpointCommit`
+    CHECKPOINT_COMMIT => "checkpointCommit";
+    /// `ledger:checkpointDone`
+    CHECKPOINT_DONE => "checkpointDone";
+    /// `ledger:checkpointFinding`
+    CHECKPOINT_FINDING => "checkpointFinding";
+    /// `ledger:checkpointChoice`
+    CHECKPOINT_CHOICE => "checkpointChoice";
+    /// `ledger:checkpointBlocker`
+    CHECKPOINT_BLOCKER => "checkpointBlocker";
+    /// `ledger:checkpointOpen`
+    CHECKPOINT_OPEN => "checkpointOpen";
+    /// `ledger:checkpointArtifact`
+    CHECKPOINT_ARTIFACT => "checkpointArtifact";
+    /// `ledger:findingOf` — the checkpoint a finding belongs to.
+    FINDING_OF => "findingOf";
+    /// `ledger:findingOrder` — a finding's position, from 1.
+    FINDING_ORDER => "findingOrder";
+    /// `ledger:findingText`
+    FINDING_TEXT => "findingText";
+    /// `ledger:findingVerified` — whether the WRITER says it checked the finding.
+    FINDING_VERIFIED => "findingVerified";
+    /// `ledger:findingEvidence`
+    FINDING_EVIDENCE => "findingEvidence";
     /// `ledger:sessionId` — the harness's own session id.
     SESSION_ID => "sessionId";
     /// `ledger:sessionItem` — the item a session summary is about.

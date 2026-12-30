@@ -2483,6 +2483,7 @@ impl AcknowledgmentEndpoint {
             &guard,
             &CommentExtra {
                 decision: None,
+                checkpoint: None,
                 note: None,
                 acks: &[],
                 acks_epoch: 0,

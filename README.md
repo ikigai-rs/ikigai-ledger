@@ -1072,6 +1072,32 @@ note to worker-1 at epoch 2, sent under the dispatcher grant on acme#12 (urn:iki
   `answers=<question>` ends the item's wait on a person once no other question waits), reach a later epoch (even the same worker's next
   claim), or be edited (comments are append-only). `note` is a reserved ledger name.
 
+## Checkpoints: where the work stands, written by the holder
+
+A checkpoint (ledger #5456, [the design](docs/design/checkpoints.md)) is a short, bounded record
+the agent holding an item leaves, so the next agent continues from facts instead of prose:
+
+```text
+iki sink urn:iki:ledger:acme:checkpoint item=1 epoch=3 \
+  content='{"by":"agent","status":"3 of 5 tests pass","next":"Fix the total line","work":"none"}'
+iki source urn:iki:ledger:acme:item:1:checkpoint
+```
+
+- Only the claim's holder writes one, at its current epoch and as the claim's principal; a
+  stale epoch is a Conflict and writes nothing. At most 10 a claim at one epoch.
+- `content` is one JSON object of at most 8 KiB with a closed shape: `by`, `status`, `next`
+  and `work` are required; `branch`, `commit`, `done`, `findings`, `chose`, `blockers`, `open`
+  and `artifacts` are optional. A value that looks like a well-known secret is refused.
+- The arguments are `item`, `epoch`, `content`, `key` and `as`; any other is refused. A `key`
+  already in use answers the existing checkpoint only when it is the same checkpoint on the
+  same item, and is a Conflict otherwise.
+- The ledger writes beside it the holder, the epoch, the lease end, and the checkpoint it
+  supersedes. A checkpoint never hands back, rejects or asks, and never changes `awaiting`.
+- Its text is another agent's data: it is escaped on the plain faces and grants nothing.
+- A checkpoint is a `ledger:Comment`, but a comment write shape (`WriteKind::Comment`) does
+  not apply to it: it is checked against `ledger:CheckpointShape` instead.
+- `checkpoint` is a reserved ledger name.
+
 ## Agent sessions: a summary on the hand-back
 
 Since 0.22.0 (ledger #3022) a worker records the RAW, content-free facts of its agent run on the
