@@ -3730,16 +3730,40 @@ pub(crate) async fn load_rejects(
 /// are one comment.
 fn gather_comment(comments: &mut Vec<Comment>, comment: Comment) {
     match comments.last_mut() {
-        Some(last) if last.iri == comment.iri => {
-            last.rejects.extend(comment.rejects);
-            last.rejects.sort();
-            last.rejects.dedup();
-            last.acks.extend(comment.acks);
-            last.acks.sort();
-            last.acks.dedup();
-        }
+        Some(last) if last.iri == comment.iri => absorb(last, comment),
         _ => comments.push(comment),
     }
+}
+
+/// Fold another row's multi-valued fields into the comment it is one more row of.
+fn absorb(into: &mut Comment, comment: Comment) {
+    into.rejects.extend(comment.rejects);
+    into.rejects.sort();
+    into.rejects.dedup();
+    into.acks.extend(comment.acks);
+    into.acks.sort();
+    into.acks.dedup();
+}
+
+/// One entry a comment, at its first place, after [`gather_comment`] (ledger #5496).
+///
+/// ★ A comment's rows are adjacent unless it has two values of an order key, `created` or
+/// `itemRevision`, which only a write around this ledger's Sink makes: then its rows fall at
+/// two places and it was listed twice. It is listed once, where its first row put it, which
+/// is the place `comment_page` gives it.
+fn merge_scattered(comments: &mut Vec<Comment>) {
+    let mut at: HashMap<String, usize> = HashMap::with_capacity(comments.len());
+    let mut kept: Vec<Comment> = Vec::with_capacity(comments.len());
+    for comment in comments.drain(..) {
+        match at.get(&comment.iri) {
+            Some(&index) => absorb(&mut kept[index], comment),
+            None => {
+                at.insert(comment.iri.clone(), kept.len());
+                kept.push(comment);
+            }
+        }
+    }
+    *comments = kept;
 }
 
 /// The numbers of whichever of `iris` are items in this client's ledger — how a link's
@@ -3814,6 +3838,9 @@ pub async fn load_comments_for(
         };
         let comments = by_item.entry(comment.on_item.clone()).or_default();
         gather_comment(comments, comment);
+    }
+    for comments in by_item.values_mut() {
+        merge_scattered(comments);
     }
     // ★ The page's checkpoints in one read (ledger #5456), not one per item.
     let mut checkpoints = load_checkpoints_for(client, items).await?;
@@ -4120,19 +4147,30 @@ pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<V
 }
 
 /// [`load_comments`], over only the comments `among` names when it is `Some` — a page's
-/// comments (ledger #5496), whose fields, text included, are read for them alone.
+/// comments (ledger #5496), whose fields, text and checkpoints included, are read for them
+/// alone.
 async fn load_comments_among(
     client: &StoreClient<'_, '_>,
     item: &str,
-    among: Option<&str>,
+    among: Option<&[String]>,
 ) -> Result<Vec<Comment>> {
+    let values = among
+        .map(|among| {
+            among
+                .iter()
+                .map(|iri| sparql::iri(iri, "comment"))
+                .collect::<Result<Vec<_>>>()
+                .map(|v| v.join(" "))
+        })
+        .transpose()?;
     let query = format!(
         "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
         client.in_graph(&format!(
             "{among}?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
              OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\
              OPTIONAL {{ ?comment <{rejects}> ?rejects }}\n{note}\n{decision}",
-            among = among
+            among = values
+                .as_ref()
                 .map(|values| format!("VALUES ?comment {{ {values} }}\n"))
                 .unwrap_or_default(),
             note = note_optional("?comment"),
@@ -4177,7 +4215,8 @@ async fn load_comments_among(
     for comment in found {
         gather_comment(&mut comments, comment);
     }
-    attach_checkpoints(client, item, &mut comments).await?;
+    merge_scattered(&mut comments);
+    attach_checkpoints(client, item, among, &mut comments).await?;
     Ok(comments)
 }
 
@@ -4194,157 +4233,138 @@ pub struct CommentPage {
 }
 
 /// A page of `item`'s comments: at most `limit` of them, newest first, older than `before`
-/// when it is given, ending before the comment whose text would take the page's text past
+/// when it is given, ending before the comment whose `size` would take the page past
 /// `max_bytes` but always holding one.
 ///
-/// ★ **The one order, reversed** (ledger #5496): `commit_order` descending, every key of it,
-/// so ties fall exactly the other way from [`load_comments`]. `before` is a position in that
-/// order, so a comment written while somebody pages is newer than every cursor and never
-/// moves an older one: none repeats and none is skipped.
+/// ★ **The one order, reversed, cut in Rust** (ledger #5496). One read takes the ordered keys
+/// of the item's comments (`commit_order`, the item's own `ORDER BY`), projecting no text. Rust
+/// reduces them to one entry a comment exactly as the item's own read does: a row whose
+/// `created` cannot be read is no comment, and a comment's place is its first row. So a
+/// comment with two bodies, two stamps or two revisions is one entry, a comment the item's
+/// read leaves out is left out here and never counted, and `total` is that list's length,
+/// from the same read. `before` is a position in that list, so a comment written while
+/// somebody pages is newer than every cursor: none repeats and none is skipped, and there is
+/// no second statement of the order to disagree with the first.
 ///
-/// ★ **The page is chosen before any text is read.** The first query orders the item's
-/// comments by revision, stamp and IRI and keeps `limit + 1` of them, projecting only their
-/// IRIs; the second reads every field of those alone (`load_comments_among`). The comments
-/// the page leaves out are never decoded, so an item whose comments hold megabytes answers a
-/// page in the time its keys take to sort. ⚠ The `max_bytes` cut is made after the second
-/// read, over at most `limit` texts.
+/// ★ **The page is chosen before any text is read.** Only the chosen comments' fields and
+/// checkpoints are read (`load_comments_among`), so an item whose comments hold megabytes
+/// answers a page in the time its keys take to sort.
 ///
-/// `before` naming no comment of `item` (another item's, or none) is refused.
+/// `size` is a comment's cost against `max_bytes`; the JSON face passes the bytes it writes
+/// for the comment, so the answer is bounded. `next` is the last comment chosen, or the last
+/// one kept when the byte limit ended the page earlier.
+///
+/// `before` naming no comment of `item` (another item's, or none) is refused; an item no
+/// longer there (deleted between two reads) is not found, never an empty page.
 pub async fn comment_page(
     client: &StoreClient<'_, '_>,
     item: &str,
     before: Option<&str>,
     limit: usize,
     max_bytes: u64,
+    size: impl Fn(&Comment) -> u64,
 ) -> Result<CommentPage> {
     let subject = sparql::iri(item, "item")?;
-    let total = client
+    let rows = client
         .select(&format!(
-            "SELECT (COUNT(DISTINCT ?comment) AS ?n) WHERE {{ {} }}",
+            "SELECT ?comment ?created ?itemRevision WHERE {{ {} }} ORDER BY {}",
             client.in_graph(&format!(
-                "?comment <{}> {subject} ; <{}> ?body ; <{}> ?created .",
+                "?comment <{}> {subject} ; <{}> ?created .\n\
+                 FILTER EXISTS {{ ?comment <{}> ?body }}\n\
+                 OPTIONAL {{ ?comment <{}> ?itemRevision }}",
                 v::ON_ITEM,
+                v::ext::CREATED,
                 v::BODY,
-                v::ext::CREATED
-            ))
+                v::ITEM_REVISION
+            )),
+            commit_order("?comment"),
         ))
-        .await?
-        .first()
-        .and_then(|row| row.get("n"))
-        .and_then(|n| n.value.parse::<u64>().ok())
-        .unwrap_or_default();
-    // Where `before` stands in the order: its revision, when it has one.
-    let cursor = match before {
-        None => None,
-        Some(before) => {
-            let named = sparql::iri(before, "before")?;
-            let rows = client
-                .select(&format!(
-                    "SELECT ?rev WHERE {{ {} }} LIMIT 1",
-                    client.in_graph(&format!(
-                        "{named} <{}> {subject} ; <{}> ?body ; <{}> ?created .\n\
-                         OPTIONAL {{ {named} <{}> ?rev }}",
-                        v::ON_ITEM,
-                        v::BODY,
-                        v::ext::CREATED,
-                        v::ITEM_REVISION
-                    ))
-                ))
-                .await?;
-            let Some(row) = rows.first() else {
+        .await?;
+    // One entry a comment, at its first readable row: the item's own read, reduced.
+    let mut seen = BTreeSet::new();
+    let mut order: Vec<String> = Vec::new();
+    for row in &rows {
+        let (Some(comment), Some(created)) = (row.get("comment"), row.get("created")) else {
+            continue;
+        };
+        if millis(&created.value).is_some() && seen.insert(comment.value.as_str()) {
+            order.push(comment.value.clone());
+        }
+    }
+    let total = order.len() as u64;
+    let older = match before {
+        None => &order[..],
+        Some(before) => match order.iter().position(|c| c == before) {
+            Some(at) => &order[..at],
+            None => {
+                if !item_is_here(client, &subject).await? {
+                    return Err(gone(item));
+                }
                 return Err(Error::InvalidArgument {
                     name: "before".to_string(),
                     detail: format!(
-                        "`{before}` is not a comment on `{item}`: `before` takes the IRI of one \
-                         of this item's comments, the `next` of the page before, and nothing \
-                         was read"
+                        "`{before}` is not a comment on `{item}`: `before` takes the IRI of \
+                         one of this item's comments, the `next` of the page before, and \
+                         nothing was read"
                     ),
                 });
-            };
-            Some((named, row.contains_key("rev")))
-        }
-    };
-    // Older than the cursor in `commit_order`: (has a revision, revision, created, IRI).
-    let older = match &cursor {
-        None => String::new(),
-        Some((named, revised)) => {
-            let same_time = format!(
-                "(?created < ?cCreated || (?created = ?cCreated && STR(?comment) < STR({named})))"
-            );
-            let condition = if *revised {
-                format!(
-                    "(!BOUND(?itemRevision) || ?itemRevision < ?cRev || \
-                     (?itemRevision = ?cRev && {same_time}))"
-                )
-            } else {
-                format!("(!BOUND(?itemRevision) && {same_time})")
-            };
-            format!(
-                "{named} <{}> ?cCreated .\nOPTIONAL {{ {named} <{}> ?cRev }}\nFILTER({condition})",
-                v::ext::CREATED,
-                v::ITEM_REVISION
-            )
-        }
-    };
-    let rows = client
-        .select(&format!(
-            "SELECT ?comment WHERE {{ {} }} ORDER BY DESC(BOUND(?itemRevision)) \
-             DESC(?itemRevision) DESC(?created) DESC(?comment) LIMIT {}",
-            client.in_graph(&format!(
-                "?comment <{}> {subject} ; <{}> ?body ; <{}> ?created .\n\
-                 OPTIONAL {{ ?comment <{}> ?itemRevision }}\n{older}",
-                v::ON_ITEM,
-                v::BODY,
-                v::ext::CREATED,
-                v::ITEM_REVISION
-            )),
-            limit + 1
-        ))
-        .await?;
-    let mut chosen: Vec<String> = Vec::new();
-    for row in &rows {
-        if let Some(comment) = row.get("comment") {
-            if !chosen.contains(&comment.value) {
-                chosen.push(comment.value.clone());
             }
-        }
+        },
+    };
+    let chosen: Vec<String> = older.iter().rev().take(limit).cloned().collect();
+    let more = older.len() > limit;
+    let loaded = if chosen.is_empty() {
+        Vec::new()
+    } else {
+        load_comments_among(client, item, Some(&chosen)).await?
+    };
+    if loaded.is_empty() && !item_is_here(client, &subject).await? {
+        return Err(gone(item));
     }
-    let mut more = chosen.len() > limit;
-    chosen.truncate(limit);
-    if chosen.is_empty() {
-        return Ok(CommentPage {
-            total,
-            comments: Vec::new(),
-            next: None,
-        });
+    let mut by_iri: BTreeMap<String, Comment> = BTreeMap::new();
+    for comment in loaded {
+        by_iri.entry(comment.iri.clone()).or_insert(comment);
     }
-    let values = chosen
-        .iter()
-        .map(|iri| sparql::iri(iri, "comment"))
-        .collect::<Result<Vec<_>>>()?
-        .join(" ");
-    let mut loaded = load_comments_among(client, item, Some(&values)).await?;
-    // Newest first: the reverse of the read's own order, which is the item's.
-    loaded.reverse();
     let mut comments = Vec::new();
     let mut bytes = 0u64;
-    for comment in loaded {
-        let size = comment.body.len() as u64;
-        if !comments.is_empty() && bytes + size > max_bytes {
-            more = true;
+    let mut next = more.then(|| chosen.last().cloned()).flatten();
+    for iri in &chosen {
+        // A comment deleted between the two reads is simply not on the page.
+        let Some(comment) = by_iri.remove(iri) else {
+            continue;
+        };
+        let cost = size(&comment);
+        if !comments.is_empty() && bytes.saturating_add(cost) > max_bytes {
+            next = comments.last().map(|c: &Comment| c.iri.clone());
             break;
         }
-        bytes += size;
+        bytes = bytes.saturating_add(cost);
         comments.push(comment);
     }
-    let next = more
-        .then(|| comments.last().map(|c| c.iri.clone()))
-        .flatten();
     Ok(CommentPage {
         total,
         comments,
         next,
     })
+}
+
+/// Whether `subject` (an item, as a SPARQL term) is a live item of this client's ledger.
+async fn item_is_here(client: &StoreClient<'_, '_>, subject: &str) -> Result<bool> {
+    Ok(!client
+        .select(&format!(
+            "SELECT ?t WHERE {{ {} }} LIMIT 1",
+            client.in_graph(&format!("{subject} <{}> ?t .", v::ext::TYPE))
+        ))
+        .await?
+        .is_empty())
+}
+
+/// An item that was there when a page began and is not now.
+fn gone(item: &str) -> Error {
+    Error::NotFound(format!(
+        "no ledger item `{item}`: it was deleted while its comments were read, and no page \
+         was answered"
+    ))
 }
 
 /// The OPTIONALs that read a comment's committer, its author's source and a claimed
@@ -5221,11 +5241,49 @@ pub async fn load_checkpoints_for(
     client: &StoreClient<'_, '_>,
     items: &[String],
 ) -> Result<BTreeMap<String, Checkpoint>> {
+    load_checkpoints_scoped(client, items, None).await
+}
+
+/// The checkpoints among `comments` on `item` alone, by comment IRI (ledger #5496): a page's,
+/// never the item's every checkpoint. Each is marked superseded when any checkpoint on the
+/// item, on the page or not, supersedes it, as [`load_checkpoints`] marks it.
+async fn load_checkpoints_among(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    comments: &[String],
+) -> Result<BTreeMap<String, Checkpoint>> {
+    if comments.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    load_checkpoints_scoped(client, &[item.to_string()], Some(comments)).await
+}
+
+/// [`load_checkpoints_for`], over only the comments `among` names when it is `Some`.
+async fn load_checkpoints_scoped(
+    client: &StoreClient<'_, '_>,
+    items: &[String],
+    among: Option<&[String]>,
+) -> Result<BTreeMap<String, Checkpoint>> {
     let mut found: BTreeMap<String, Checkpoint> = BTreeMap::new();
     if items.is_empty() {
         return Ok(found);
     }
     let lists = values_lists(items)?;
+    // A page's comments, as a `VALUES` over the checkpoint (or the finding's checkpoint).
+    let scope = |var: &str| -> Result<String> {
+        Ok(match among {
+            None => String::new(),
+            Some(comments) => format!(
+                "VALUES {var} {{ {} }}\n",
+                comments
+                    .iter()
+                    .map(|c| sparql::iri(c, "comment"))
+                    .collect::<Result<Vec<_>>>()?
+                    .join(" ")
+            ),
+        })
+    };
+    let (cp_scope, of_scope) = (scope("?cp")?, scope("?of")?);
     let mut rows = Vec::new();
     for values in &lists {
         rows.extend(
@@ -5233,7 +5291,7 @@ pub async fn load_checkpoints_for(
                 .select(&format!(
                     "SELECT ?cp ?p ?o WHERE {{ {} }}",
                     client.in_graph(&format!(
-                        "VALUES ?item {{ {values} }}\n?cp <{}> <{}> ; <{}> ?item ; ?p ?o .",
+                        "{cp_scope}VALUES ?item {{ {values} }}\n?cp <{}> <{}> ; <{}> ?item ; ?p ?o .",
                         v::ext::TYPE,
                         v::CHECKPOINT_CLASS,
                         v::ON_ITEM
@@ -5276,7 +5334,7 @@ pub async fn load_checkpoints_for(
                 .select(&format!(
                     "SELECT ?f ?of ?order ?text ?verified ?evidence WHERE {{ {} }}",
                     client.in_graph(&format!(
-                        "VALUES ?item {{ {values} }}\n\
+                        "{of_scope}VALUES ?item {{ {values} }}\n\
                          ?f <{}> <{}> ; <{}> ?item ; <{}> ?of ; <{}> ?order ; <{}> ?text ; \
                          <{}> ?verified . OPTIONAL {{ ?f <{}> ?evidence }}",
                         v::ext::TYPE,
@@ -5312,10 +5370,45 @@ pub async fn load_checkpoints_for(
             });
         }
     }
-    let superseded: Vec<(String, u64)> = found
-        .values()
-        .filter_map(|cp| cp.supersedes.clone().map(|earlier| (earlier, cp.epoch)))
-        .collect();
+    let superseded: Vec<(String, u64)> = match among {
+        None => found
+            .values()
+            .filter_map(|cp| cp.supersedes.clone().map(|earlier| (earlier, cp.epoch)))
+            .collect(),
+        // The checkpoints that supersede these, on the page or not: a third narrow read, in
+        // the later checkpoint's IRI order, so the mark is the one the whole read makes.
+        Some(_) => {
+            let mut later = Vec::new();
+            for values in &lists {
+                later.extend(
+                    client
+                        .select(&format!(
+                            "SELECT ?later ?earlier ?epoch WHERE {{ {} }} ORDER BY ?later",
+                            client.in_graph(&format!(
+                                "{}VALUES ?item {{ {values} }}\n\
+                                 ?later <{}> <{}> ; <{}> ?item ; <{}> ?earlier ; <{}> ?epoch .",
+                                scope("?earlier")?,
+                                v::ext::TYPE,
+                                v::CHECKPOINT_CLASS,
+                                v::ON_ITEM,
+                                v::SUPERSEDES,
+                                v::CHECKPOINT_EPOCH,
+                            ))
+                        ))
+                        .await?,
+                );
+            }
+            later
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.get("earlier")?.value.clone(),
+                        row.get("epoch")?.value.parse().unwrap_or(0),
+                    ))
+                })
+                .collect()
+        }
+    };
     for (earlier, at) in superseded {
         if let Some(cp) = found.get_mut(&earlier) {
             cp.superseded_at = Some(at);
@@ -5338,12 +5431,19 @@ pub async fn load_checkpoints_for(
 }
 
 /// Put each checkpoint on its comment, for the item's faces.
+///
+/// `among` names a page's comments (ledger #5496): only their checkpoints are read. Without
+/// it, every checkpoint on the item, as the item's own read has always done.
 async fn attach_checkpoints(
     client: &StoreClient<'_, '_>,
     item: &str,
+    among: Option<&[String]>,
     comments: &mut [Comment],
 ) -> Result<()> {
-    let mut found = load_checkpoints(client, item).await?;
+    let mut found = match among {
+        None => load_checkpoints(client, item).await?,
+        Some(among) => load_checkpoints_among(client, item, among).await?,
+    };
     for comment in comments {
         comment.checkpoint = found.remove(&comment.iri);
     }

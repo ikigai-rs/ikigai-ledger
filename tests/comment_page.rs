@@ -584,3 +584,170 @@ fn the_item_read_takes_comments_as_items_does() {
         );
     }
 }
+
+// ---------------------------------------------------------------- second round (ledger #5496)
+//
+// Data only a write that did not go through this ledger's Sink makes, which this crate
+// supports (`tests/malformed_timestamps.rs`). Each of these failed before the page was cut in
+// Rust: `LIMIT limit+1` counted rows, duplicates were removed after it, and the `before` FILTER
+// stated the order a second time.
+
+const LIVE: &str = "urn:iki:ledger:graph:default";
+const LEDGER_NS: &str = "https://ikigai-rs.dev/ns/ledger#";
+const CREATED: &str = "http://purl.org/dc/terms/created";
+
+/// Add a triple through the store's narrow door, as an out-of-band writer would.
+fn add_by_hand(kernel: &Kernel, subject: &str, predicate: &str, object: &str) {
+    sink(
+        kernel,
+        "urn:iki:store:graph-update",
+        &[
+            ("graph", LIVE),
+            (
+                "content",
+                &format!(
+                    "INSERT DATA {{ GRAPH <{LIVE}> {{ <{subject}> <{predicate}> {object} }} }}"
+                ),
+            ),
+        ],
+    );
+}
+
+/// Replace every value of `predicate` on `subject` (or remove them all).
+fn replace_by_hand(kernel: &Kernel, subject: &str, predicate: &str, object: Option<&str>) {
+    let insert = object
+        .map(|o| format!("INSERT {{ GRAPH <{LIVE}> {{ <{subject}> <{predicate}> {o} }} }} "))
+        .unwrap_or_default();
+    sink(
+        kernel,
+        "urn:iki:store:graph-update",
+        &[
+            ("graph", LIVE),
+            (
+                "content",
+                &format!(
+                    "DELETE {{ GRAPH <{LIVE}> {{ <{subject}> <{predicate}> ?o }} }} {insert}\
+                     WHERE {{ GRAPH <{LIVE}> {{ <{subject}> <{predicate}> ?o }} }}"
+                ),
+            ),
+        ],
+    );
+}
+
+fn with_comments(kernel: &Kernel, count: usize) {
+    append(kernel, "Hand-edited history", &[]);
+    for n in 0..count {
+        sink(
+            kernel,
+            PAGE,
+            &[("item", "1"), ("content", &format!("comment {n:03}"))],
+        );
+    }
+}
+
+/// Read every page, asserting they give exactly the item's own comments, newest first, each
+/// once, and that every page but none is empty.
+fn pages_are_the_items_order(kernel: &Kernel, extra: &[(&str, &str)]) {
+    let newest_first: Vec<String> = item_order(kernel, "1").into_iter().rev().collect();
+    let (seen, _) = read_all_pages(kernel, "1", extra, |_| {});
+    assert_eq!(seen, newest_first, "every page, with {extra:?}");
+    let (first, _) = json(kernel, PAGE, &[("item", "1")]);
+    assert_eq!(
+        first["total"].as_u64(),
+        Some(newest_first.len() as u64),
+        "total agrees with the pages"
+    );
+}
+
+#[test]
+fn a_comment_with_two_bodies_does_not_end_the_page_early() {
+    let kernel = kernel();
+    with_comments(&kernel, 120);
+    let order = item_order(&kernel, "1");
+    add_by_hand(
+        &kernel,
+        &order[100],
+        &format!("{LEDGER_NS}body"),
+        "\"a second body\"",
+    );
+    let (page, _) = json(&kernel, PAGE, &[("item", "1")]);
+    assert_eq!(ids(&page["comments"]).len(), 50);
+    assert!(
+        !page["next"].is_null(),
+        "70 older comments remain: {}",
+        page["next"]
+    );
+    pages_are_the_items_order(&kernel, &[]);
+    pages_are_the_items_order(&kernel, &[("limit", "1")]);
+}
+
+#[test]
+fn a_comment_with_two_created_values_does_not_end_the_page_early() {
+    let kernel = kernel();
+    with_comments(&kernel, 120);
+    let order = item_order(&kernel, "1");
+    add_by_hand(
+        &kernel,
+        &order[100],
+        CREATED,
+        "\"2026-09-15T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>",
+    );
+    let (page, _) = json(&kernel, PAGE, &[("item", "1")]);
+    assert!(!page["next"].is_null(), "older comments remain: {page}");
+    pages_are_the_items_order(&kernel, &[]);
+    pages_are_the_items_order(&kernel, &[("limit", "1")]);
+}
+
+#[test]
+fn a_comment_with_two_revisions_ends_its_paging() {
+    let kernel = kernel();
+    with_comments(&kernel, 3);
+    let order = item_order(&kernel, "1");
+    add_by_hand(
+        &kernel,
+        &order[1],
+        &format!("{LEDGER_NS}itemRevision"),
+        "\"900\"^^<http://www.w3.org/2001/XMLSchema#integer>",
+    );
+    // The item's own read lists it once, at its first place; it listed it twice.
+    assert_eq!(item_order(&kernel, "1"), order);
+    pages_are_the_items_order(&kernel, &[("limit", "1")]);
+}
+
+#[test]
+fn a_comment_whose_created_cannot_be_read_never_empties_a_page() {
+    let kernel = kernel();
+    with_comments(&kernel, 4);
+    let order = item_order(&kernel, "1");
+    replace_by_hand(&kernel, &order[1], CREATED, Some("\"yesterday\""));
+    // The item's own read leaves it out, and so does every page, and `total`.
+    assert_eq!(item_order(&kernel, "1").len(), 3);
+    pages_are_the_items_order(&kernel, &[("limit", "1")]);
+}
+
+#[test]
+fn a_legacy_comment_with_a_local_time_is_not_skipped() {
+    let kernel = kernel();
+    with_comments(&kernel, 3);
+    let order = item_order(&kernel, "1");
+    // Two comments from before revisions, one with a `created` with no timezone, within 14
+    // hours of the other's: SPARQL cannot say which is older, so a FILTER that compares them
+    // is false both ways.
+    for at in [&order[0], &order[1]] {
+        replace_by_hand(&kernel, at, &format!("{LEDGER_NS}itemRevision"), None);
+    }
+    replace_by_hand(
+        &kernel,
+        &order[0],
+        CREATED,
+        Some("\"2026-09-14T03:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"),
+    );
+    replace_by_hand(
+        &kernel,
+        &order[1],
+        CREATED,
+        Some("\"2026-09-14T00:00:00\"^^<http://www.w3.org/2001/XMLSchema#dateTime>"),
+    );
+    assert_eq!(item_order(&kernel, "1").len(), 3);
+    pages_are_the_items_order(&kernel, &[("limit", "1")]);
+}

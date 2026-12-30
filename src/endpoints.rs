@@ -6158,7 +6158,10 @@ async fn comment_page(
         .map(str::trim)
         .filter(|b| !b.is_empty());
     let item = require_item(client, inv.inline_str("item")?).await?;
-    let page = model::comment_page(client, &item.iri, before, limit, max_bytes).await?;
+    let page = model::comment_page(client, &item.iri, before, limit, max_bytes, |c| {
+        c.body.len() as u64
+    })
+    .await?;
     if want == JSON {
         let doc = json::CommentPage {
             schema: json::SCHEMA,
