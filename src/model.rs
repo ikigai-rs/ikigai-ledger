@@ -4279,7 +4279,20 @@ pub async fn comment_page(
             )),
             commit_order("?comment"),
         ))
-        .await?;
+        .await
+        .map_err(|error| {
+            if !answer_too_large(&error) {
+                return error;
+            }
+            Error::InvalidArgument {
+                name: "item".to_string(),
+                detail: format!(
+                    "`{item}` has too many comments to page here: the list of its comments \
+                     alone is larger than this store answers (about 53,000 comments under \
+                     the store's default bound of 16 MiB). Nothing was read"
+                ),
+            }
+        })?;
     // One entry a comment, at its first readable row: the item's own read, reduced.
     let mut seen = BTreeSet::new();
     let mut order: Vec<String> = Vec::new();
@@ -4313,39 +4326,128 @@ pub async fn comment_page(
     };
     let chosen: Vec<String> = older.iter().rev().take(limit).cloned().collect();
     let more = older.len() > limit;
-    let loaded = if chosen.is_empty() {
-        Vec::new()
-    } else {
-        load_comments_among(client, item, Some(&chosen)).await?
-    };
-    if loaded.is_empty() && !item_is_here(client, &subject).await? {
-        return Err(gone(item));
-    }
-    let mut by_iri: BTreeMap<String, Comment> = BTreeMap::new();
-    for comment in loaded {
-        by_iri.entry(comment.iri.clone()).or_insert(comment);
-    }
-    let mut comments = Vec::new();
+    // ★ The lengths first, then only what can fill the page (ledger #5496). A page's
+    // comments in one SELECT passed the store's answer bound (16 MiB by default) with twenty
+    // comments of 900 KB, though the page holds one. A body's length in characters is a lower
+    // bound on what any face writes for the comment, so a comment the lengths put past
+    // `max_bytes` is never loaded: the page ends before it, the cut it always had.
+    let lengths = body_lengths(client, &chosen).await?;
+    let mut comments: Vec<Comment> = Vec::new();
     let mut bytes = 0u64;
     let mut next = more.then(|| chosen.last().cloned()).flatten();
-    for iri in &chosen {
-        // A comment deleted between the two reads is simply not on the page.
-        let Some(comment) = by_iri.remove(iri) else {
-            continue;
-        };
-        let cost = size(&comment);
-        if !comments.is_empty() && bytes.saturating_add(cost) > max_bytes {
-            next = comments.last().map(|c: &Comment| c.iri.clone());
+    let mut at = 0;
+    let mut one_at_a_time = false;
+    'page: while at < chosen.len() {
+        let mut batch: Vec<String> = Vec::new();
+        let mut least = 0u64;
+        for iri in &chosen[at..] {
+            let length = lengths.get(iri).copied().unwrap_or(0);
+            let first = comments.is_empty() && batch.is_empty();
+            if !first && bytes.saturating_add(least).saturating_add(length) > max_bytes {
+                break;
+            }
+            if !batch.is_empty() && (one_at_a_time || least.saturating_add(length) > LOAD_CHARS)
+            {
+                break;
+            }
+            least = least.saturating_add(length);
+            batch.push(iri.clone());
+        }
+        if batch.is_empty() {
+            // The lengths alone rule the next comment out.
+            next = comments.last().map(|c| c.iri.clone());
             break;
         }
-        bytes = bytes.saturating_add(cost);
-        comments.push(comment);
+        let loaded = match load_comments_among(client, item, Some(&batch)).await {
+            Ok(loaded) => loaded,
+            Err(error) if answer_too_large(&error) && batch.len() > 1 => {
+                one_at_a_time = true;
+                continue;
+            }
+            Err(error) if answer_too_large(&error) => {
+                return Err(Error::InvalidArgument {
+                    name: "item".to_string(),
+                    detail: format!(
+                        "the comment `{}` on `{item}` is too large to read here: it alone is \
+                         larger than this store answers. Nothing was read",
+                        batch[0]
+                    ),
+                })
+            }
+            Err(error) => return Err(error),
+        };
+        at += batch.len();
+        let mut by_iri: BTreeMap<String, Comment> = BTreeMap::new();
+        for comment in loaded {
+            by_iri.entry(comment.iri.clone()).or_insert(comment);
+        }
+        for iri in &batch {
+            // A comment deleted between the two reads is simply not on the page.
+            let Some(comment) = by_iri.remove(iri) else {
+                continue;
+            };
+            let cost = size(&comment);
+            if !comments.is_empty() && bytes.saturating_add(cost) > max_bytes {
+                next = comments.last().map(|c| c.iri.clone());
+                break 'page;
+            }
+            bytes = bytes.saturating_add(cost);
+            comments.push(comment);
+        }
+    }
+    if comments.is_empty() && !item_is_here(client, &subject).await? {
+        return Err(gone(item));
     }
     Ok(CommentPage {
         total,
         comments,
         next,
     })
+}
+
+/// The most characters of comment text one load of a page asks for, past its first comment
+/// (ledger #5496): far under the store's 16 MiB answer even when every character takes four
+/// bytes and the answer escapes some of them.
+const LOAD_CHARS: u64 = 2 * 1024 * 1024;
+
+/// Whether `error` is the store's refusal of an answer over its bound (`too_large`, which
+/// names `query`, an argument a page's caller never sent).
+fn answer_too_large(error: &Error) -> bool {
+    matches!(error, Error::InvalidArgument { name, .. } if name == "query")
+}
+
+/// The length in characters of each of `comments`' text, read without the text (ledger
+/// #5496). A comment with two bodies counts its shorter one: a lower bound either way.
+async fn body_lengths(
+    client: &StoreClient<'_, '_>,
+    comments: &[String],
+) -> Result<BTreeMap<String, u64>> {
+    if comments.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let values = comments
+        .iter()
+        .map(|iri| sparql::iri(iri, "comment"))
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
+    let rows = client
+        .select(&format!(
+            "SELECT ?comment (MIN(STRLEN(?body)) AS ?length) WHERE {{ {} }} GROUP BY ?comment",
+            client.in_graph(&format!(
+                "VALUES ?comment {{ {values} }}\n?comment <{}> ?body .",
+                v::BODY
+            )),
+        ))
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.get("comment")?.value.clone(),
+                row.get("length")?.value.parse().ok()?,
+            ))
+        })
+        .collect())
 }
 
 /// Whether `subject` (an item, as a SPARQL term) is a live item of this client's ledger.
