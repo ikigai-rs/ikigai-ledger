@@ -3097,8 +3097,8 @@ fn the_inventory_counts_the_same_open_stuck_items_as_the_doctor_in_constant_quer
     let events = trace.0.lock().unwrap();
     assert_eq!(
         events.len(),
-        9,
-        "inventory, one totals and stuck query, and seven readiness reads: {events:?}"
+        10,
+        "inventory, one totals and stuck query, and eight readiness reads (ledger #5503): {events:?}"
     );
     assert!(events
         .iter()
