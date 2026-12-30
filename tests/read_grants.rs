@@ -116,6 +116,8 @@ fn read_script() -> Vec<(&'static str, Verb, String)> {
         ("ledger-next", Verb::Source, at("next")),
         ("ledger-item", Verb::Source, at("item:1")),
         ("ledger-item", Verb::Exists, at("item:1")),
+        // A page of #1's comments (ledger #5496).
+        ("ledger-comment", Verb::Source, at("comment")),
         ("ledger-item-state", Verb::Source, at("item:1:state")),
         (
             "ledger-item-state-is",
@@ -250,6 +252,9 @@ fn the_read_row_alone_reads_every_read_resource() {
         // The epoch check is the one read that takes its item by value.
         let args: &[(&str, &str)] = if *endpoint == "ledger-claim" {
             &[("item", "1"), ("epoch", "1")]
+        } else if *endpoint == "ledger-comment" {
+            // The comment page takes its item by value too (ledger #5496).
+            &[("item", "1")]
         } else {
             &[]
         };
