@@ -664,6 +664,32 @@ fn measure_inventory() {
                 start.elapsed()
             );
             assert!(result.is_ok());
+            // Ledger #5467: a write to ONE ledger, then a read. The write touches no item, so
+            // every query of that ledger answers what it did, from the store, not the cache.
+            let graph = "urn:iki:ledger:graph:inventory-c";
+            sink(&kernel, "urn:iki:store:graph-update", &[("graph", graph), ("content", &format!("INSERT DATA {{ GRAPH <{graph}> {{ <urn:bench:cache> <urn:bench:one> \"{loaded}-{run}\" }} }}"))]);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let start = Instant::now();
+            let result = read();
+            println!(
+                "inventory one-ledger-write loaded={loaded} run={run}: {:?}",
+                start.elapsed()
+            );
+            assert!(result.is_ok());
+            // And a write to one ledger that changes its readiness: an open item is claimed.
+            let claimed = format!(
+                "urn:iki:ledger:inventory-c:item:bulk{:06}0000000000000",
+                100 * usize::from(loaded) + run + 1
+            );
+            sink(&kernel, "urn:iki:store:graph-update", &[("graph", graph), ("content", &format!("INSERT DATA {{ GRAPH <{graph}> {{ <{claimed}> <{NS}claimedBy> \"worker\"; <{NS}leaseExpires> \"2026-10-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime> }} }}"))]);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let start = Instant::now();
+            let result = read();
+            println!(
+                "inventory one-ledger-claim loaded={loaded} run={run}: {:?}",
+                start.elapsed()
+            );
+            assert!(result.is_ok());
         }
         stop.store(true, Ordering::Relaxed);
         for worker in workers {

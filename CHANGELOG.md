@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A write to one ledger no longer makes the list of ledgers (`urn:iki:ledger:ledgers`) compute
+  every ledger's `ready` again (ledger #5467). Since 0.27.8 each row's `ready` ran the whole
+  readiness read behind `next`, about four fifths of the list's cost, and the list is one
+  cached answer that a write to any ledger it shows drops. Each ledger's `ready` is now kept
+  with the store reads it was computed from. The next read of the list asks those reads again
+  under the caller's own capability: a ledger nobody wrote to answers them from the kernel's
+  cache, and its count is used again. Only the ledger that was written to reaches the store,
+  and its count is computed again only if one of its reads answers differently. A `next` with
+  no filter and no waiter leaves its count for the list too, so the list computes no readiness
+  for a ledger whose `next` has already been read since the write under the same capability.
+  The list answers the same fields and numbers on every face, for every caller, and an offer
+  that runs out still changes `ready` at its end, for its own ledger's row only. Tests:
+  `tests/ledgers_row_cache.rs`. Measurements: `docs/next-profile.md`, "The list of ledgers".
+
+### Upgrade from older versions
+
+- Nothing stored changes; no migration is needed. The list keeps up to 4,096 counts in memory,
+  one for each ledger and principal that reads it, and starts over beyond that.
+
 ## 0.28.5
 
 ### Fixed

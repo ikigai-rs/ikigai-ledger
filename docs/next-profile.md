@@ -760,3 +760,84 @@ Each line is a shape (open items × closed per open), filter, face and read that
 - 50,000 x 4, 33%, plain, A
 - 50,000 x 4, 33%, json, B
 - 50,000 x 4, 33%, json, A
+
+## The list of ledgers (ledger #5467)
+
+An operator with about 26,300 items reported that reading the list of ledgers
+(`urn:iki:ledger:ledgers`) cost about 13 times more after moving to 0.28 than in 0.27.6.
+
+### In plain words
+
+- **The cause.** 0.27.8 added `ready` and `condition_stuck` to each row. For `ready` the list
+  runs the whole readiness read behind `next` (`dispatch_ready`, with no filter) for every
+  ledger the caller may read. The list is one cached answer, hung from every one of those
+  ledgers' graphs, so a write to any of them dropped all of it, and the next read computed every
+  ledger again.
+- **Where the time goes.** Timed inside the list with every ledger written before the read
+  (the benchmark's first case below, `measure_inventory`, quiet machine, three runs): readiness
+  is about four fifths of the list, 0.70 s for the 20,000-item ledger and 0.18 s for each
+  5,000-item one. The close conditions cost about 0.15 s, all in the one ledger that has
+  conditions. The totals cost about 0.12 s for all five, and the standing-offers query under
+  0.5 ms per ledger.
+- **The fix.** Each ledger's `ready` is kept, for each principal, with the store reads it was
+  computed from and a SHA-256 of each answer. A read of the list asks those reads again, under
+  the caller's own capability. For a ledger nobody wrote to they are kernel cache hits, the
+  answers are the same, and the count is used again: that row costs its totals query and the
+  replay, both cache hits. For the ledger that was written to, the reads reach the store again,
+  and the count is computed again only when an answer differs. The totals and close conditions
+  are one query per ledger, as before, and the kernel already kept it for each ledger's graph.
+- **Shared with `next`.** `next` with no filter and no waiter computes the same ready set. It
+  leaves its count with the list, so after a write, a `next` and then a list read under the
+  same capability compute that ledger's readiness once
+  (`tests/ledgers_row_cache.rs::an_unfiltered_next_after_the_write_answers_the_rows_readiness`).
+- **Unchanged:** the fields and numbers of every face, for every caller; the queries a cold
+  list makes (the existing tests that count them pass unchanged); and when an offer that runs
+  out changes `ready`, which is still the offer's end, for its own ledger's row only.
+
+### Running it
+
+```sh
+cargo test --release --test next_benchmark measure_inventory -- --ignored --nocapture --test-threads=1
+```
+
+Five ledgers: `default` with 20,000 items (one in 25 with a close condition), and four with
+5,000 each, read under explicit read grants for all five, in the JSON face. Three cases, each
+run three times, on a quiet machine and with four CPU-bound threads per core:
+
+- **every ledger written:** a triple about nothing is written to all five graphs, then the list
+  is read. Every row is computed (the case the benchmark had before).
+- **one ledger written:** the same write to `inventory-c` only, then a read. No query of that
+  ledger answers differently.
+- **one ledger's readiness changed:** an open item of `inventory-c` is claimed, then a read.
+
+### What it measured
+
+Before is main at `f4661b7` (0.28.5) with only the two new cases added to the benchmark; after
+is this change. Both in one process each, release build, on an x86-64 machine with 16 threads
+shared with other work, one after the other on 2026-12-29. Three runs each, quiet:
+
+| Case | Before | After |
+|---|---:|---:|
+| every ledger written, then a read | 1.72, 1.72, 1.91 s | 1.94, 1.66, 1.69 s |
+| one ledger written, then a read | 392, 356, 443 ms | 197, 212, 205 ms |
+| one ledger's readiness changed, then a read | 674, 418, 392 ms | 225, 223, 224 ms |
+
+- **One ledger written** halves. Before, the four other ledgers' queries were already kernel
+  cache hits; what they still cost was decoding those answers and computing readiness from them
+  again. Now they cost their replay. What is left is `inventory-c`: its queries reach the store
+  after the write, and with the fix that is most of the read.
+- **Every ledger written** is unchanged: every ledger's queries reach the store again, and that
+  is most of a row's cost. The decoding and readiness work the fix saves when the answers are
+  unchanged is small beside it here.
+- **A changed ledger's row** costs what it did: its readiness is computed again. It costs less
+  only when its answers did not change (the second case), or when its `next` was read since the
+  write under the same capability, which leaves the count for the list.
+- **Under load** (four CPU-bound threads per core) the before runs took 8.7, 11.0 and 12.9 s
+  for every ledger written, 1.6, 2.0 and 1.7 s for one ledger written, and 1.4, 1.9 and 2.6 s
+  for one ledger's readiness changed. After, in a second pass: 10.7, 10.8 and
+  11.8 s, 1.27, 1.13 and 1.22 s, and 1.38, 1.43 and 1.45 s. The first loaded pass after the
+  change stopped at its second run: one store query ran past the benchmark's 5 s budget under
+  the load. The change does not alter any query's text, and the before runs under load reached
+  12.9 s, so this is read as the load, not the change, but it is one more reason to take the
+  loaded numbers as noisy. The second pass's quiet runs were 1.78, 1.54 and 1.53 s, 187, 181
+  and 187 ms, and 210, 206 and 213 ms.
