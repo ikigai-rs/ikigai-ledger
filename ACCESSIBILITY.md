@@ -154,6 +154,15 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   reader to correct those values before retrying. With `as=application/json`, the
   refusal is a JSON object with `message`, `expected` and `held`. When the item has
   no single digest, `held` is `null`.
+- **Claim-guarded closes** (`src/endpoints/guard.rs`, ledger #5487). If `if_claim_digest=` no
+  longer matches, the close answers `Conflict` in one sentence: `#1 was not closed because the
+  write expected claim digest sha256:… and #1 is now held by worker-2 at epoch 2, so nothing was
+  written — read #1 again and, if the close is still wanted, retry with its new claim digest.`
+  In place of who holds it, the sentence says `#1 is now handed back and awaits its
+  dispatcher`, `#1 now awaits a person's answer`, `nobody holds #1 any more`, or that a claim
+  field has more than one value and must be corrected. The holder is named as the item's own
+  faces name it. When `if_digest=` fails too, the answer names both failures, joined by `, and`. With
+  `as=application/json`, the object adds `expected_claim` and `held_claim`.
 - **Stalled items and lapses** (`src/endpoints/lapse.rs`, ledger #3709): `stalled` answers a
   first line with the ledger and a count (`default: 2 stalled item(s), the oldest lapse first`),
   or the sentence `default: no stalled items: no open item is held on a lease that has run out`,
