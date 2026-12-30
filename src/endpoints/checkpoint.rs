@@ -750,6 +750,31 @@ impl CheckpointEndpoint {
                     .to_string(),
             });
         }
+        // ★ Only what Meta declares, and the transport's own arguments (ledger #5456, third
+        // round): `author=`, `acks=` or a misspelling is refused, never ignored.
+        let description = self.describe();
+        let declared = description
+            .actions
+            .iter()
+            .find(|a| a.verb == inv.request.verb)
+            .map(|a| a.inputs.as_slice())
+            .unwrap_or_default();
+        for name in inv.request.args.keys() {
+            if !matches!(
+                name.as_str(),
+                "content-type" | "received" | "client" | "principal"
+            ) && !declared.iter().any(|input| input.name == *name)
+            {
+                return Err(Error::InvalidArgument {
+                    name: name.clone(),
+                    detail: format!(
+                        "`{}` is not an argument of a checkpoint, so nothing was written: send \
+                         only the arguments Meta lists (item, epoch, content, key, as)",
+                        model::quoted_line(name)
+                    ),
+                });
+            }
+        }
         let want = wanted_face(inv, &WRITE_FACES)?;
         let key = inv.optional_str("key")?.map(model::parse_key).transpose()?;
         let Some(epoch) = parse_epoch(inv)? else {

@@ -1049,3 +1049,25 @@ fn the_lease_end_is_said_above_the_writers_account() {
     assert!(lease < account && account < status, "{plain}");
     assert!(!plain.contains("ran until"), "{plain}");
 }
+
+/// An argument the contract does not declare is refused and writes nothing (ledger #5456).
+#[test]
+fn an_undeclared_argument_is_refused() {
+    let (kernel, _clock) = held_at_epoch_3();
+    for name in ["bogus", "acks", "author"] {
+        let said = refused(write_with(
+            &kernel,
+            &Capability::root(),
+            "3",
+            &first(),
+            &[(name, "x")],
+        ));
+        assert_eq!(
+            said,
+            format!(
+                "`{name}` is not an argument of a checkpoint, so nothing was written: send only the arguments Meta lists (item, epoch, content, key, as)"
+            )
+        );
+    }
+    assert_eq!(count(&kernel, GRAPH, "Checkpoint"), 0);
+}
