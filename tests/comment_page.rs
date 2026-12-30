@@ -1100,3 +1100,181 @@ fn an_item_deleted_while_its_page_is_read_is_not_found() {
         );
     }
 }
+
+// ── Third round (ledger #5496): large comments, the store's answer bound, the contract ──────
+
+/// The published read grant on `default`: a caller the store bounds, unlike root.
+fn reader() -> Capability {
+    Capability::scoped([
+        "urn:cap:ledger:read:default".to_string(),
+        graph_read("default"),
+    ])
+}
+
+/// Read every page of item 1 and hand back the texts' leading numbers, newest first.
+fn numbers_of_all_pages(kernel: &Kernel, extra: &[(&str, &str)]) -> Vec<usize> {
+    let mut numbers = Vec::new();
+    let mut before: Option<String> = None;
+    for page in 0.. {
+        let mut args = vec![("item", "1")];
+        args.extend_from_slice(extra);
+        if let Some(before) = &before {
+            args.push(("before", before));
+        }
+        args.push(("as", "application/json"));
+        let text = try_as(kernel, &reader(), Verb::Source, PAGE, &args)
+            .unwrap_or_else(|e| panic!("page {page} with {extra:?}: {e}"));
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+        let comments = doc["comments"].as_array().expect("comments");
+        assert!(!comments.is_empty(), "page {page} holds at least one comment");
+        for comment in comments {
+            let text = comment["text"].as_str().expect("a text");
+            numbers.push(text[..2].parse::<usize>().expect("a leading number"));
+        }
+        match doc["next"].as_str() {
+            Some(next) => before = Some(next.to_string()),
+            None => break,
+        }
+        assert!(page < 100, "paging does not end");
+    }
+    numbers
+}
+
+/// ★ Twenty comments of 900 KB are 18 MB, past the store's 16 MiB answer: the page used to
+/// load every one of them in one SELECT and was refused, naming `query`. A page now reads the
+/// lengths first and loads only what can fill it.
+#[test]
+fn twenty_comments_of_nine_hundred_kilobytes_read_by_pages() {
+    let kernel = kernel();
+    append(&kernel, "An item of large comments", &[]);
+    for n in 0..20 {
+        let text = format!("{n:02} {}", "y".repeat(900_000 - 3));
+        sink(&kernel, PAGE, &[("item", "1"), ("content", &text)]);
+    }
+    let newest_first: Vec<usize> = (0..20).rev().collect();
+    assert_eq!(numbers_of_all_pages(&kernel, &[]), newest_first, "default");
+    assert_eq!(
+        numbers_of_all_pages(&kernel, &[("limit", "250")]),
+        newest_first,
+        "limit=250"
+    );
+    // One comment over max-bytes comes whole and alone, as before.
+    assert_eq!(
+        numbers_of_all_pages(&kernel, &[("max-bytes", "1000")]),
+        newest_first,
+        "max-bytes=1000"
+    );
+}
+
+/// A kernel over a store whose answers are bounded by `bytes`.
+fn kernel_bounded(bytes: u64) -> Kernel {
+    use ikigai_store::budget::{AnswerBound, AnswerBudget};
+    kernel_over(
+        ikigai_store::DurableStore::in_memory()
+            .unwrap()
+            .with_answer_budget(AnswerBudget::new(AnswerBound::new(100_000, bytes).unwrap())),
+    )
+}
+
+/// A comment larger than the store's answer bound is refused by name, never as `query`.
+#[test]
+fn a_comment_past_the_stores_bound_is_refused_by_name() {
+    // A host may bound answers below the 16 MiB default; a comment is at most 1 MiB of SPARQL.
+    let kernel = kernel_bounded(512 * 1024);
+    append(&kernel, "One very large comment", &[]);
+    sink(&kernel, PAGE, &[("item", "1"), ("content", "small and newer")]);
+    sink(
+        &kernel,
+        PAGE,
+        &[("item", "1"), ("content", &"z".repeat(900_000))],
+    );
+    // The newest page holds the large one first; it alone cannot be read.
+    let result = try_as(
+        &kernel,
+        &reader(),
+        Verb::Source,
+        PAGE,
+        &[("item", "1"), ("as", "application/json")],
+    );
+    let Err(Error::InvalidArgument { name, detail }) = &result else {
+        panic!("refused: {result:?}");
+    };
+    assert_ne!(name, "query", "{detail}");
+    assert!(!detail.contains("query"), "{detail}");
+    assert!(detail.contains("urn:iki:ledger:default:comment:"), "{detail}");
+    assert!(detail.contains("too large to read here"), "{detail}");
+    assert!(detail.contains("Nothing was read"), "{detail}");
+}
+
+/// Past the ceiling, when the item's comment keys alone pass the store's bound, the refusal
+/// is about the item, never `query`.
+#[test]
+fn an_item_past_the_ceiling_is_refused_as_the_item() {
+    let kernel = kernel_bounded(64 * 1024);
+    with_comments(&kernel, 400);
+    let result = try_as(
+        &kernel,
+        &reader(),
+        Verb::Source,
+        PAGE,
+        &[("item", "1"), ("as", "application/json")],
+    );
+    let Err(Error::InvalidArgument { name, detail }) = &result else {
+        panic!("refused: {result:?}");
+    };
+    assert_eq!(name, "item", "{detail}");
+    assert!(!detail.contains("query"), "{detail}");
+    assert!(detail.contains("too many comments"), "{detail}");
+    assert!(detail.contains("Nothing was read"), "{detail}");
+}
+
+/// The contract says what `max-bytes` counts: each comment as the JSON writes it.
+#[test]
+fn the_contract_says_max_bytes_counts_the_json() {
+    use ikigai_core::{ActionSpec, Resolution, Scope, Space};
+    let space = ikigai_ledger::space();
+    let request = Request::new(Verb::Meta, Iri::parse(PAGE).unwrap());
+    let Resolution::Hit(resolved) = space.resolve(&request, &Scope::empty()) else {
+        panic!("comment resolves");
+    };
+    let actions: Vec<ActionSpec> = resolved.endpoint.describe().action_specs();
+    let source = actions
+        .iter()
+        .find(|action| action.verb == Verb::Source)
+        .expect("comment declares its source");
+    let max_bytes = source
+        .inputs
+        .iter()
+        .find(|arg| arg.name == "max-bytes")
+        .expect("max-bytes is declared");
+    assert!(
+        !max_bytes.summary.contains("comment text"),
+        "{}",
+        max_bytes.summary
+    );
+    assert!(
+        max_bytes.summary.contains("as the JSON writes it, all its fields included"),
+        "{}",
+        max_bytes.summary
+    );
+}
+
+/// `as=text/html`'s refusal ends the list of faces and then says, in its own sentence, that
+/// nothing was read.
+#[test]
+fn nothing_was_read_is_its_own_sentence() {
+    let kernel = kernel();
+    with_comments(&kernel, 1);
+    let result = try_verb(
+        &kernel,
+        Verb::Source,
+        PAGE,
+        &[("item", "1"), ("as", "text/html")],
+    );
+    let Err(error) = &result else {
+        panic!("refused: {result:?}");
+    };
+    let text = error.to_string();
+    assert!(!text.contains(", and nothing was read"), "{text}");
+    assert!(text.contains("application/json. Nothing was read"), "{text}");
+}
