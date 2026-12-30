@@ -43,11 +43,13 @@ impl Clock for HandClock {
 }
 
 fn hand_kernel() -> (Kernel, HandClock) {
+    hand_kernel_over(ikigai_store::DurableStore::in_memory().expect("an in-memory store"))
+}
+
+fn hand_kernel_over(store: ikigai_store::DurableStore) -> (Kernel, HandClock) {
     let clock = HandClock(Arc::new(AtomicU64::new(T0)));
     let space = Fallback::new(vec![
-        Arc::new(ikigai_store::space(
-            ikigai_store::DurableStore::in_memory().expect("an in-memory store"),
-        )) as Arc<dyn Space>,
+        Arc::new(ikigai_store::space(store)) as Arc<dyn Space>,
         Arc::new(ikigai_ledger::space()) as Arc<dyn Space>,
     ]);
     let kernel =
@@ -77,7 +79,10 @@ fn release(kernel: &Kernel) {
 
 /// An item held by worker-1 at epoch 3, with a 30-minute lease.
 fn held_at_epoch_3() -> (Kernel, HandClock) {
-    let (kernel, clock) = hand_kernel();
+    held_at_epoch_3_in(hand_kernel())
+}
+
+fn held_at_epoch_3_in((kernel, clock): (Kernel, HandClock)) -> (Kernel, HandClock) {
     sink(
         &kernel,
         &at("append"),
@@ -602,4 +607,111 @@ fn measure_the_json_reads_with_checkpoints() {
             times[3], times[0], times[6]
         );
     }
+}
+
+/// A checkpoint write copies the item's own quads, not the ledger's (ledger #5456, second
+/// round). With a store that copies at most 2,000 quads into a scoped update, and 2,500
+/// comments and 2,500 checkpoints on other items, a checkpoint and the one that supersedes it
+/// both land. Before the fix the update's `?supersedes ledger:itemRevision ?r` and class
+/// patterns copied every comment and checkpoint on the ledger, past the bound, and the store
+/// refused the write.
+#[test]
+fn a_checkpoint_write_stays_inside_a_small_copy_bound() {
+    const BOUND: usize = 2_000;
+    const OTHERS: usize = 2_500;
+    let (kernel, _clock) = held_at_epoch_3_in(hand_kernel_over(
+        ikigai_store::DurableStore::in_memory()
+            .expect("an in-memory store")
+            .with_max_scoped_copy_quads(BOUND),
+    ));
+    let at_time = "\"2026-01-01T00:00:00Z\"^^<http://www.w3.org/2001/XMLSchema#dateTime>";
+    let mut from = 0;
+    while from < OTHERS {
+        let mut data = String::new();
+        for k in from..(from + 250).min(OTHERS) {
+            let item = format!("urn:iki:ledger:acme:item:filler{k:06}");
+            data.push_str(&format!(
+                "<{item}:c> a <{NS}Comment> ; <{NS}onItem> <{item}> ; <{NS}body> \"x\" ; \
+                 <http://purl.org/dc/terms/created> {at_time} ; <{NS}itemRevision> 1 .\n\
+                 <{item}:cp> a <{NS}Comment>, <{NS}Checkpoint> ; <{NS}onItem> <{item}> ; \
+                 <{NS}body> \"y\" ; <http://purl.org/dc/terms/created> {at_time} ; \
+                 <{NS}itemRevision> 2 ; <{NS}checkpointEpoch> 3 .\n"
+            ));
+        }
+        sink(
+            &kernel,
+            "urn:iki:store:graph-update",
+            &[
+                ("graph", GRAPH),
+                (
+                    "content",
+                    &format!("INSERT DATA {{ GRAPH <{GRAPH}> {{ {data} }} }}"),
+                ),
+            ],
+        );
+        from += 250;
+    }
+    let said = write(&kernel, "3", &first()).expect("a checkpoint inside the bound");
+    let first_iri = said
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(")\n"))
+        .expect("the answer names the checkpoint")
+        .to_string();
+    let mut second = first();
+    second["status"] = json!("All 5 tests pass.");
+    write(&kernel, "3", &second).expect("a second checkpoint inside the bound");
+    assert_eq!(
+        latest(&kernel)["checkpoint"]["checkpoint"]["supersedes"],
+        first_iri.as_str()
+    );
+}
+
+/// Racing writes keep the list whole (ledger #5456, second round): twelve holders' writes at
+/// one epoch, all at once, land at most the limit of ten, and the ten form one chain, each
+/// superseding a different one, with exactly one superseding none. A write whose list of the
+/// item's checkpoints went stale lands nothing and is tried again.
+#[test]
+fn racing_checkpoints_never_share_a_supersedes_nor_pass_the_limit() {
+    let (kernel, _clock) = held_at_epoch_3();
+    let landed: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..12)
+            .map(|n| {
+                let kernel = &kernel;
+                scope.spawn(move || {
+                    let mut body = first();
+                    body["status"] = json!(format!("Writer {n}."));
+                    write(kernel, "3", &body).is_ok()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let wrote = landed.iter().filter(|ok| **ok).count();
+    assert!(wrote <= 10, "{wrote} checkpoints landed, past the limit");
+    let rows: Value = serde_json::from_str(&select(
+        &kernel,
+        &format!(
+            "SELECT ?cp ?s WHERE {{ GRAPH <{GRAPH}> {{ ?cp a <{NS}Checkpoint> . \
+             OPTIONAL {{ ?cp <{NS}supersedes> ?s }} }} }}"
+        ),
+    ))
+    .expect("SPARQL JSON");
+    let rows = rows["results"]["bindings"].as_array().unwrap();
+    assert_eq!(rows.len(), wrote, "{rows:?}");
+    let mut superseded: Vec<&str> = rows
+        .iter()
+        .filter_map(|r| r["s"]["value"].as_str())
+        .collect();
+    assert_eq!(
+        superseded.len(),
+        wrote - 1,
+        "one checkpoint supersedes none: {rows:?}"
+    );
+    superseded.sort();
+    superseded.dedup();
+    assert_eq!(
+        superseded.len(),
+        wrote - 1,
+        "two supersede the same one: {rows:?}"
+    );
 }

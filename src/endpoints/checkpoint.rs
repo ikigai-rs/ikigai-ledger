@@ -474,8 +474,94 @@ pub(crate) struct Write {
     pub(crate) binds: String,
 }
 
+/// An item's checkpoints, read before a checkpoint write (ledger #5456, second round).
+///
+/// # ★ Why they are read first and listed
+///
+/// The store's narrow write door copies the quads each triple pattern can match by its own
+/// constants, and refuses past the host's bound. A `?supersedes ledger:itemRevision ?r` or a
+/// `?c a ledger:Checkpoint` pattern has only constants every comment or every checkpoint on the
+/// ledger carries, so one write copied the ledger's whole comment history. The write lists the
+/// item's checkpoints here, and every such pattern sits in a group with a `VALUES` block naming
+/// them, so the copy is the item's own. [`model::WaitLists`] does the same for questions.
+///
+/// # ★ And the write holds only while the list is whole
+///
+/// A checkpoint written after this read would be missing from the list, so two racing writes
+/// could both supersede the same one or both pass the limit. Every checkpoint raises the item's
+/// `ledger:itemRevision` in its own update, so [`Listed::unchanged`] is the guard: the item's
+/// revision is still the one read. It is anchored on the item, so it copies one quad. A write
+/// that loses the race lands nothing, and is tried again with a fresh list.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Listed {
+    item: String,
+    checkpoints: Vec<String>,
+    revision: Option<u64>,
+}
+
+impl Listed {
+    /// Read `item`'s checkpoints and its revision.
+    pub(crate) async fn read(client: &StoreClient<'_, '_>, item: &str) -> Result<Listed> {
+        let query = format!(
+            "SELECT ?cp ?revision WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "{{ ?cp <{type_}> <{class}> ; <{on}> <{item}> }} UNION \
+                 {{ <{item}> <{rev}> ?revision }}",
+                type_ = v::ext::TYPE,
+                class = v::CHECKPOINT_CLASS,
+                on = v::ON_ITEM,
+                rev = v::ITEM_REVISION,
+            ))
+        );
+        let mut listed = Listed {
+            item: item.to_string(),
+            ..Listed::default()
+        };
+        for row in client.select(&query).await? {
+            if let Some(cp) = row.get("cp") {
+                listed.checkpoints.push(cp.value.clone());
+            }
+            if let Some(revision) = row.get("revision") {
+                listed.revision = revision.value.parse().ok();
+            }
+        }
+        listed.checkpoints.sort();
+        listed.checkpoints.dedup();
+        Ok(listed)
+    }
+
+    /// `VALUES ?var { <listed> … }`, for the group of every pattern whose subject is `?var`.
+    fn values(&self, var: &str) -> String {
+        let iris: Vec<String> = self.checkpoints.iter().map(|c| format!("<{c}>")).collect();
+        format!("VALUES {var} {{ {} }}", iris.join(" "))
+    }
+
+    /// The item's revision is still the one read, so no checkpoint was written since.
+    fn unchanged(&self) -> String {
+        match self.revision {
+            Some(revision) => format!(
+                "<{item}> <{rev}> ?listedRevision . FILTER(?listedRevision = {revision})",
+                item = self.item,
+                rev = v::ITEM_REVISION
+            ),
+            None => format!(
+                "FILTER NOT EXISTS {{ <{item}> <{rev}> ?listedRevision }}",
+                item = self.item,
+                rev = v::ITEM_REVISION
+            ),
+        }
+    }
+}
+
 impl Write {
-    fn new(input: &Input, comment: &str, item: &str, epoch: u64, most: u64) -> Result<Self> {
+    fn new(
+        input: &Input,
+        comment: &str,
+        item: &str,
+        epoch: u64,
+        most: u64,
+        listed: &Listed,
+    ) -> Result<Self> {
         let mut triples = input.triples(comment, item)?;
         triples.push_str(&format!(
             "\n<{comment}> <{}> {epoch} ; <{}> ?fenceHolder ; <{}> ?leaseUntil ; <{}> \
@@ -485,10 +571,15 @@ impl Write {
             v::CHECKPOINT_LEASE_UNTIL,
             v::SUPERSEDES
         ));
+        // ★ Every pattern below with a variable subject has the listed checkpoints in its own
+        // group (see [`Listed`]), and the list is whole while the item's revision is unchanged.
         let guard = format!(
-            "{{ SELECT (COUNT(?checkpointAtEpoch) AS ?checkpointsAtEpoch) WHERE {{ \
-             ?checkpointAtEpoch <{type_}> <{class}> ; <{on}> <{item}> ; <{at}> {epoch} }} }} \
+            "{unchanged} \
+             {{ SELECT (COUNT(?checkpointAtEpoch) AS ?checkpointsAtEpoch) WHERE {{ \
+             {listed} ?checkpointAtEpoch <{type_}> <{class}> ; <{on}> <{item}> ; <{at}> {epoch} }} }} \
              FILTER(?checkpointsAtEpoch < {most})",
+            unchanged = listed.unchanged(),
+            listed = listed.values("?checkpointAtEpoch"),
             type_ = v::ext::TYPE,
             class = v::CHECKPOINT_CLASS,
             on = v::ON_ITEM,
@@ -496,9 +587,11 @@ impl Write {
         );
         let binds = format!(
             "OPTIONAL {{ <{item}> <{expires}> ?leaseUntil }} \
-             OPTIONAL {{ ?supersedes <{type_}> <{class}> ; <{on}> <{item}> ; <{rev}> ?supersededRevision . \
-             FILTER NOT EXISTS {{ ?laterCheckpoint <{type_}> <{class}> ; <{on}> <{item}> ; \
+             OPTIONAL {{ {listed} ?supersedes <{type_}> <{class}> ; <{on}> <{item}> ; <{rev}> ?supersededRevision . \
+             FILTER NOT EXISTS {{ {later} ?laterCheckpoint <{type_}> <{class}> ; <{on}> <{item}> ; \
              <{rev}> ?laterRevision . FILTER(?laterRevision > ?supersededRevision) }} }}",
+            listed = listed.values("?supersedes"),
+            later = listed.values("?laterCheckpoint"),
             expires = v::LEASE_EXPIRES,
             type_ = v::ext::TYPE,
             class = v::CHECKPOINT_CLASS,
@@ -700,7 +793,6 @@ impl CheckpointEndpoint {
             ));
         }
         input.check(ledger_facts)?;
-        let write = Write::new(&input, &comment, &item.iri, epoch, self.most)?;
         let mut said_model = input.model.clone();
         said_model.epoch = epoch;
         said_model.holder = item.claimed_by.clone().unwrap_or_default();
@@ -731,41 +823,55 @@ impl CheckpointEndpoint {
             Some(token) => Some(token.triples(&render(&comment)?, now)),
             None => None,
         };
-        let comment = write_keyed_comment(
-            client,
-            &item.iri,
-            &input.status,
-            &who,
-            now,
-            key.as_deref(),
-            // ★ Never the dispatcher rule: a checkpoint leaves awaiting as it is.
-            Handback::Unchanged,
-            &fence_clause(&item.iri, Some(epoch)),
-            &CommentExtra {
-                checkpoint: Some(&write),
-                acker: note::Acker::of(inv),
-                iri: Some(&comment),
-                replay: record.as_deref(),
-                ..CommentExtra::default()
-            },
-        )
-        .await?;
-        if !comment_written(client, &comment).await? {
+        // ★ A write that loses a race to another write on the item lands nothing (its list of
+        // the item's checkpoints is no longer whole, see [`Listed`]); it is tried again with a
+        // fresh list, after the rules are checked again as the item now stands.
+        const ATTEMPTS: usize = 4;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let listed = Listed::read(client, &item.iri).await?;
+            let write = Write::new(&input, &comment, &item.iri, epoch, self.most, &listed)?;
+            let written = write_keyed_comment(
+                client,
+                &item.iri,
+                &input.status,
+                &who,
+                now,
+                key.as_deref(),
+                // ★ Never the dispatcher rule: a checkpoint leaves awaiting as it is.
+                Handback::Unchanged,
+                &fence_clause(&item.iri, Some(epoch)),
+                &CommentExtra {
+                    checkpoint: Some(&write),
+                    acker: note::Acker::of(inv),
+                    iri: Some(&comment),
+                    replay: record.as_deref(),
+                    ..CommentExtra::default()
+                },
+            )
+            .await?;
+            if comment_written(client, &written).await? {
+                return render(&written);
+            }
             if let Some(key) = &key {
                 if let Some(found) = model::find_comment_by_key(client, key).await? {
                     return existing_comment(client, want, &found, key).await;
                 }
             }
             // Say which of the update's rules held it out, as the item stands now.
-            let now = model::load_item(client, &item.iri).await?.unwrap_or(item);
+            let now = model::load_item(client, &item.iri)
+                .await?
+                .unwrap_or_else(|| item.clone());
             check(inv, client, &now, epoch, self.most).await?;
-            return Err(Error::Conflict(format!(
-                "{} changed while the checkpoint was being written, so nothing was written; \
-                 read the item and send it again if the claim is still yours",
-                now.short()
-            )));
+            if attempt >= ATTEMPTS {
+                return Err(Error::Conflict(format!(
+                    "{} changed while the checkpoint was being written, so nothing was written; \
+                     read the item and send it again if the claim is still yours",
+                    now.short()
+                )));
+            }
         }
-        render(&comment)
     }
 }
 
