@@ -651,3 +651,6 @@ fn a_close_landing_inside_a_reopen_of_a_reopened_item_numbers_each_event_once() 
 
 #[path = "close_race/guarded.rs"]
 mod guarded;
+
+#[path = "close_race/claim_digest.rs"]
+mod claim_digest;

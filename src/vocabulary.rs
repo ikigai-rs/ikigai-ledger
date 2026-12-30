@@ -261,6 +261,8 @@ term! {
     BODY => "body";
     /// Derived ledger-digest/1 of an item's replaceable fields, emitted only on read.
     DIGEST => "digest";
+    /// Derived ledger-claim-digest/1 of an item's claim, emitted only on read (ledger #5487).
+    CLAIM_DIGEST => "claimDigest";
     /// `ledger:status`
     STATUS => "status";
     /// `ledger:closedReason`

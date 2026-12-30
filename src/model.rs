@@ -293,6 +293,9 @@ pub struct Item {
     pub title: String,
     /// The derived digest of the six replaceable fields, absent for ambiguous data.
     pub digest: Option<String>,
+    /// The derived digest of who holds the item and what it awaits (ledger #5487): holder,
+    /// principal, claim epoch and awaiting, never the lease's end. Absent for ambiguous data.
+    pub claim_digest: Option<String>,
     /// Everything after the first blank line of what was filed.
     pub body: String,
     /// Open or closed.
@@ -671,6 +674,9 @@ impl Item {
         push(v::ext::TITLE, plain(&self.title));
         if let Some(digest) = &self.digest {
             push(v::DIGEST, plain(digest));
+        }
+        if let Some(digest) = &self.claim_digest {
+            push(v::CLAIM_DIGEST, plain(digest));
         }
         if !self.body.is_empty() {
             push(v::BODY, plain(&self.body));
@@ -4295,11 +4301,96 @@ pub(crate) const DIGEST_FIELDS: [(&str, &str); 6] = [
 ];
 pub(crate) const DIGEST_VERSION: &str = "ledger-digest/1";
 
+/// The claim digest's fields (ledger #5487), in order. See [`claim_digest_of`] for the frame.
+pub(crate) const CLAIM_DIGEST_FIELDS: [(&str, &str); 4] = [
+    ("holder", v::CLAIMED_BY),
+    ("principal", v::CLAIM_PRINCIPAL),
+    ("epoch", v::CLAIM_EPOCH),
+    ("awaiting", v::AWAITING),
+];
+pub(crate) const CLAIM_DIGEST_VERSION: &str = "ledger-claim-digest/1";
+/// A claim-digest field that counts only while another is bound: the epoch, only while there
+/// is a holder. The in-update check reads the same pair, so the read and the update agree.
+pub(crate) const CLAIM_DIGEST_COUNTED_WITH: (&str, &str) = ("epoch", "holder");
+
+/// The claim digest of these lexical values (ledger #5487): what a client in another language
+/// computes from an item's JSON face to check `claim_digest`, framed exactly as `digest` is.
+///
+/// The fields, in this order: the holder (`claim.holder`), the principal (`claim.principal`),
+/// the claim epoch (`claim.epoch`, in decimal) and what the item awaits (`awaiting` as its IRI:
+/// `dispatcher` is urn:iki:ledger:awaiting:dispatcher and `person` is
+/// urn:iki:ledger:awaiting:person). The frame is the version string `ledger-claim-digest/1`,
+/// then for each field its length in Unicode scalar values, a colon, and the value, an absent
+/// field being the empty string. The lease's end is left out, so a renewal does not move it.
+///
+/// The epoch counts only while somebody holds the item. A release keeps the epoch in the store
+/// but the JSON face shows `claim: null`, so an unclaimed item has one claim digest whatever its
+/// past, and a client can compute it from what it sees. A new claim still moves it, because a
+/// held claim carries its epoch.
+///
+/// ```
+/// use sha2::{Digest, Sha256};
+/// // An unclaimed item: every field absent.
+/// let framed = "ledger-claim-digest/10:0:0:0:";
+/// assert_eq!(
+///     format!("sha256:{:x}", Sha256::digest(framed)),
+///     ikigai_ledger::model::claim_digest_of(&[None, None, None, None]),
+/// );
+/// // Claimed and released: the epoch stays in the store but counts for nothing.
+/// assert_eq!(
+///     ikigai_ledger::model::claim_digest_of(&[None, None, Some("3"), None]),
+///     ikigai_ledger::model::claim_digest_of(&[None, None, None, None]),
+/// );
+/// // A claim at epoch 3.
+/// let framed = "ledger-claim-digest/16:worker0:1:30:";
+/// assert_eq!(
+///     format!("sha256:{:x}", Sha256::digest(framed)),
+///     ikigai_ledger::model::claim_digest_of(&[Some("worker"), None, Some("3"), None]),
+/// );
+/// ```
+pub fn claim_digest_of(values: &[Option<&str>; 4]) -> String {
+    use sha2::{Digest, Sha256};
+    let (counted, with) = CLAIM_DIGEST_COUNTED_WITH;
+    let index = |name: &str| CLAIM_DIGEST_FIELDS.iter().position(|(f, _)| *f == name);
+    let (counted, with) = (index(counted), index(with));
+    let mut hash = Sha256::new();
+    hash.update(CLAIM_DIGEST_VERSION);
+    for (i, value) in values.iter().enumerate() {
+        let value = if Some(i) == counted && with.is_some_and(|w| values[w].is_none()) {
+            ""
+        } else {
+            value.unwrap_or("")
+        };
+        hash.update(value.chars().count().to_string());
+        hash.update(b":");
+        hash.update(value);
+    }
+    format!("sha256:{:x}", hash.finalize())
+}
+
 fn item_digest(rows: &[&Row]) -> Option<String> {
+    framed_digest(rows, DIGEST_VERSION, &DIGEST_FIELDS)
+}
+
+/// Every field must have one value across the rows, the epoch included even without a holder,
+/// exactly as the in-update check refuses a doubled field.
+fn item_claim_digest(rows: &[&Row]) -> Option<String> {
+    let mut values: [Option<&str>; 4] = [None; 4];
+    for (i, &(field, _)) in CLAIM_DIGEST_FIELDS.iter().enumerate() {
+        let binding = rows.first()?.get(field);
+        if rows.iter().skip(1).any(|r| r.get(field) != binding) {
+            return None;
+        }
+        values[i] = binding.map(|b| b.value.as_str());
+    }
+    Some(claim_digest_of(&values))
+}
+
+fn framed_digest(rows: &[&Row], version: &str, fields: &[(&str, &str)]) -> Option<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(DIGEST_VERSION);
-    for (field, _) in DIGEST_FIELDS {
+    hash.update(version);
+    for &(field, _) in fields {
         let binding = rows.first()?.get(field);
         if rows.iter().skip(1).any(|r| r.get(field) != binding) {
             return None;
@@ -4378,6 +4469,7 @@ fn item_from_rows(rows: &[&Row]) -> Option<Item> {
         number: row.get("number")?.as_i64()?,
         title: row.get("title")?.value.clone(),
         digest: item_digest(rows),
+        claim_digest: item_claim_digest(rows),
         body: row.get("body").map(|b| b.value.clone()).unwrap_or_default(),
         open: row.get("status")?.value == v::OPEN,
         closed_reason: row
@@ -4541,6 +4633,7 @@ mod tests {
             number: 12,
             title: "Fix the thing".to_string(),
             digest: None,
+            claim_digest: None,
             body: "It is broken.".to_string(),
             open: true,
             closed_reason: None,
