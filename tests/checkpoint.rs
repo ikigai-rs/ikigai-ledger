@@ -819,3 +819,125 @@ fn the_size_bound_runs_before_the_parse() {
     ));
     assert!(said.starts_with("the checkpoint is 9,216 bytes"), "{said}");
 }
+
+/// A `key` already in use answers success only for the same checkpoint on the same item
+/// (ledger #5456, third round). Before the fix each of the three below answered
+/// `commented on acme#1 (…) existing` and wrote no checkpoint.
+#[test]
+fn a_key_in_use_answers_only_for_the_same_checkpoint() {
+    let (kernel, _clock) = held_at_epoch_3();
+    sink(&kernel, &at("append"), &[("content", "Another item")]);
+    let conflict = |result: Result<String, Error>| match result {
+        Err(Error::Conflict(said)) => said,
+        other => panic!("expected Conflict, got {other:?}"),
+    };
+    // A key on an ordinary comment.
+    sink(
+        &kernel,
+        &at("comment"),
+        &[
+            ("item", "1"),
+            ("key", "k-comment"),
+            ("content", "a plain comment"),
+        ],
+    );
+    let said = conflict(write_with(
+        &kernel,
+        &Capability::root(),
+        "3",
+        &first(),
+        &[("key", "k-comment")],
+    ));
+    assert_eq!(
+        said,
+        "the key `k-comment` is already used by an ordinary comment on acme#1, so no checkpoint was written: send it with a new key"
+    );
+    // A key on a checkpoint with another body.
+    let wrote = write_with(
+        &kernel,
+        &Capability::root(),
+        "3",
+        &first(),
+        &[("key", "k-cp")],
+    )
+    .expect("written");
+    let mut other = first();
+    other["status"] = json!("Something else entirely.");
+    let said = conflict(write_with(
+        &kernel,
+        &Capability::root(),
+        "3",
+        &other,
+        &[("key", "k-cp")],
+    ));
+    assert_eq!(
+        said,
+        "the key `k-cp` is already used by a different checkpoint on acme#1, so no checkpoint was written: send it with a new key"
+    );
+    let mut other = first();
+    other["findings"][1]["verified"] = json!(true);
+    conflict(write_with(
+        &kernel,
+        &Capability::root(),
+        "3",
+        &other,
+        &[("key", "k-cp")],
+    ));
+    // A key on a checkpoint on another item.
+    claim_item_2_and_write_keyed(&kernel);
+    let said = conflict(write_with(
+        &kernel,
+        &Capability::root(),
+        "3",
+        &first(),
+        &[("key", "k-two")],
+    ));
+    assert_eq!(
+        said,
+        "the key `k-two` is already used by a checkpoint or comment on another item, so no checkpoint was written: send it with a new key"
+    );
+    // The same checkpoint again is the one written, said as a checkpoint.
+    let again = write_with(
+        &kernel,
+        &Capability::root(),
+        "3",
+        &first(),
+        &[("key", "k-cp")],
+    )
+    .expect("the same checkpoint");
+    let iri = wrote
+        .split('(')
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .expect("an IRI");
+    assert_eq!(
+        again,
+        format!(
+            "checkpoint on acme#1 ({iri}) existing: it was written before with this key, and nothing new was written\n"
+        )
+    );
+    assert_eq!(count(&kernel, GRAPH, "Checkpoint"), 2);
+}
+
+fn claim_item_2_and_write_keyed(kernel: &Kernel) {
+    let said = sink(
+        kernel,
+        &at("claim"),
+        &[("item", "2"), ("content", "worker-2"), ("lease", "30m")],
+    );
+    assert!(said.contains("epoch 1"), "{said}");
+    let content = first().to_string();
+    try_as(
+        kernel,
+        &Capability::root(),
+        Verb::Sink,
+        &at("checkpoint"),
+        &[
+            ("item", "2"),
+            ("epoch", "1"),
+            ("key", "k-two"),
+            ("content", content.as_str()),
+        ],
+    )
+    .expect("a checkpoint on acme#2");
+}
