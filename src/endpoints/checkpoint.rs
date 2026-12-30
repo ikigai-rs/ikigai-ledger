@@ -349,6 +349,15 @@ impl Input {
                 }
             }
         }
+        // A status or next of only spaces says nothing (ledger #5456, third round).
+        for (name, value) in [("status", &status), ("next", &model.next)] {
+            if !value.is_empty() && value.trim().is_empty() {
+                return Err(refuse(format!(
+                    "{name} is only spaces, and a checkpoint needs it to say something, so \
+                     nothing was written"
+                )));
+            }
+        }
         // The rule SHACL Core cannot say: where the code is needs naming the code.
         if matches!(model.work.as_str(), "pushed" | "committed") {
             let work = &model.work;
@@ -467,9 +476,16 @@ impl Input {
 fn secret_in(s: &str) -> Option<&'static str> {
     SECRETS.iter().find_map(|(re, kind)| {
         re.find_iter(s)
-            .any(|m| !kind.contains("sk-") || m.as_str().bytes().any(|b| b.is_ascii_digit()))
+            .any(|m| !kind.contains("sk-") || random_run(m.as_str()))
             .then_some(*kind)
     })
+}
+
+/// A key's random part: one run of 16 or more characters between hyphens with a digit in it.
+/// A package or branch name like `feature/sk-learn-upgrade-2026` has none (ledger #5456).
+fn random_run(m: &str) -> bool {
+    m.split('-')
+        .any(|run| run.len() >= 16 && run.bytes().any(|b| b.is_ascii_digit()))
 }
 
 /// Every object key in `value`, nested ones too.
@@ -1011,8 +1027,7 @@ async fn check(
         return Err(match (&item.claimed_by, item.claim_epoch) {
             (Some(_), Some(current)) => Error::Conflict(format!(
                 "{short} is held by {} at epoch {current}, not epoch {epoch}, so no checkpoint \
-                 was written. A comment without epoch= still lands, and the next holder's \
-                 resume shows it",
+                 was written. A comment without epoch= still lands on the item",
                 holder_display(item)
             )),
             _ => fence_refusal(item, epoch),

@@ -268,7 +268,7 @@ fn a_holder_checkpoints_and_the_next_reads_it() {
         Err(Error::Conflict(said)) => assert_eq!(
             said,
             "acme#1 is held by worker-2 at epoch 4, not epoch 3, so no checkpoint was written. A \
-             comment without epoch= still lands, and the next holder's resume shows it"
+             comment without epoch= still lands on the item"
         ),
         other => panic!("expected Conflict, got {other:?}"),
     }
@@ -1070,4 +1070,31 @@ fn an_undeclared_argument_is_refused() {
         );
     }
     assert_eq!(count(&kernel, GRAPH, "Checkpoint"), 0);
+}
+
+/// The third round's nits (ledger #5456): every shape refusal says nothing was written, a
+/// status of only spaces is refused, and a branch named for `sk-learn` is not a secret.
+#[test]
+fn the_third_rounds_refusals_and_a_package_name() {
+    let (kernel, _clock) = held_at_epoch_3();
+    let mut body = first();
+    body.as_object_mut().unwrap().remove("by");
+    assert_eq!(
+        refused(write(&kernel, "3", &body)),
+        "a checkpoint needs by, and this one has none, so nothing was written"
+    );
+    let mut body = first();
+    body["work"] = json!("shipped");
+    let said = refused(write(&kernel, "3", &body));
+    assert!(said.ends_with(", so nothing was written"), "{said}");
+    let mut body = first();
+    body["status"] = json!("   ");
+    assert_eq!(
+        refused(write(&kernel, "3", &body)),
+        "status is only spaces, and a checkpoint needs it to say something, so nothing was written"
+    );
+    assert_eq!(count(&kernel, GRAPH, "Checkpoint"), 0);
+    let mut body = first();
+    body["branch"] = json!("feature/sk-learn-upgrade-2026");
+    write(&kernel, "3", &body).expect("a package name is not a secret");
 }

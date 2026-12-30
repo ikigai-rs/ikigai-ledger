@@ -287,7 +287,7 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   says `acme#1 has no checkpoint`. The write answers `checkpointed acme#1 at epoch 3 (<iri>)`.
   Refusals, each saying that nothing was written and what to do: the fence (`acme#1 is held by
   worker-2 at epoch 4, not epoch 3, so no checkpoint was written. A comment without epoch=
-  still lands, and the next holder's resume shows it`), the limit (`acme#1 already has 10
+  still lands on the item`), the limit (`acme#1 already has 10
   checkpoints at epoch 3, the most a claim may write, so nothing was written`), the size (`the
   checkpoint is 9,412 bytes, more than the 8,192 a checkpoint may hold, so nothing was written:
   shorten status, next or the lists`), a count (`findings has 11 entries, more than the 10 a

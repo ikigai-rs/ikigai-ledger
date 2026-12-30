@@ -294,6 +294,15 @@ pub(crate) fn check_named(
             }
         }
     }
+    // ★ Every refusal of a checkpoint says that nothing was written (ledger #5456, third
+    // round); a session summary's sentences stay as they were.
+    let nothing = |said: String| {
+        if shape.noun == "a session summary" {
+            said
+        } else {
+            format!("{said}, so nothing was written")
+        }
+    };
     for property in &shape.properties {
         let values: Vec<&Term> = triples
             .iter()
@@ -302,9 +311,9 @@ pub(crate) fn check_named(
             .collect();
         let name = said(&property.path);
         if values.len() < property.min_count {
-            return Err(refuse(format!(
+            return Err(refuse(nothing(format!(
                 "{noun} needs {name}, and this one has none"
-            )));
+            ))));
         }
         if let Some(max) = property.max_count {
             if values.len() > max {
@@ -322,11 +331,13 @@ pub(crate) fn check_named(
         for value in values {
             if property.iri {
                 let Term::NamedNode(n) = value else {
-                    return Err(refuse(format!("{name} must be an IRI")));
+                    return Err(refuse(nothing(format!("{name} must be an IRI"))));
                 };
                 if let Some(prefix) = &property.prefix {
                     if !n.as_str().starts_with(prefix.as_str()) {
-                        return Err(refuse(format!("{name} must start with `{prefix}`")));
+                        return Err(refuse(nothing(format!(
+                            "{name} must start with `{prefix}`"
+                        ))));
                     }
                 }
             }
@@ -339,9 +350,9 @@ pub(crate) fn check_named(
                         d if d == v::ext::XSD_DATETIME => "a date and time",
                         _ => datatype.as_str(),
                     };
-                    return Err(refuse(format!(
+                    return Err(refuse(nothing(format!(
                         "{name} must be {kind}, and `{value}` is not"
-                    )));
+                    ))));
                 }
             }
             // ★ Lengths count characters, as SHACL does, of the literal's lexical form or the
@@ -378,9 +389,9 @@ pub(crate) fn check_named(
             }
             if let Some(floor) = property.min_inclusive {
                 if int_of(value).is_some_and(|n| n < floor) {
-                    return Err(refuse(format!(
+                    return Err(refuse(nothing(format!(
                         "{name} must be {floor} or more, and `{value}` is not"
-                    )));
+                    ))));
                 }
             }
             if !property.one_of.is_empty() && !property.one_of.contains(value) {
@@ -392,10 +403,10 @@ pub(crate) fn check_named(
                         other => other.to_string(),
                     })
                     .collect();
-                return Err(refuse(format!(
+                return Err(refuse(nothing(format!(
                     "{name} must be one of {}, and `{value}` is not",
                     options.join(", ")
-                )));
+                ))));
             }
         }
     }
