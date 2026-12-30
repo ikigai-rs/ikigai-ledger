@@ -14,7 +14,9 @@ pub(super) fn argument() -> ArgSpec {
 /// item since it was read.
 pub(super) fn claim_argument() -> ArgSpec {
     ArgSpec::new("if_claim_digest")
-        .summary("Close only if the item still holds this claim digest from its JSON or Turtle face.")
+        .summary(
+            "Close only if the item still holds this claim digest from its JSON or Turtle face.",
+        )
         .class(v::ext::XSD_STRING)
         .optional()
 }
@@ -30,7 +32,11 @@ fn tagged(inv: &Invocation<'_>, name: &str) -> Result<Option<String>> {
                 name: name.into(),
                 detail: format!(
                     "send the item's {} as sha256: followed by 64 hexadecimal digits",
-                    if name == "if_digest" { "digest" } else { "claim digest" }
+                    if name == "if_digest" {
+                        "digest"
+                    } else {
+                        "claim digest"
+                    }
                 ),
             });
         }
@@ -177,7 +183,7 @@ impl Guard {
         }
         let short = item.short();
         if let Some(expected) = &self.expected {
-            if !self.matches(&item) {
+            if !self.digest_matches(&item) {
                 let held = match &item.digest {
                     Some(value) => format!("holds {value}"),
                     None => "has multiple values for a digest field, so correct those values before retrying".into()
