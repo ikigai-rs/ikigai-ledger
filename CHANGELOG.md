@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `claim_digest` on every item's JSON face and `ledger:claimDigest` on its Turtle face, and
+  `if_claim_digest=` on close (ledger #5487). A close can now say "only if nobody has claimed
+  it since I looked": the close's update checks the claim digest in its first operation, so a
+  claim, hand-back or release that lands between the read and the write leaves nothing
+  written, and the refusal says who holds the item now. The claim digest covers holder,
+  principal, claim epoch and awaiting, not the lease's end, under `ledger-claim-digest/1`.
+  `digest` does not change. Tests: `tests/close_race/claim_digest.rs`.
+
+### Upgrade from older versions
+
+- Nothing stored changes; no migration runs. An older client ignores the new field. An older
+  ledger refuses `if_claim_digest` by name, so a client must look for the argument in the close
+  action's contract (its Meta) before sending one. Redeploy the vocabulary at `/ns/ledger` for
+  the new term `ledger:claimDigest`.
+
 ## 0.28.5
 
 ### Fixed
