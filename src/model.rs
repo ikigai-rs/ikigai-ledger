@@ -4349,8 +4349,7 @@ pub async fn comment_page(
             if !first && bytes.saturating_add(least).saturating_add(length) > max_bytes {
                 break;
             }
-            if !batch.is_empty() && (one_at_a_time || least.saturating_add(length) > LOAD_CHARS)
-            {
+            if !batch.is_empty() && (one_at_a_time || least.saturating_add(length) > LOAD_CHARS) {
                 break;
             }
             least = least.saturating_add(length);

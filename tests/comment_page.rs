@@ -1126,7 +1126,10 @@ fn numbers_of_all_pages(kernel: &Kernel, extra: &[(&str, &str)]) -> Vec<usize> {
             .unwrap_or_else(|e| panic!("page {page} with {extra:?}: {e}"));
         let doc: serde_json::Value = serde_json::from_str(&text).expect("JSON");
         let comments = doc["comments"].as_array().expect("comments");
-        assert!(!comments.is_empty(), "page {page} holds at least one comment");
+        assert!(
+            !comments.is_empty(),
+            "page {page} holds at least one comment"
+        );
         for comment in comments {
             let text = comment["text"].as_str().expect("a text");
             numbers.push(text[..2].parse::<usize>().expect("a leading number"));
@@ -1182,7 +1185,11 @@ fn a_comment_past_the_stores_bound_is_refused_by_name() {
     // A host may bound answers below the 16 MiB default; a comment is at most 1 MiB of SPARQL.
     let kernel = kernel_bounded(512 * 1024);
     append(&kernel, "One very large comment", &[]);
-    sink(&kernel, PAGE, &[("item", "1"), ("content", "small and newer")]);
+    sink(
+        &kernel,
+        PAGE,
+        &[("item", "1"), ("content", "small and newer")],
+    );
     sink(
         &kernel,
         PAGE,
@@ -1201,7 +1208,10 @@ fn a_comment_past_the_stores_bound_is_refused_by_name() {
     };
     assert_ne!(name, "query", "{detail}");
     assert!(!detail.contains("query"), "{detail}");
-    assert!(detail.contains("urn:iki:ledger:default:comment:"), "{detail}");
+    assert!(
+        detail.contains("urn:iki:ledger:default:comment:"),
+        "{detail}"
+    );
     assert!(detail.contains("too large to read here"), "{detail}");
     assert!(detail.contains("Nothing was read"), "{detail}");
 }
@@ -1253,7 +1263,9 @@ fn the_contract_says_max_bytes_counts_the_json() {
         max_bytes.summary
     );
     assert!(
-        max_bytes.summary.contains("as the JSON writes it, all its fields included"),
+        max_bytes
+            .summary
+            .contains("as the JSON writes it, all its fields included"),
         "{}",
         max_bytes.summary
     );
@@ -1276,7 +1288,10 @@ fn nothing_was_read_is_its_own_sentence() {
     };
     let text = error.to_string();
     assert!(!text.contains(", and nothing was read"), "{text}");
-    assert!(text.contains("application/json. Nothing was read"), "{text}");
+    assert!(
+        text.contains("application/json. Nothing was read"),
+        "{text}"
+    );
 }
 
 /// The ceiling, measured (ledger #5496): how many comments an item holds before the list of
@@ -1294,7 +1309,13 @@ fn measure_the_ceiling() {
             sink(&kernel, PAGE, &[("item", "1"), ("content", "c")]);
             count += 1;
         }
-        let read = try_as(&kernel, &reader(), Verb::Source, PAGE, &[("item", "1"), ("limit", "1")]);
+        let read = try_as(
+            &kernel,
+            &reader(),
+            Verb::Source,
+            PAGE,
+            &[("item", "1"), ("limit", "1")],
+        );
         if read.is_err() {
             let per = BOUND as f64 / count as f64;
             println!(

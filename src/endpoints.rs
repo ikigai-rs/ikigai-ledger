@@ -6140,7 +6140,10 @@ async fn comment_page(
 fn nothing_was_read(error: Error) -> Error {
     let said = |detail: &str| detail.to_lowercase().contains("nothing was read");
     let add = |detail: String| {
-        let detail = detail.trim_end().trim_end_matches(['.', ',', ';', ':']).to_string();
+        let detail = detail
+            .trim_end()
+            .trim_end_matches(['.', ',', ';', ':'])
+            .to_string();
         format!("{detail}. Nothing was read")
     };
     match error {
