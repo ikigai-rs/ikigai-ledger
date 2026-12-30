@@ -655,6 +655,33 @@ fn attribution(
     })
 }
 
+/// `comment`'s Source (ledger #5496): one page of an item's comments, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CommentPage {
+    /// [`SCHEMA`].
+    pub schema: u32,
+    /// The ledger's name.
+    pub ledger: String,
+    /// The item's IRI.
+    pub item: String,
+    /// How many comments the item has, all pages together.
+    pub total: u64,
+    /// This page's comments, newest first, each as the item's own document writes it.
+    pub comments: Vec<Comment>,
+    /// The `before` of the next page: the IRI of this page's oldest comment, or `null` when
+    /// no older comment remains.
+    pub next: Option<String>,
+}
+
+/// A comment as an item's document carries it, for a page of them (ledger #5496): the same
+/// [`comment`] with the same `order`, so a page's comment is byte for byte the item's.
+pub(crate) fn page_comment(comment: &model::Comment) -> Comment {
+    let mut said = self::comment(comment);
+    said.order = order_of(said.item_revision);
+    said
+}
+
 /// `item:{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -1545,13 +1572,12 @@ pub(crate) fn item(
             .collect(),
         comments: comments
             .iter()
-            .map(self::comment)
+            // Read back: one with no revision is legacy, in approximate order.
+            .map(page_comment)
             .map(|mut comment| {
                 if shape.attribution {
                     comment.attribution = None;
                 }
-                // Read back: one with no revision is legacy, in approximate order.
-                comment.order = order_of(comment.item_revision);
                 comment
             })
             .collect(),

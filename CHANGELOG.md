@@ -4,6 +4,15 @@
 
 ### Added
 
+- A page of one item's comments (ledger #5496): `comment` answers Source with `item`, `limit`
+  (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (default 1048576), newest
+  first, in exactly the reverse of the item's own order. JSON (`schema` 1) carries `ledger`,
+  `item`, `total`, `comments` (as the item's JSON writes them) and `next`; plain and Turtle
+  faces too. The page is chosen by the comments' keys before any text is read, so an item with
+  megabytes of comments answers a page in the time its keys take. It needs the grant that reads
+  the item. `item:{id}` takes `comments=all|last|none` with the meaning, default and refusals it
+  has on `items`; without it the answer is unchanged. `decision` gains no Source. An older
+  ledger refuses Source on `comment` as unsupported. Tests: `tests/comment_page.rs`.
 - `claim_digest` on every item's JSON face and `ledger:claimDigest` on its Turtle face, and
   `if_claim_digest=` on close (ledger #5487). A close can now say "only if nobody has claimed
   it since I looked": the close's update checks the claim digest in its first operation, so a
