@@ -6127,14 +6127,45 @@ async fn comment_page(
     inv: &Invocation<'_>,
     client: &StoreClient<'_, '_>,
 ) -> Result<Representation> {
+    comment_page_answer(inv, client)
+        .await
+        .map_err(nothing_was_read)
+}
+
+/// A page's refusal says that nothing was read (ledger #5496), whichever check made it.
+fn nothing_was_read(error: Error) -> Error {
+    const SAID: &str = "nothing was read";
+    match error {
+        Error::InvalidArgument { name, detail } if !detail.contains(SAID) => {
+            Error::InvalidArgument {
+                name,
+                detail: format!("{detail}, and {SAID}"),
+            }
+        }
+        Error::NotFound(detail) if !detail.contains(SAID) => {
+            Error::NotFound(format!("{detail}, and {SAID}"))
+        }
+        other => other,
+    }
+}
+
+async fn comment_page_answer(
+    inv: &Invocation<'_>,
+    client: &StoreClient<'_, '_>,
+) -> Result<Representation> {
     let want = wanted_face(inv, &READ_FACES)?;
-    let limit = parse_count(inv, "limit", COMMENT_PAGE_DEFAULT)?;
+    let limit = match inv.optional_str("limit")? {
+        None => COMMENT_PAGE_DEFAULT,
+        Some(text) => text.trim().parse::<usize>().unwrap_or(0),
+    };
     if !(1..=COMMENT_PAGE_MOST).contains(&limit) {
+        let text = inv.optional_str("limit")?.unwrap_or_default();
         return Err(Error::InvalidArgument {
             name: "limit".to_string(),
             detail: format!(
-                "`{limit}` comments is not a page: a page holds 1 to {COMMENT_PAGE_MOST} \
-                 comments (default {COMMENT_PAGE_DEFAULT}), and nothing was read"
+                "`{text}` is not a number of comments for a page: a page holds 1 to \
+                 {COMMENT_PAGE_MOST} comments (default {COMMENT_PAGE_DEFAULT}), and nothing \
+                 was read"
             ),
         });
     }
@@ -6153,10 +6184,19 @@ async fn comment_page(
             }
         },
     };
-    let before = inv
-        .optional_str("before")?
-        .map(str::trim)
-        .filter(|b| !b.is_empty());
+    // An empty `before=` is a cursor lost on the way, never the first page.
+    let before = match inv.optional_str("before")?.map(str::trim) {
+        Some("") => {
+            return Err(Error::InvalidArgument {
+                name: "before".to_string(),
+                detail: "`before` is empty: it takes the IRI of one of the item's comments, \
+                         the `next` of the page before; leave it out for the newest page, and \
+                         nothing was read"
+                    .to_string(),
+            })
+        }
+        other => other,
+    };
     let item = require_item(client, inv.inline_str("item")?).await?;
     // ★ What a comment costs against `max-bytes` (ledger #5496): the bytes the face writes for
     // it, every field included, and the comma between two. The JSON answer is then at most

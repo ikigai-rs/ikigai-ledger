@@ -4350,20 +4350,23 @@ pub async fn comment_page(
 
 /// Whether `subject` (an item, as a SPARQL term) is a live item of this client's ledger.
 async fn item_is_here(client: &StoreClient<'_, '_>, subject: &str) -> Result<bool> {
-    Ok(!client
-        .select(&format!(
-            "SELECT ?t WHERE {{ {} }} LIMIT 1",
-            client.in_graph(&format!("{subject} <{}> ?t .", v::ext::TYPE))
+    client
+        .ask(&format!(
+            "ASK {{ {} }}",
+            client.in_graph(&format!(
+                "{subject} <{}> <{}> .",
+                v::ext::TYPE,
+                v::ITEM_CLASS
+            ))
         ))
-        .await?
-        .is_empty())
+        .await
 }
 
 /// An item that was there when a page began and is not now.
 fn gone(item: &str) -> Error {
     Error::NotFound(format!(
-        "no ledger item `{item}`: it was deleted while its comments were read, and no page \
-         was answered"
+        "no ledger item `{item}`: it was deleted while its comments were read, and nothing \
+         was read"
     ))
 }
 

@@ -957,3 +957,146 @@ fn max_bytes_bounds_the_json_answer() {
     assert_eq!(ids(&page["comments"]).len(), 1);
     assert!(size > 800_000);
 }
+
+/// Every refusal says nothing was read, `limit=ten` included; an empty `before=` is refused,
+/// not read as absent.
+#[test]
+fn every_refusal_says_nothing_was_read() {
+    let kernel = kernel();
+    append(&kernel, "Refused", &[]);
+    sink(&kernel, PAGE, &[("item", "1"), ("content", "one")]);
+    for (name, value) in [
+        ("limit", "ten"),
+        ("limit", "0"),
+        ("limit", "251"),
+        ("limit", ""),
+        ("max-bytes", "lots"),
+        ("max-bytes", "0"),
+        ("before", ""),
+        ("before", "  "),
+        ("before", "urn:iki:ledger:comment:nothing"),
+    ] {
+        let error = try_verb(&kernel, Verb::Source, PAGE, &[("item", "1"), (name, value)])
+            .expect_err("refused");
+        match &error {
+            Error::InvalidArgument { name: said, detail } => {
+                assert_eq!(said, name, "{name}={value:?}: {error}");
+                assert!(
+                    detail.contains("nothing was read"),
+                    "{name}={value:?}: {detail}"
+                );
+            }
+            other => panic!("{name}={value:?}: {other:?}"),
+        }
+    }
+}
+
+/// Runs an armed request, once, just before the first store read whose query holds `marker`.
+struct BeforeRead {
+    inner: Arc<dyn ikigai_core::Space>,
+    kernel: Arc<std::sync::OnceLock<Kernel>>,
+    armed: Arc<Mutex<Option<(String, Request)>>>,
+}
+
+struct ReadGate {
+    inner: Arc<dyn ikigai_core::Endpoint>,
+    kernel: Arc<std::sync::OnceLock<Kernel>>,
+    armed: Arc<Mutex<Option<(String, Request)>>>,
+}
+
+impl ikigai_core::Space for BeforeRead {
+    fn resolve(&self, request: &Request, scope: &ikigai_core::Scope) -> ikigai_core::Resolution {
+        let (kernel, armed) = (Arc::clone(&self.kernel), Arc::clone(&self.armed));
+        self.inner
+            .resolve(request, scope)
+            .map_endpoint(move |inner| {
+                Arc::new(ReadGate {
+                    inner,
+                    kernel,
+                    armed,
+                }) as Arc<dyn ikigai_core::Endpoint>
+            })
+    }
+}
+
+#[async_trait::async_trait]
+impl ikigai_core::Endpoint for ReadGate {
+    async fn invoke(
+        &self,
+        inv: &ikigai_core::Invocation<'_>,
+    ) -> ikigai_core::Result<ikigai_core::Representation> {
+        if inv.request.target.as_str() == "urn:iki:store:graph-select" {
+            let query = inv.inline_str("query").unwrap_or_default().to_string();
+            let fire = {
+                let mut armed = self.armed.lock().unwrap();
+                match armed.as_ref() {
+                    Some((marker, _)) if query.contains(marker.as_str()) => armed.take(),
+                    _ => None,
+                }
+            };
+            if let Some((_, request)) = fire {
+                let kernel = self.kernel.get().expect("the kernel is set");
+                kernel.issue(request, &Capability::root()).await?;
+            }
+        }
+        self.inner.invoke(inv).await
+    }
+
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn describe(&self) -> ikigai_core::Description {
+        self.inner.describe()
+    }
+}
+
+/// ★ An item deleted between two of a page's reads is refused as not found, never answered as
+/// an empty page: before the keys are read, and between the keys and the fields.
+#[test]
+fn an_item_deleted_while_its_page_is_read_is_not_found() {
+    use ikigai_core::{Fallback, Space};
+    use ikigai_store::DurableStore;
+    for marker in ["?comment ?created ?itemRevision", "VALUES ?comment"] {
+        let cell = Arc::new(std::sync::OnceLock::new());
+        let armed = Arc::new(Mutex::new(None));
+        let store =
+            Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>;
+        let space = Fallback::new(vec![
+            Arc::new(BeforeRead {
+                inner: store,
+                kernel: Arc::clone(&cell),
+                armed: Arc::clone(&armed),
+            }) as Arc<dyn Space>,
+            Arc::new(ikigai_ledger::space()) as Arc<dyn Space>,
+        ]);
+        let kernel =
+            Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+                .with_clock(Arc::new(TickingClock::default()));
+        assert!(cell.set(kernel).is_ok());
+        let kernel = cell.get().unwrap();
+        append(kernel, "Deleted halfway", &[]);
+        for n in 0..3 {
+            sink(
+                kernel,
+                PAGE,
+                &[("item", "1"), ("content", &format!("c{n}"))],
+            );
+        }
+        *armed.lock().unwrap() = Some((
+            marker.to_string(),
+            Request::new(Verb::Delete, Iri::parse("urn:iki:ledger:item:1").unwrap()),
+        ));
+        let result = try_verb(
+            kernel,
+            Verb::Source,
+            PAGE,
+            &[("item", "1"), ("as", "application/json")],
+        );
+        assert!(armed.lock().unwrap().is_none(), "{marker}: the delete ran");
+        assert!(
+            matches!(&result, Err(Error::NotFound(_))),
+            "deleted before the read of {marker:?}: {result:?}"
+        );
+    }
+}

@@ -115,10 +115,13 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   all)`), then each comment as the item's detail renders it (`comment by … at …:`), then a last
   line that says in words whether there is more and how to read it (`older comments remain:
   read the next page with before=<iri>`, or `no older comments`). Refusals name the argument
-  and what it takes, and say nothing was read (`` `0` comments is not a page: a page holds 1 to
-  250 comments (default 50), and nothing was read ``; `` `<iri>` is not a comment on `<item>`:
-  `before` takes the IRI of one of this item's comments, the `next` of the page before, and
-  nothing was read ``). `comments=` on `item:{id}` refuses with the sentences it has on
+  and what it takes, and every one says nothing was read (`` `ten` is not a number of comments
+  for a page: a page holds 1 to 250 comments (default 50), and nothing was read ``; `` `<iri>`
+  is not a comment on `<item>`: `before` takes the IRI of one of this item's comments, the
+  `next` of the page before, and nothing was read ``; an empty `before=` is refused in the same
+  way, never read as the first page). An item deleted while its page is read is not found
+  (`` no ledger item `<iri>`: it was deleted while its comments were read, and nothing was read
+  ``), never an empty page. `comments=` on `item:{id}` refuses with the sentences it has on
   `items`.
 - **The transition feed** (`src/endpoints/transition.rs`, ledger #4116): a first line in words with
   a real singular or plural, the position read from, how far the read got when that differs, and
