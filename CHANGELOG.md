@@ -4,6 +4,26 @@
 
 ### Added
 
+- A page of one item's comments (ledger #5496): `comment` answers Source with `item`, `limit`
+  (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (1 to 16777216, default 1048576, each
+  comment counted as the face writes it, so it bounds the JSON answer), newest first, in
+  exactly the reverse of the item's own order. JSON (`schema` 1) carries `ledger`,
+  `item`, `total`, `comments` (as the item's JSON writes them) and `next`; plain and Turtle
+  faces too. The page is chosen by the comments' keys before any text or checkpoint is read,
+  so an item with megabytes of comments answers a page in the time its keys take. A comment
+  with two values of an order key (written around the Sink) is listed once, on the page and
+  in the item's own document. It needs the grant that reads
+  the item. `item:{id}` takes `comments=all|last|none` with the meaning, default and refusals it
+  has on `items`; without it the answer is unchanged. `decision` gains no Source. An older
+  ledger refuses Source on `comment` as unsupported. A page reads the lengths of its chosen
+  comments' text first and loads only as many as can fill it, so twenty comments of 900 KB
+  page under the store's 16 MiB answer bound. An item pages up to about 54,000 comments, the
+  keys the store answers in 16 MiB; past that, and for one comment larger than the store's
+  bound, the refusal names the item or the comment, never `query`. Every refusal ends with
+  "Nothing was read" in its own sentence. Tests: `tests/comment_page.rs`.
+- ⚠ The public `model::Comment` has a new public field, `checkpoint: Option<Checkpoint>`
+  (ledger #5456): code outside this crate that builds a `Comment` by struct literal must now
+  give it (`checkpoint: None` for a plain comment).
 - `claim_digest` on every item's JSON face and `ledger:claimDigest` on its Turtle face, and
   `if_claim_digest=` on close (ledger #5487). A close can now say "only if nobody has claimed
   it since I looked": the close's update checks the claim digest in its first operation, so a

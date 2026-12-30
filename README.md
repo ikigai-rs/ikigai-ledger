@@ -236,7 +236,7 @@ called `default`. The capability column names the grant for **that** ledger.
 | `…:{ledger}:count` | Source | how many items the same filter admits, and nothing else | `read:{ledger}` |
 | `…:{ledger}:item:{id}` | Source · Sink · Delete · Exists | one item, edit it, delete it | `read` / `write` / `delete` of `{ledger}` |
 | `…:{ledger}:append` | Sink | file a new item | `write:{ledger}` |
-| `…:{ledger}:comment` | Sink | append a comment, optionally under your own key | `comment:{ledger}` or `write:{ledger}` |
+| `…:{ledger}:comment` | Source · Sink | a page of one item's comments, newest first / append a comment, optionally under your own key | `read:{ledger}` / `comment:{ledger}` or `write:{ledger}` |
 | `…:{ledger}:decision` | Sink | record a decision as a typed comment | `comment:{ledger}` or `write:{ledger}` |
 | `…:{ledger}:note` | Sink | a dispatch note to the holder of the item's current claim, at exactly the epoch named | `close:{ledger}` or `write:{ledger}`, with a principal |
 | `…:{ledger}:item:{id}:notes` | Source | the dispatch notes to the caller's current claim, oldest first | `read:{ledger}`, acting as the claim's principal |
@@ -1552,7 +1552,7 @@ source urn:iki:ledger:next limit=10 omit=body comments=none as=application/json
 The documents stay schema 1: an omitted `body` is `""`, omitted `comments` are `[]` (or the
 one latest comment), and an omitted `attribution` is absent (`null`), on the item and on any
 comment shown. Every item now ends with `omitted`, the sorted list of what that row left out,
-`[]` when nothing was (every row of `item:{id}`, and every row read without these inputs).
+`[]` when nothing was (every row read without these inputs).
 Under `comments=last` it names `comments` only when the item had more than the one shown.
 
 The work left out is not done. `comments=none` (or `omit=comments`) runs no comments query at
@@ -1565,6 +1565,77 @@ These inputs shape the JSON face only. The plain face's rows are item lines with
 comment in them, and the Turtle face is the items' triples, where a missing body would read as
 an item without one; so a shape that leaves anything out is refused on either face
 (InvalidArgument naming `as=application/json`), and the defaults are served unchanged.
+
+## Reading one item's comments a page at a time
+
+An item's comments could only be read all together, and an imported item can carry megabytes of
+them: a client that bounds its reads (the T3 adapter stops at 2 MiB) could not open one at all
+(ledger #5496). Two reads now bound it, since 0.28.6:
+
+- `item:{id}` takes `comments=` with the meaning, default and refusals it has on `items`:
+  `all` (the default; without the argument the answer is byte for byte what it was), `last`
+  (only the most recent, and the item's `omitted` says `comments` when it had more) or `none`
+  (the comments are not read). JSON face only; the plain and Turtle faces refuse `last` and
+  `none`. It takes no `omit=`.
+- `comment` answers Source: a page of one item's comments, newest first, under the grant that
+  reads the item (`read:{ledger}` and the ledger graph's read grant).
+
+```text
+source urn:iki:ledger:comment item=12 as=application/json
+source urn:iki:ledger:comment item=12 before=urn:iki:ledger:default:comment:01m… as=application/json
+```
+
+| argument | meaning |
+| --- | --- |
+| `item` | the item, in every spelling the comment Sink takes (required) |
+| `limit` | at most this many comments, 1 to 250 (default 50) |
+| `before` | a comment's IRI, the `next` of the page before: only comments older than it |
+| `max-bytes` | at most this many bytes of comments, 1 to 16777216 (default 1048576), each counted as the face writes it; the page ends before the comment that would pass it, and always holds at least one |
+
+The JSON face (`schema` 1) is `ledger`, `item` (its IRI), `total` (every comment on the item),
+`comments` (each exactly as the item's own JSON writes it) and `next` (the `before` of the next
+page, or `null` at the end). The plain face starts with the count and the order in words
+(`#12: 50 of 812 comments, newest first:`), lists each comment as the item's detail does, and
+ends `older comments remain: read the next page with before=<iri>` or `no older comments`. The
+Turtle face is the page's comments.
+
+- **One order.** A page lists the comments in exactly the reverse of the order the item's own
+  document lists them (see "Commit order"), ties included, and `before` is a position in that
+  order. A comment written while somebody pages is newer than every page already read, so no
+  older comment repeats or is skipped.
+- **The page is chosen before any text is read.** One query reads the item's comments' keys
+  (revision, time, IRI) in the item's own order, and no text; the page is cut from that list,
+  and a second read takes the lengths of the chosen comments' text, without the text. Only
+  then are the comments' fields read, their checkpoints included, newest first and a little
+  at a time, as many as can fill the page: a comment the lengths already put past `max-bytes`
+  is never loaded. Leaving out megabytes of other comments, or hundreds of checkpoints, costs
+  their keys, not their text, and twenty comments of 900 KB page as well as twenty short ones.
+  `total` is the length of the same list, so it and the pages agree.
+- **The ceiling.** Every page reads the keys of all the item's comments, and the store bounds
+  each answer (16 MiB by default; a grant can lift it). A key costs about 308 bytes, so an
+  item pages up to about 54,000 comments (measured: a 256 KiB bound refused the keys at 850
+  comments; `measure_the_ceiling` in `tests/comment_page.rs`). Past it a page is refused as
+  InvalidArgument `item`, saying the item has too many comments to page here. A single
+  comment larger than the store's bound (a host may set one below a comment's 1 MiB) is
+  refused naming that comment, as too large to read here.
+- **Data written around the Sink.** A comment with two bodies, two times or two revisions (only
+  a write that did not go through this ledger's Sink makes one) is one comment, at the place its
+  first row gives it, on the page and in the item's own document alike. A comment whose time
+  cannot be read is left out of both, and not counted.
+- **What `max-bytes` bounds.** On the JSON face each comment counts the bytes the JSON writes
+  for it, every field included (its author, its checkpoint, the escapes of its text), and a
+  comma: the answer is at most `max-bytes` plus a small fixed envelope (`schema`, `ledger`,
+  `item`, `total`, `next`), except when a single comment is larger than `max-bytes`, which comes
+  whole, alone on its page. On the plain face a comment counts its own lines as that face
+  writes them, and on the Turtle face it counts its JSON: there `max-bytes` is a guide to the
+  page's size, not a limit on the answer.
+- `before` naming a comment of another item, or none, is refused (InvalidArgument `before`), as
+  are an empty `before=`, a `limit` outside 1 to 250 and a `max-bytes` that is not a whole
+  number from 1 to 16777216 (16 MiB, the store's own default bound on one answer). Every refusal says, in its own sentence, that nothing was read. An item
+  deleted while its page is read is not found, never an empty page or one that stops early.
+- `decision` and `note`, which share `comment`'s code, answer no Source.
+- A page is cached on its ledger's graph, like the listings, and recomputed after any write to
+  that ledger, a new comment included.
 
 ## Searching bodies and comments, several words at once
 

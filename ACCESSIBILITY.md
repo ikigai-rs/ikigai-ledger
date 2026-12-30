@@ -109,6 +109,25 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   what happened, and `(claimed by an importer)` after who did it at the source. A state change
   names the lifecycle's version in words (`lifecycle version 2`), or says it has none
   (`no lifecycle version recorded (written before 0.18.0)`).
+- **A page of an item's comments** (`comment_page` in `src/endpoints.rs`, ledger #5496): a
+  first line that says the count and the order in words (`#1: 2 of 3 comments, newest first:`,
+  `#1: 1 of 3 comments older than <iri>, newest first:`, or `#1: no comments (0 comments in
+  all)`), then each comment as the item's detail renders it (`comment by … at …:`), then a last
+  line that says in words whether there is more and how to read it (`older comments remain:
+  read the next page with before=<iri>`, or `no older comments`). Refusals name the argument
+  and what it takes, and every one ends with a sentence of its own, "Nothing was read" (`` `ten`
+  is not a number of comments for a page: a page holds 1 to 250 comments (default 50). Nothing
+  was read ``; `` `<iri>`
+  is not a comment on `<item>`: `before` takes the IRI of one of this item's comments, the
+  `next` of the page before. Nothing was read ``; an empty `before=` is refused in the same
+  way, never read as the first page). An item deleted while its page is read is not found
+  (`` no ledger item `<iri>`: it was deleted while its comments were read. Nothing was read ``),
+  never an empty page or one that stops early. After `as=text/html`'s list of faces the
+  sentence stands alone too, so it never reads as the last entry of the list. Past what the store answers, the refusal is about the item
+  (`` `<item>` has too many comments to page here: … Nothing was read ``) or the comment
+  (`` the comment `<iri>` on `<item>` is too large to read here: … Nothing was read ``), never
+  the store's sentence about `query`, an argument the reader never sent. `comments=` on
+  `item:{id}` refuses with the sentences it has on `items`.
 - **The transition feed** (`src/endpoints/transition.rs`, ledger #4116): a first line in words with
   a real singular or plural, the position read from, how far the read got when that differs, and
   the last number (`5 transitions after 0. The last is 5.`, `1 transition after 3, read through 4.
@@ -368,6 +387,7 @@ source review or run assistive technology. The result format follows the
 | State and class in words (ledger #4830) | Pass | Manual source review of `src/endpoints/condition.rs` and the inventory renderer in `src/endpoints.rs`, 2026-12-09. No new state is signaled by color, punctuation, or indentation alone. |
 | A party in another ledger read through its mirror (ledger #5136) | Pass | `cargo test --test cross_ledger_condition --test close_condition` (Cargo 1.100.1), 2026-12-18: the older-mirror sentence is pinned on the condition's plain face, the close refusal, `next` and the doctor (`a_party_behind_an_older_mirror_needs_a_person`, `an_older_mirror_reads_as_missing_until_a_refresh_after_the_close`, `the_ready_condition_follows_a_party_in_another_ledger_through_its_mirror`); it names the party, its ledger, why it is missing and the remedy, in words. A mirrored party's open, not-done and missing-evidence lines reuse the existing sentences. Checks wording; no usability evaluation. |
 | Guard refusals | Pass | `cargo test --test guarded_edits` (Cargo and rustc 1.100.1), 2026-12-21. `mismatches_leave_every_graph_unchanged_and_report_both_values` pins the whole sentence and JSON fields for all four actions. `two_titles_have_no_digest_and_cannot_be_guarded` checks for “multiple values” and a null item digest. |
+| Comment page plain face and refusals (ledger #5496) | Pass | `cargo test --test comment_page` (Cargo 1.100.1), 2026-12-30: `the_plain_and_turtle_faces` pins the first line of a page, of the page after it and of an empty item, and the `older comments remain: read the next page with before=<iri>` and `no older comments` last lines; `a_before_of_another_item_or_of_nothing_is_refused` checks each refusal names its argument (`before`, `limit`, `max-bytes`); `the_item_read_takes_comments_as_items_does` checks `comments=` is refused on the plain and Turtle faces naming `comments`. Count, order and what follows are said in words. `tests/faces.rs` passes unchanged. No assistive technology was run. |
 | Browser presentation, zoom, reflow, contrast and themes | Blocked | No browser evaluation run. This library emits text, JSON and Turtle rather than a page; evaluation requires a host's rendered interface. No browser or version to report. |
 | Manual keyboard | Blocked | No person performed a keyboard pass in a host or terminal for this review. Library tests do not establish keyboard usability. |
 | Automated accessibility checker | Blocked | No axe or other accessibility checker run; no rendered host interface was evaluated. Rust tests are not an accessibility checker. |
@@ -458,3 +478,4 @@ accessibility run is promoted to Pass.
 | 2026-11-24 | Request tokens (ledger #4059) add `idempotency-key=` to comment, note, decision, close, reopen, defer and a claim's release. A retry under a token answers the first answer byte for byte, so it reads exactly as the first did and adds no marker. Three refusals are added, each one sentence from ikigai-core naming the token: a malformed token says in words what is wrong and which characters it takes (`character 4 (' ') is not allowed in an idempotency key, which takes ASCII letters, digits and - . _ ~ :`), a token reused for another request says `` `retry-7f3a` was used for a different request ``, and a repeat while the first still runs says the request under that key is still in progress (RetryAfter). No existing plain face changed: `tests/faces.rs` passes unchanged. `tests/idempotency_key.rs` checks the replayed bytes and the refusals. No browser, automated accessibility checker or assistive technology was used. |
 | 2026-11-24 | A state move (ledger #4061) takes `idempotency-key=` too. A retry under a token answers the first transition byte for byte (`#1 queued (was filed)`), so it reads exactly as the first did and adds no marker. No new refusal: a malformed token, a token reused for another request and a repeat while the first still runs give the three sentences added by ledger #4059, and a racer still gets the same Conflict sentence as before. No existing plain face changed: `tests/faces.rs` passes unchanged. `tests/idempotency_key.rs` checks the replayed bytes. No browser, automated accessibility checker or assistive technology was used. |
 | 2026-11-25 | Append (ledger #4057) accepts `idempotency-key=` and replays the first filing receipt byte for byte, with no new marker. If the first answer was already `existing` because `key=` was taken, the retry repeats that exact answer too. It uses the same token refusals as other writes. `tests/idempotency_key.rs` checks the plain and JSON receipts and the refusals, and `tests/faces.rs` pins the unchanged write answers. No browser, automated accessibility checker or assistive technology was used. |
+| 2026-12-30 | A page of one item's comments (ledger #5496): `comment` answers Source with a plain face whose first line says the count and the order in words and whose last line says whether older comments remain and how to read them; refusals name `before`, `limit` or `max-bytes` and say nothing was read. `item:{id}` takes `comments=` with the refusals it has on `items`. No existing plain face changed: `tests/faces.rs` passes unchanged. `tests/comment_page.rs` pins the new lines. No browser, automated accessibility checker or assistive technology was used. |

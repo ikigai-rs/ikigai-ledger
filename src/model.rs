@@ -3730,16 +3730,40 @@ pub(crate) async fn load_rejects(
 /// are one comment.
 fn gather_comment(comments: &mut Vec<Comment>, comment: Comment) {
     match comments.last_mut() {
-        Some(last) if last.iri == comment.iri => {
-            last.rejects.extend(comment.rejects);
-            last.rejects.sort();
-            last.rejects.dedup();
-            last.acks.extend(comment.acks);
-            last.acks.sort();
-            last.acks.dedup();
-        }
+        Some(last) if last.iri == comment.iri => absorb(last, comment),
         _ => comments.push(comment),
     }
+}
+
+/// Fold another row's multi-valued fields into the comment it is one more row of.
+fn absorb(into: &mut Comment, comment: Comment) {
+    into.rejects.extend(comment.rejects);
+    into.rejects.sort();
+    into.rejects.dedup();
+    into.acks.extend(comment.acks);
+    into.acks.sort();
+    into.acks.dedup();
+}
+
+/// One entry a comment, at its first place, after [`gather_comment`] (ledger #5496).
+///
+/// ★ A comment's rows are adjacent unless it has two values of an order key, `created` or
+/// `itemRevision`, which only a write around this ledger's Sink makes: then its rows fall at
+/// two places and it was listed twice. It is listed once, where its first row put it, which
+/// is the place `comment_page` gives it.
+fn merge_scattered(comments: &mut Vec<Comment>) {
+    let mut at: HashMap<String, usize> = HashMap::with_capacity(comments.len());
+    let mut kept: Vec<Comment> = Vec::with_capacity(comments.len());
+    for comment in comments.drain(..) {
+        match at.get(&comment.iri) {
+            Some(&index) => absorb(&mut kept[index], comment),
+            None => {
+                at.insert(comment.iri.clone(), kept.len());
+                kept.push(comment);
+            }
+        }
+    }
+    *comments = kept;
 }
 
 /// The numbers of whichever of `iris` are items in this client's ledger — how a link's
@@ -3814,6 +3838,9 @@ pub async fn load_comments_for(
         };
         let comments = by_item.entry(comment.on_item.clone()).or_default();
         gather_comment(comments, comment);
+    }
+    for comments in by_item.values_mut() {
+        merge_scattered(comments);
     }
     // ★ The page's checkpoints in one read (ledger #5456), not one per item.
     let mut checkpoints = load_checkpoints_for(client, items).await?;
@@ -4116,12 +4143,36 @@ pub async fn find_tombstone(
 /// Either way the order is deterministic, which is what a listing owes its reader.
 /// `load_comments_for` breaks the tie the same way.
 pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<Comment>> {
+    load_comments_among(client, item, None).await
+}
+
+/// [`load_comments`], over only the comments `among` names when it is `Some` — a page's
+/// comments (ledger #5496), whose fields, text and checkpoints included, are read for them
+/// alone.
+async fn load_comments_among(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    among: Option<&[String]>,
+) -> Result<Vec<Comment>> {
+    let values = among
+        .map(|among| {
+            among
+                .iter()
+                .map(|iri| sparql::iri(iri, "comment"))
+                .collect::<Result<Vec<_>>>()
+                .map(|v| v.join(" "))
+        })
+        .transpose()?;
     let query = format!(
         "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
         client.in_graph(&format!(
-            "?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
+            "{among}?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
              OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\
              OPTIONAL {{ ?comment <{rejects}> ?rejects }}\n{note}\n{decision}",
+            among = values
+                .as_ref()
+                .map(|values| format!("VALUES ?comment {{ {values} }}\n"))
+                .unwrap_or_default(),
             note = note_optional("?comment"),
             decision = decision_optional("?comment"),
             provenance = comment_provenance("?comment"),
@@ -4164,8 +4215,267 @@ pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<V
     for comment in found {
         gather_comment(&mut comments, comment);
     }
-    attach_checkpoints(client, item, &mut comments).await?;
+    merge_scattered(&mut comments);
+    attach_checkpoints(client, item, among, &mut comments).await?;
     Ok(comments)
+}
+
+/// One page of an item's comments, newest first (ledger #5496): `comment` with `before=`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentPage {
+    /// Every comment on the item, not only this page's.
+    pub total: u64,
+    /// This page's comments, newest first.
+    pub comments: Vec<Comment>,
+    /// The `before` of the next page: the IRI of this page's oldest comment, when older ones
+    /// remain; `None` at the end.
+    pub next: Option<String>,
+}
+
+/// A page of `item`'s comments: at most `limit` of them, newest first, older than `before`
+/// when it is given, ending before the comment whose `size` would take the page past
+/// `max_bytes` but always holding one.
+///
+/// ★ **The one order, reversed, cut in Rust** (ledger #5496). One read takes the ordered keys
+/// of the item's comments (`commit_order`, the item's own `ORDER BY`), projecting no text. Rust
+/// reduces them to one entry a comment exactly as the item's own read does: a row whose
+/// `created` cannot be read is no comment, and a comment's place is its first row. So a
+/// comment with two bodies, two stamps or two revisions is one entry, a comment the item's
+/// read leaves out is left out here and never counted, and `total` is that list's length,
+/// from the same read. `before` is a position in that list, so a comment written while
+/// somebody pages is newer than every cursor: none repeats and none is skipped, and there is
+/// no second statement of the order to disagree with the first.
+///
+/// ★ **The page is chosen before any text is read.** Only the chosen comments' fields and
+/// checkpoints are read (`load_comments_among`), so an item whose comments hold megabytes
+/// answers a page in the time its keys take to sort. Their lengths come first, and they are
+/// loaded newest first, a little at a time, only as many as can fill the page, so the load
+/// stays under the store's answer bound however large the comments are. A comment over that
+/// bound alone, or keys over it (about 54,000 comments at 16 MiB), are refused by name.
+///
+/// `size` is a comment's cost against `max_bytes`; the JSON face passes the bytes it writes
+/// for the comment, so the answer is bounded. `next` is the last comment chosen, or the last
+/// one kept when the byte limit ended the page earlier.
+///
+/// `before` naming no comment of `item` (another item's, or none) is refused; an item no
+/// longer there (deleted between two reads) is not found, never an empty page.
+pub async fn comment_page(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    before: Option<&str>,
+    limit: usize,
+    max_bytes: u64,
+    size: impl Fn(&Comment) -> u64,
+) -> Result<CommentPage> {
+    let subject = sparql::iri(item, "item")?;
+    let rows = client
+        .select(&format!(
+            "SELECT ?comment ?created ?itemRevision WHERE {{ {} }} ORDER BY {}",
+            client.in_graph(&format!(
+                "?comment <{}> {subject} ; <{}> ?created .\n\
+                 FILTER EXISTS {{ ?comment <{}> ?body }}\n\
+                 OPTIONAL {{ ?comment <{}> ?itemRevision }}",
+                v::ON_ITEM,
+                v::ext::CREATED,
+                v::BODY,
+                v::ITEM_REVISION
+            )),
+            commit_order("?comment"),
+        ))
+        .await
+        .map_err(|error| {
+            if !answer_too_large(&error) {
+                return error;
+            }
+            Error::InvalidArgument {
+                name: "item".to_string(),
+                detail: format!(
+                    "`{item}` has too many comments to page here: the list of its comments \
+                     alone is larger than this store answers (about 54,000 comments under \
+                     the store's default bound of 16 MiB). Nothing was read"
+                ),
+            }
+        })?;
+    // One entry a comment, at its first readable row: the item's own read, reduced.
+    let mut seen = BTreeSet::new();
+    let mut order: Vec<String> = Vec::new();
+    for row in &rows {
+        let (Some(comment), Some(created)) = (row.get("comment"), row.get("created")) else {
+            continue;
+        };
+        if millis(&created.value).is_some() && seen.insert(comment.value.as_str()) {
+            order.push(comment.value.clone());
+        }
+    }
+    let total = order.len() as u64;
+    let older = match before {
+        None => &order[..],
+        Some(before) => match order.iter().position(|c| c == before) {
+            Some(at) => &order[..at],
+            None => {
+                if !item_is_here(client, &subject).await? {
+                    return Err(gone(item));
+                }
+                return Err(Error::InvalidArgument {
+                    name: "before".to_string(),
+                    detail: format!(
+                        "`{before}` is not a comment on `{item}`: `before` takes the IRI of \
+                         one of this item's comments, the `next` of the page before"
+                    ),
+                });
+            }
+        },
+    };
+    let chosen: Vec<String> = older.iter().rev().take(limit).cloned().collect();
+    let more = older.len() > limit;
+    // ★ The lengths first, then only what can fill the page (ledger #5496). A page's
+    // comments in one SELECT passed the store's answer bound (16 MiB by default) with twenty
+    // comments of 900 KB, though the page holds one. A body's length in characters is a lower
+    // bound on what any face writes for the comment, so a comment the lengths put past
+    // `max_bytes` is never loaded: the page ends before it, the cut it always had.
+    let lengths = body_lengths(client, &chosen).await?;
+    let mut comments: Vec<Comment> = Vec::new();
+    let mut bytes = 0u64;
+    let mut next = more.then(|| chosen.last().cloned()).flatten();
+    let mut at = 0;
+    let mut one_at_a_time = false;
+    // A chosen comment that is no longer there: deleted alone, or with its item.
+    let mut missing = chosen.is_empty();
+    'page: while at < chosen.len() {
+        let mut batch: Vec<String> = Vec::new();
+        let mut least = 0u64;
+        for iri in &chosen[at..] {
+            let length = lengths.get(iri).copied().unwrap_or(0);
+            let first = comments.is_empty() && batch.is_empty();
+            if !first && bytes.saturating_add(least).saturating_add(length) > max_bytes {
+                break;
+            }
+            if !batch.is_empty() && (one_at_a_time || least.saturating_add(length) > LOAD_CHARS) {
+                break;
+            }
+            least = least.saturating_add(length);
+            batch.push(iri.clone());
+        }
+        if batch.is_empty() {
+            // The lengths alone rule the next comment out.
+            next = comments.last().map(|c| c.iri.clone());
+            break;
+        }
+        let loaded = match load_comments_among(client, item, Some(&batch)).await {
+            Ok(loaded) => loaded,
+            Err(error) if answer_too_large(&error) && batch.len() > 1 => {
+                one_at_a_time = true;
+                continue;
+            }
+            Err(error) if answer_too_large(&error) => {
+                return Err(Error::InvalidArgument {
+                    name: "item".to_string(),
+                    detail: format!(
+                        "the comment `{}` on `{item}` is too large to read here: it alone is \
+                         larger than this store answers. Nothing was read",
+                        batch[0]
+                    ),
+                })
+            }
+            Err(error) => return Err(error),
+        };
+        at += batch.len();
+        let mut by_iri: BTreeMap<String, Comment> = BTreeMap::new();
+        for comment in loaded {
+            by_iri.entry(comment.iri.clone()).or_insert(comment);
+        }
+        for iri in &batch {
+            // A comment deleted between the two reads is simply not on the page.
+            let Some(comment) = by_iri.remove(iri) else {
+                missing = true;
+                continue;
+            };
+            let cost = size(&comment);
+            if !comments.is_empty() && bytes.saturating_add(cost) > max_bytes {
+                next = comments.last().map(|c| c.iri.clone());
+                break 'page;
+            }
+            bytes = bytes.saturating_add(cost);
+            comments.push(comment);
+        }
+    }
+    // ★ Whenever one is gone, not only when all are: an item deleted between two loads of one
+    // page is not found, never a page that stops early.
+    if missing && !item_is_here(client, &subject).await? {
+        return Err(gone(item));
+    }
+    Ok(CommentPage {
+        total,
+        comments,
+        next,
+    })
+}
+
+/// The most characters of comment text one load of a page asks for, past its first comment
+/// (ledger #5496): far under the store's 16 MiB answer even when every character takes four
+/// bytes and the answer escapes some of them.
+const LOAD_CHARS: u64 = 2 * 1024 * 1024;
+
+/// Whether `error` is the store's refusal of an answer over its bound (`too_large`, which
+/// names `query`, an argument a page's caller never sent).
+fn answer_too_large(error: &Error) -> bool {
+    matches!(error, Error::InvalidArgument { name, .. } if name == "query")
+}
+
+/// The length in characters of each of `comments`' text, read without the text (ledger
+/// #5496). A comment with two bodies counts its shorter one: a lower bound either way.
+async fn body_lengths(
+    client: &StoreClient<'_, '_>,
+    comments: &[String],
+) -> Result<BTreeMap<String, u64>> {
+    if comments.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let values = comments
+        .iter()
+        .map(|iri| sparql::iri(iri, "comment"))
+        .collect::<Result<Vec<_>>>()?
+        .join(" ");
+    let rows = client
+        .select(&format!(
+            "SELECT ?comment (MIN(STRLEN(?body)) AS ?length) WHERE {{ {} }} GROUP BY ?comment",
+            client.in_graph(&format!(
+                "VALUES ?comment {{ {values} }}\n?comment <{}> ?body .",
+                v::BODY
+            )),
+        ))
+        .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            Some((
+                row.get("comment")?.value.clone(),
+                row.get("length")?.value.parse().ok()?,
+            ))
+        })
+        .collect())
+}
+
+/// Whether `subject` (an item, as a SPARQL term) is a live item of this client's ledger.
+async fn item_is_here(client: &StoreClient<'_, '_>, subject: &str) -> Result<bool> {
+    client
+        .ask(&format!(
+            "ASK {{ {} }}",
+            client.in_graph(&format!(
+                "{subject} <{}> <{}> .",
+                v::ext::TYPE,
+                v::ITEM_CLASS
+            ))
+        ))
+        .await
+}
+
+/// An item that was there when a page began and is not now.
+fn gone(item: &str) -> Error {
+    Error::NotFound(format!(
+        "no ledger item `{item}`: it was deleted while its comments were read. Nothing \
+         was read"
+    ))
 }
 
 /// The OPTIONALs that read a comment's committer, its author's source and a claimed
@@ -5042,11 +5352,49 @@ pub async fn load_checkpoints_for(
     client: &StoreClient<'_, '_>,
     items: &[String],
 ) -> Result<BTreeMap<String, Checkpoint>> {
+    load_checkpoints_scoped(client, items, None).await
+}
+
+/// The checkpoints among `comments` on `item` alone, by comment IRI (ledger #5496): a page's,
+/// never the item's every checkpoint. Each is marked superseded when any checkpoint on the
+/// item, on the page or not, supersedes it, as [`load_checkpoints`] marks it.
+async fn load_checkpoints_among(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    comments: &[String],
+) -> Result<BTreeMap<String, Checkpoint>> {
+    if comments.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    load_checkpoints_scoped(client, &[item.to_string()], Some(comments)).await
+}
+
+/// [`load_checkpoints_for`], over only the comments `among` names when it is `Some`.
+async fn load_checkpoints_scoped(
+    client: &StoreClient<'_, '_>,
+    items: &[String],
+    among: Option<&[String]>,
+) -> Result<BTreeMap<String, Checkpoint>> {
     let mut found: BTreeMap<String, Checkpoint> = BTreeMap::new();
     if items.is_empty() {
         return Ok(found);
     }
     let lists = values_lists(items)?;
+    // A page's comments, as a `VALUES` over the checkpoint (or the finding's checkpoint).
+    let scope = |var: &str| -> Result<String> {
+        Ok(match among {
+            None => String::new(),
+            Some(comments) => format!(
+                "VALUES {var} {{ {} }}\n",
+                comments
+                    .iter()
+                    .map(|c| sparql::iri(c, "comment"))
+                    .collect::<Result<Vec<_>>>()?
+                    .join(" ")
+            ),
+        })
+    };
+    let (cp_scope, of_scope) = (scope("?cp")?, scope("?of")?);
     let mut rows = Vec::new();
     for values in &lists {
         rows.extend(
@@ -5054,7 +5402,7 @@ pub async fn load_checkpoints_for(
                 .select(&format!(
                     "SELECT ?cp ?p ?o WHERE {{ {} }}",
                     client.in_graph(&format!(
-                        "VALUES ?item {{ {values} }}\n?cp <{}> <{}> ; <{}> ?item ; ?p ?o .",
+                        "{cp_scope}VALUES ?item {{ {values} }}\n?cp <{}> <{}> ; <{}> ?item ; ?p ?o .",
                         v::ext::TYPE,
                         v::CHECKPOINT_CLASS,
                         v::ON_ITEM
@@ -5097,7 +5445,7 @@ pub async fn load_checkpoints_for(
                 .select(&format!(
                     "SELECT ?f ?of ?order ?text ?verified ?evidence WHERE {{ {} }}",
                     client.in_graph(&format!(
-                        "VALUES ?item {{ {values} }}\n\
+                        "{of_scope}VALUES ?item {{ {values} }}\n\
                          ?f <{}> <{}> ; <{}> ?item ; <{}> ?of ; <{}> ?order ; <{}> ?text ; \
                          <{}> ?verified . OPTIONAL {{ ?f <{}> ?evidence }}",
                         v::ext::TYPE,
@@ -5133,10 +5481,45 @@ pub async fn load_checkpoints_for(
             });
         }
     }
-    let superseded: Vec<(String, u64)> = found
-        .values()
-        .filter_map(|cp| cp.supersedes.clone().map(|earlier| (earlier, cp.epoch)))
-        .collect();
+    let superseded: Vec<(String, u64)> = match among {
+        None => found
+            .values()
+            .filter_map(|cp| cp.supersedes.clone().map(|earlier| (earlier, cp.epoch)))
+            .collect(),
+        // The checkpoints that supersede these, on the page or not: a third narrow read, in
+        // the later checkpoint's IRI order, so the mark is the one the whole read makes.
+        Some(_) => {
+            let mut later = Vec::new();
+            for values in &lists {
+                later.extend(
+                    client
+                        .select(&format!(
+                            "SELECT ?later ?earlier ?epoch WHERE {{ {} }} ORDER BY ?later",
+                            client.in_graph(&format!(
+                                "{}VALUES ?item {{ {values} }}\n\
+                                 ?later <{}> <{}> ; <{}> ?item ; <{}> ?earlier ; <{}> ?epoch .",
+                                scope("?earlier")?,
+                                v::ext::TYPE,
+                                v::CHECKPOINT_CLASS,
+                                v::ON_ITEM,
+                                v::SUPERSEDES,
+                                v::CHECKPOINT_EPOCH,
+                            ))
+                        ))
+                        .await?,
+                );
+            }
+            later
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.get("earlier")?.value.clone(),
+                        row.get("epoch")?.value.parse().unwrap_or(0),
+                    ))
+                })
+                .collect()
+        }
+    };
     for (earlier, at) in superseded {
         if let Some(cp) = found.get_mut(&earlier) {
             cp.superseded_at = Some(at);
@@ -5159,12 +5542,19 @@ pub async fn load_checkpoints_for(
 }
 
 /// Put each checkpoint on its comment, for the item's faces.
+///
+/// `among` names a page's comments (ledger #5496): only their checkpoints are read. Without
+/// it, every checkpoint on the item, as the item's own read has always done.
 async fn attach_checkpoints(
     client: &StoreClient<'_, '_>,
     item: &str,
+    among: Option<&[String]>,
     comments: &mut [Comment],
 ) -> Result<()> {
-    let mut found = load_checkpoints(client, item).await?;
+    let mut found = match among {
+        None => load_checkpoints(client, item).await?,
+        Some(among) => load_checkpoints_among(client, item, among).await?,
+    };
     for comment in comments {
         comment.checkpoint = found.remove(&comment.iri);
     }
