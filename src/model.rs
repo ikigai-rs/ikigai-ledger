@@ -5,6 +5,7 @@
 //! deferred, has these labels, has none of those) is a *filter*, and keeping it there is
 //! why a ranking policy can be a dozen lines instead of a rules engine.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ikigai_core::{Error, Result};
@@ -4309,8 +4310,6 @@ fn item_digest(rows: &[&Row]) -> Option<String> {
     Some(format!("sha256:{:x}", hash.finalize()))
 }
 
-/// One subject's rows → an [`Item`], or `None` when the reader cannot list it: no readable
-/// number, or no readable timestamp at all — exactly what [`defects`] reports.
 /// One row standing for all of an item's rows: for each variable, the value a subject
 /// holding several reads by (ledger #5112), chosen in Rust so that no query's row order
 /// decides it.
@@ -4322,16 +4321,20 @@ fn item_digest(rows: &[&Row]) -> Option<String> {
 ///
 /// An item holding one value of each, which every current writer leaves, reads as before.
 /// The doctor's `priority-duplicate` lists the items this rule has to decide for priority.
-pub(crate) fn chosen_row(rows: &[&Row]) -> Row {
-    let mut chosen = Row::new();
-    for row in rows {
+pub(crate) fn chosen_row<'a>(rows: &[&'a Row]) -> Cow<'a, Row> {
+    // An item with one value of each field is read from its row as it is, with nothing copied.
+    let Some((first, rest)) = rows.split_first() else {
+        return Cow::Owned(Row::new());
+    };
+    let mut chosen = Cow::Borrowed(*first);
+    for row in rest {
         for (var, value) in row.iter() {
             let replace = match chosen.get(var) {
                 None => true,
                 Some(held) => prefer(var, value, held),
             };
             if replace {
-                chosen.insert(var.clone(), value.clone());
+                chosen.to_mut().insert(var.clone(), value.clone());
             }
         }
     }
@@ -4368,11 +4371,13 @@ fn prefer(var: &str, value: &sparql::Binding, held: &sparql::Binding) -> bool {
     }
 }
 
+/// One subject's rows → an [`Item`], or `None` when the reader cannot list it: no readable
+/// number, or no readable timestamp at all — exactly what [`defects`] reports.
 fn item_from_rows(rows: &[&Row]) -> Option<Item> {
     rows.iter()
         .find(|row| row.get("number").and_then(|n| n.as_i64()).is_some())?;
     let chosen = chosen_row(rows);
-    let row = &chosen;
+    let row = chosen.as_ref();
     // Every distinct value of one timestamp across the rows, read or not.
     let read =
         |var: &str, predicate: &'static str, unread: &mut Vec<(&'static str, sparql::Binding)>| {
