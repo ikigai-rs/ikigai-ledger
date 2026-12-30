@@ -1590,7 +1590,7 @@ source urn:iki:ledger:comment item=12 before=urn:iki:ledger:default:comment:01mâ
 | `item` | the item, in every spelling the comment Sink takes (required) |
 | `limit` | at most this many comments, 1 to 250 (default 50) |
 | `before` | a comment's IRI, the `next` of the page before: only comments older than it |
-| `max-bytes` | at most this many bytes of comments (default 1048576), each counted as the face writes it; the page ends before the comment that would pass it, and always holds at least one |
+| `max-bytes` | at most this many bytes of comments, 1 to 16777216 (default 1048576), each counted as the face writes it; the page ends before the comment that would pass it, and always holds at least one |
 
 The JSON face (`schema` 1) is `ledger`, `item` (its IRI), `total` (every comment on the item),
 `comments` (each exactly as the item's own JSON writes it) and `next` (the `before` of the next
@@ -1631,8 +1631,8 @@ Turtle face is the page's comments.
   page's size, not a limit on the answer.
 - `before` naming a comment of another item, or none, is refused (InvalidArgument `before`), as
   are an empty `before=`, a `limit` outside 1 to 250 and a `max-bytes` that is not a whole
-  number from 1. Every refusal says, in its own sentence, that nothing was read. An item deleted while its page is
-  read is not found, never an empty page.
+  number from 1 to 16777216 (16 MiB, the store's own default bound on one answer). Every refusal says, in its own sentence, that nothing was read. An item
+  deleted while its page is read is not found, never an empty page or one that stops early.
 - `decision` and `note`, which share `comment`'s code, answer no Source.
 - A page is cached on its ledger's graph, like the listings, and recomputed after any write to
   that ledger, a new comment included.

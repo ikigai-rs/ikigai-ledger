@@ -5960,7 +5960,8 @@ impl CommentEndpoint {
                         ArgSpec::new("max-bytes")
                             .summary(
                                 "At most this many bytes of comments on the page (default \
-                                 1048576), each comment counted as the JSON writes it, all its \
+                                 1048576, at most 16777216), each comment counted as the JSON \
+                                 writes it, all its \
                                  fields included: the page ends before the comment that would \
                                  pass it, and always holds at least one comment, whole.",
                             )
@@ -6121,6 +6122,9 @@ const COMMENT_PAGE_DEFAULT: usize = 50;
 /// the JSON writes it, all its fields included, so the JSON answer is at most this and a
 /// small envelope unless one comment alone is larger.
 const COMMENT_PAGE_BYTES: u64 = 1_048_576;
+/// The most `max-bytes` takes: the store's own default answer bound (16 MiB). A page joins
+/// several store reads, so without a bound of its own it could pass the one each read has.
+const COMMENT_PAGE_MOST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// `comment`'s Source (ledger #5496): one page of an item's comments, newest first.
 ///
@@ -6171,21 +6175,21 @@ async fn comment_page_answer(
             name: "limit".to_string(),
             detail: format!(
                 "`{text}` is not a number of comments for a page: a page holds 1 to \
-                 {COMMENT_PAGE_MOST} comments (default {COMMENT_PAGE_DEFAULT}), and nothing \
-                 was read"
+                 {COMMENT_PAGE_MOST} comments (default {COMMENT_PAGE_DEFAULT})"
             ),
         });
     }
     let max_bytes = match inv.optional_str("max-bytes")? {
         None => COMMENT_PAGE_BYTES,
         Some(text) => match text.trim().parse::<u64>() {
-            Ok(n) if n > 0 => n,
+            Ok(n) if (1..=COMMENT_PAGE_MOST_BYTES).contains(&n) => n,
             _ => {
                 return Err(Error::InvalidArgument {
                     name: "max-bytes".to_string(),
                     detail: format!(
-                        "`{text}` is not a number of bytes: max-bytes takes a whole number from \
-                         1 (default {COMMENT_PAGE_BYTES}), and nothing was read"
+                        "`{text}` is not a number of bytes for a page: max-bytes takes a whole \
+                         number from 1 to {COMMENT_PAGE_MOST_BYTES} (default \
+                         {COMMENT_PAGE_BYTES})"
                     ),
                 })
             }
@@ -6197,8 +6201,7 @@ async fn comment_page_answer(
             return Err(Error::InvalidArgument {
                 name: "before".to_string(),
                 detail: "`before` is empty: it takes the IRI of one of the item's comments, \
-                         the `next` of the page before; leave it out for the newest page, and \
-                         nothing was read"
+                         the `next` of the page before; leave it out for the newest page"
                     .to_string(),
             })
         }

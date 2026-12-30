@@ -249,7 +249,7 @@ fn a_before_of_another_item_or_of_nothing_is_refused() {
             "limit={limit}: {error}"
         );
     }
-    for bytes in ["0", "-1", "lots"] {
+    for bytes in ["0", "-1", "lots", "16777217"] {
         let error = try_verb(
             &kernel,
             Verb::Source,
@@ -972,6 +972,7 @@ fn every_refusal_says_nothing_was_read() {
         ("limit", ""),
         ("max-bytes", "lots"),
         ("max-bytes", "0"),
+        ("max-bytes", "16777217"),
         ("before", ""),
         ("before", "  "),
         ("before", "urn:iki:ledger:comment:nothing"),
@@ -982,7 +983,7 @@ fn every_refusal_says_nothing_was_read() {
             Error::InvalidArgument { name: said, detail } => {
                 assert_eq!(said, name, "{name}={value:?}: {error}");
                 assert!(
-                    detail.to_lowercase().contains("nothing was read"),
+                    detail.ends_with(". Nothing was read"),
                     "{name}={value:?}: {detail}"
                 );
             }
@@ -1057,7 +1058,11 @@ impl ikigai_core::Endpoint for ReadGate {
 fn an_item_deleted_while_its_page_is_read_is_not_found() {
     use ikigai_core::{Fallback, Space};
     use ikigai_store::DurableStore;
-    for marker in ["?comment ?created ?itemRevision", "VALUES ?comment"] {
+    for marker in [
+        "?comment ?created ?itemRevision",
+        "VALUES ?comment",
+        "?authorSource ?committer",
+    ] {
         let cell = Arc::new(std::sync::OnceLock::new());
         let armed = Arc::new(Mutex::new(None));
         let store =

@@ -4320,8 +4320,7 @@ pub async fn comment_page(
                     name: "before".to_string(),
                     detail: format!(
                         "`{before}` is not a comment on `{item}`: `before` takes the IRI of \
-                         one of this item's comments, the `next` of the page before, and \
-                         nothing was read"
+                         one of this item's comments, the `next` of the page before"
                     ),
                 });
             }
@@ -4340,6 +4339,8 @@ pub async fn comment_page(
     let mut next = more.then(|| chosen.last().cloned()).flatten();
     let mut at = 0;
     let mut one_at_a_time = false;
+    // A chosen comment that is no longer there: deleted alone, or with its item.
+    let mut missing = chosen.is_empty();
     'page: while at < chosen.len() {
         let mut batch: Vec<String> = Vec::new();
         let mut least = 0u64;
@@ -4386,6 +4387,7 @@ pub async fn comment_page(
         for iri in &batch {
             // A comment deleted between the two reads is simply not on the page.
             let Some(comment) = by_iri.remove(iri) else {
+                missing = true;
                 continue;
             };
             let cost = size(&comment);
@@ -4397,7 +4399,9 @@ pub async fn comment_page(
             comments.push(comment);
         }
     }
-    if comments.is_empty() && !item_is_here(client, &subject).await? {
+    // ★ Whenever one is gone, not only when all are: an item deleted between two loads of one
+    // page is not found, never a page that stops early.
+    if missing && !item_is_here(client, &subject).await? {
         return Err(gone(item));
     }
     Ok(CommentPage {
@@ -4469,7 +4473,7 @@ async fn item_is_here(client: &StoreClient<'_, '_>, subject: &str) -> Result<boo
 /// An item that was there when a page began and is not now.
 fn gone(item: &str) -> Error {
     Error::NotFound(format!(
-        "no ledger item `{item}`: it was deleted while its comments were read, and nothing \
+        "no ledger item `{item}`: it was deleted while its comments were read. Nothing \
          was read"
     ))
 }

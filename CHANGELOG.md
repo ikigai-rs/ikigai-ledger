@@ -5,7 +5,7 @@
 ### Added
 
 - A page of one item's comments (ledger #5496): `comment` answers Source with `item`, `limit`
-  (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (default 1048576, each
+  (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (1 to 16777216, default 1048576, each
   comment counted as the face writes it, so it bounds the JSON answer), newest first, in
   exactly the reverse of the item's own order. JSON (`schema` 1) carries `ledger`,
   `item`, `total`, `comments` (as the item's JSON writes them) and `next`; plain and Turtle

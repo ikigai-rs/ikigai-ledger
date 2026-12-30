@@ -115,15 +115,15 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   all)`), then each comment as the item's detail renders it (`comment by … at …:`), then a last
   line that says in words whether there is more and how to read it (`older comments remain:
   read the next page with before=<iri>`, or `no older comments`). Refusals name the argument
-  and what it takes, and every one says nothing was read (`` `ten` is not a number of comments
-  for a page: a page holds 1 to 250 comments (default 50), and nothing was read ``; `` `<iri>`
+  and what it takes, and every one ends with a sentence of its own, "Nothing was read" (`` `ten`
+  is not a number of comments for a page: a page holds 1 to 250 comments (default 50). Nothing
+  was read ``; `` `<iri>`
   is not a comment on `<item>`: `before` takes the IRI of one of this item's comments, the
-  `next` of the page before, and nothing was read ``; an empty `before=` is refused in the same
+  `next` of the page before. Nothing was read ``; an empty `before=` is refused in the same
   way, never read as the first page). An item deleted while its page is read is not found
-  (`` no ledger item `<iri>`: it was deleted while its comments were read, and nothing was read
-  ``), never an empty page. A refusal whose own words do not say it, such as `as=text/html`'s
-  list of faces, gets "Nothing was read" as a sentence of its own, so it never reads as the
-  last entry of the list. Past what the store answers, the refusal is about the item
+  (`` no ledger item `<iri>`: it was deleted while its comments were read. Nothing was read ``),
+  never an empty page or one that stops early. After `as=text/html`'s list of faces the
+  sentence stands alone too, so it never reads as the last entry of the list. Past what the store answers, the refusal is about the item
   (`` `<item>` has too many comments to page here: … Nothing was read ``) or the comment
   (`` the comment `<iri>` on `<item>` is too large to read here: … Nothing was read ``), never
   the store's sentence about `query`, an argument the reader never sent. `comments=` on
