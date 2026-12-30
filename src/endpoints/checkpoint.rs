@@ -69,9 +69,17 @@ static SECRETS: LazyLock<Vec<(regex::Regex, &'static str)>> = LazyLock::new(|| {
             r"github_pat_[A-Za-z0-9_]{16,}",
             "a GitHub token (github_pat_…)",
         ),
-        (r"\bsk-[A-Za-z0-9_-]{16,}", "an API key (sk-…)"),
+        // ★ After any non-alphanumeric, an underscore too (`KEY_sk-…`); a digit is required
+        // in the match (see [`secret_in`]), so a package name like `sk-learn-…` passes.
+        (
+            r"(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{16,}",
+            "an API key (sk-…)",
+        ),
         (r"\bxox[bpas]-[A-Za-z0-9-]{8,}", "a Slack token (xox…-)"),
-        (r"\bAKIA[0-9A-Z]{16}\b", "an AWS access key (AKIA…)"),
+        (
+            r"(?:^|[^A-Za-z0-9])AKIA[0-9A-Z]{16}(?:$|[^A-Za-z0-9])",
+            "an AWS access key (AKIA…)",
+        ),
         (
             r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}",
             "a JSON Web Token (eyJ….….…)",
@@ -186,6 +194,19 @@ impl Input {
         let mut findings = Vec::new();
         let mut model = model::Checkpoint::default();
         let mut status = String::new();
+        // ★ The secret patterns over every key first (ledger #5456, second round): a key is
+        // repeated in the unknown-key refusal below, and a secret must never be.
+        let whole = Value::Object(object.clone());
+        let mut keys = Vec::new();
+        collect_keys(&whole, &mut keys);
+        for key in keys {
+            if let Some(kind) = secret_in(key) {
+                return Err(refuse(format!(
+                    "a key looks like it holds {kind}, so nothing was written: remove the \
+                     secret and send the checkpoint again"
+                )));
+            }
+        }
         for (key, value) in &object {
             let Some((_, predicate)) = KEYS.iter().find(|(k, _)| k == key) else {
                 let accepted: Vec<&str> = KEYS.iter().map(|(k, _)| *k).collect();
@@ -350,7 +371,7 @@ impl Input {
             let mut values = Vec::new();
             collect_strings(value, &mut values);
             for s in values {
-                if let Some((_, kind)) = SECRETS.iter().find(|(re, _)| re.is_match(s)) {
+                if let Some(kind) = secret_in(s) {
                     return Err(refuse(format!(
                         "{key} looks like it holds {kind}, so nothing was written: remove the \
                          secret and send the checkpoint again"
@@ -438,6 +459,30 @@ impl Input {
             }
         }
         Ok(out)
+    }
+}
+
+/// The kind of the first well-known secret in `s`, if any. An `sk-…` match counts only with a
+/// digit in it.
+fn secret_in(s: &str) -> Option<&'static str> {
+    SECRETS.iter().find_map(|(re, kind)| {
+        re.find_iter(s)
+            .any(|m| !kind.contains("sk-") || m.as_str().bytes().any(|b| b.is_ascii_digit()))
+            .then_some(*kind)
+    })
+}
+
+/// Every object key in `value`, nested ones too.
+fn collect_keys<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+    match value {
+        Value::Array(values) => values.iter().for_each(|v| collect_keys(v, out)),
+        Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k);
+                collect_keys(v, out);
+            }
+        }
+        _ => {}
     }
 }
 

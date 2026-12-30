@@ -715,3 +715,107 @@ fn racing_checkpoints_never_share_a_supersedes_nor_pass_the_limit() {
         "two supersede the same one: {rows:?}"
     );
 }
+
+fn scoped(verbs: &[&str]) -> Capability {
+    let mut scopes: Vec<String> = verbs
+        .iter()
+        .map(|verb| format!("urn:cap:ledger:{verb}:{LEDGER}"))
+        .collect();
+    scopes.push(graph_read(LEDGER));
+    scopes.push(graph_write(LEDGER));
+    Capability::scoped(scopes)
+}
+
+/// Only the claim's principal checkpoints (ledger #5456, second round): another principal
+/// with the same grant, at the right epoch, is refused and writes nothing.
+#[test]
+fn only_the_claims_principal_writes_a_checkpoint() {
+    let (kernel, _clock) = hand_kernel();
+    sink(&kernel, &at("append"), &[("content", "An item")]);
+    let a = scoped(&["read", "claim", "comment"])
+        .with_principal("urn:example:worker-a")
+        .unwrap();
+    let b = scoped(&["read", "claim", "comment"])
+        .with_principal("urn:example:worker-b")
+        .unwrap();
+    try_as(
+        &kernel,
+        &a,
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "1"), ("content", "worker-1"), ("lease", "30m")],
+    )
+    .expect("worker A claims");
+    let before = comments(&kernel);
+    let said = write_with(&kernel, &b, "1", &first(), &[]);
+    assert!(
+        said.is_err(),
+        "another principal wrote a checkpoint: {said:?}"
+    );
+    assert_eq!(comments(&kernel), before, "and nothing was written");
+    write_with(&kernel, &a, "1", &first(), &[]).expect("the principal writes one");
+    assert_eq!(comments(&kernel), before + 1);
+}
+
+/// Every secret pattern refuses, in a value or in a key, and never repeats the secret
+/// (ledger #5456, second round). A package name like `sk-learn-…` is not an API key.
+#[test]
+fn every_secret_pattern_refuses_and_never_repeats_the_secret() {
+    let (kernel, _clock) = held_at_epoch_3();
+    let secrets = [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "ghp_abcdefghij0123456789",
+        "github_pat_abcdefghij0123456789",
+        "sk-abcdefghij0123456789",
+        "KEY_sk-abcdefghij0123456789",
+        "xoxb-1234567890-abc",
+        "AKIAABCDEFGHIJ012345",
+        "KEY_AKIAABCDEFGHIJ012345",
+        "eyJhbGciOi.eyJzdWIiOi.c2lnbmF0dXJl",
+    ];
+    let before = comments(&kernel);
+    for secret in secrets {
+        let mut body = first();
+        body["next"] = json!(format!("Use {secret} to push."));
+        let said = refused(write(&kernel, "3", &body));
+        assert!(said.contains("so nothing was written"), "{secret}: {said}");
+        assert!(!said.contains(secret), "{secret} repeated: {said}");
+        // The same secret as a key, at the top and inside a finding.
+        let mut body = first();
+        body[secret] = json!(1);
+        let said = refused(write(&kernel, "3", &body));
+        assert!(
+            said.starts_with("a key looks like it holds"),
+            "{secret}: {said}"
+        );
+        assert!(!said.contains(secret), "{secret} repeated: {said}");
+        let mut body = first();
+        body["findings"][0][secret] = json!(1);
+        let said = refused(write(&kernel, "3", &body));
+        assert!(!said.contains(secret), "{secret} repeated: {said}");
+    }
+    assert_eq!(
+        comments(&kernel),
+        before,
+        "no refused checkpoint wrote anything"
+    );
+    let mut body = first();
+    body["next"] = json!("Pin sk-learn-contrib-hdbscan-wheels in the lock file.");
+    write(&kernel, "3", &body).expect("a package name is not an API key");
+}
+
+/// The 8 KiB bound runs before the parse (ledger #5456, second round): 9 KiB that is not
+/// even JSON is refused for its size, not its syntax.
+#[test]
+fn the_size_bound_runs_before_the_parse() {
+    let (kernel, _clock) = held_at_epoch_3();
+    let content = "x".repeat(9 * 1024);
+    let said = refused(try_as(
+        &kernel,
+        &Capability::root(),
+        Verb::Sink,
+        &at("checkpoint"),
+        &[("item", "1"), ("epoch", "3"), ("content", content.as_str())],
+    ));
+    assert!(said.starts_with("the checkpoint is 9,216 bytes"), "{said}");
+}
