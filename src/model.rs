@@ -4574,254 +4574,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn item() -> Item {
-        Item {
-            iri: "urn:iki:ledger:item:01k5x".to_string(),
-            kind: None,
-            number: 12,
-            title: "Fix the thing".to_string(),
-            digest: None,
-            body: "It is broken.".to_string(),
-            open: true,
-            closed_reason: None,
-            priority: Some(1),
-            deferred: false,
-            author: Some("brian".to_string()),
-            revision: Some("f41a333".to_string()),
-            raised: None,
-            key: None,
-            claimed_by: None,
-            purpose: None,
-            claim_kind: None,
-            lease: None,
-            lease_expires: None,
-            claim_principal: None,
-            claim_epoch: None,
-            awaiting: None,
-            author_source: None,
-            committer: None,
-            committed_at: None,
-            created_claimed: false,
-            modified_claimed: false,
-            closed_at: None,
-            closed_at_claimed: false,
-            created: 1_757_700_000_000,
-            modified: 1_757_700_000_000,
-            labels: vec!["module".to_string()],
-            about: vec!["urn:repo:file:ikigai-cli/src/main.rs".to_string()],
-            blocks: Vec::new(),
-            parents: Vec::new(),
-            children: Vec::new(),
-            related: Vec::new(),
-            caused_by: Vec::new(),
-            mirrored: Vec::new(),
-            defects: Vec::new(),
-            states: Vec::new(),
-            state_values: Vec::new(),
-            unread: Vec::new(),
-            read: (true, true),
-        }
-    }
-
-    #[test]
-    fn the_line_is_one_line_and_carries_the_number_status_and_priority() {
-        let line = item().line();
-        assert!(!line.contains('\n'));
-        assert!(line.contains("#12"), "{line}");
-        assert!(line.contains("open"), "{line}");
-        assert!(line.contains("priority 1"), "{line}");
-        assert!(line.contains("[module]"), "{line}");
-    }
-
-    /// ★ The canonicalization trap: what the store hands back is not the lexical form
-    /// this module wrote.
-    #[test]
-    fn a_canonicalized_timestamp_still_parses() {
-        assert_eq!(millis("2026-09-13T00:00:00Z"), Some(1_789_257_600_000));
-        assert_eq!(millis("2026-09-13T00:00:00.000Z"), Some(1_789_257_600_000));
-        assert_eq!(millis("2026-09-13T00:00:00.5Z"), Some(1_789_257_600_500));
-        assert_eq!(millis("2026-09-13T01:00:00+01:00"), Some(1_789_257_600_000));
-        assert_eq!(millis("not a time"), None);
-    }
-
-    #[test]
-    fn a_timestamp_round_trips_through_the_lexical_form_the_store_holds() {
-        let ms = 1_757_700_123_456 % 100_000_000_000;
-        assert_eq!(millis(&sparql::iso8601(ms)), Some(ms));
-    }
-
-    #[test]
-    fn the_turtle_face_has_no_blank_nodes_and_names_the_about_target() {
-        let mut graph = Graph::new();
-        item().triples(&mut graph);
-        let turtle = String::from_utf8(turtle(&graph).unwrap()).unwrap();
-        assert!(!turtle.contains("_:"), "{turtle}");
-        assert!(
-            turtle.contains("urn:repo:file:ikigai-cli/src/main.rs"),
-            "{turtle}"
-        );
-        assert!(turtle.contains("ledger:number"), "{turtle}");
-    }
-
-    /// ★ The escaping path, end to end: a title that would break a hand-written
-    /// serializer comes back as one literal.
-    #[test]
-    fn a_hostile_title_survives_serialization() {
-        let mut hostile = item();
-        hostile.title = "a \"quote\" and a \\ and a\nnewline".to_string();
-        let mut graph = Graph::new();
-        hostile.triples(&mut graph);
-        let bytes = turtle(&graph).unwrap();
-        // It parses back, which is the only real assertion available.
-        let parsed: Vec<_> = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::Turtle)
-            .for_reader(bytes.as_slice())
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .expect("the serialized graph parses");
-        assert!(parsed
-            .iter()
-            .any(|t| t.object.to_string().contains("newline")));
-    }
-
-    #[test]
-    fn the_filter_puts_readiness_in_the_query() {
-        let filter = Filter {
-            status: Status::Open,
-            holder: Holder::None,
-            deferred: Deferred::Exclude,
-            labels: vec!["rust".to_string()],
-            without: vec!["someday".to_string()],
-            ..Filter::default()
-        };
-        let clauses = filter_clauses(&filter).unwrap();
-        assert!(clauses.contains("ledger#open"), "{clauses}");
-        assert!(clauses.contains("NOT EXISTS"), "{clauses}");
-        assert!(clauses.contains("\"rust\""), "{clauses}");
-    }
-
-    /// ★ `text=` alone is the clause it always was (ledger #3803): one `FILTER` on `?title`,
-    /// with no lead sub-select, so a caller passing none of the search's inputs is asked the
-    /// same query as before.
-    #[test]
-    fn a_title_text_search_is_the_query_it_always_was() {
-        let filter = Filter {
-            text: Some("Parser \"x\"".to_string()),
-            ..Filter::default()
-        };
-        assert_eq!(search_lead(&filter), "");
-        let clauses = filter_clauses(&filter).unwrap();
-        assert!(
-            clauses
-                .ends_with("FILTER(CONTAINS(LCASE(STR(?title)), LCASE(\"Parser \\\"x\\\"\")))\n"),
-            "{clauses}"
-        );
-        assert!(!clauses.contains("EXISTS"), "{clauses}");
-    }
-
-    /// ★ Over bodies and comments, the text pattern comes FIRST and the item pattern after,
-    /// and every later word is checked from the bound item.
-    #[test]
-    fn a_wider_search_starts_from_the_text() {
-        let mut filter = Filter {
-            text: Some("a".to_string()),
-            ..Filter::default()
-        };
-        filter.search.fields = Fields::parse(Some("body,comments")).unwrap();
-        filter.search.words = vec!["b".to_string()];
-        let query = filtered(&filter, &listed_pattern()).unwrap();
-        let lead = query.find("SELECT DISTINCT ?item").expect("a lead");
-        let listed = query.find(v::ITEM_CLASS).expect("the item pattern");
-        assert!(lead < listed, "{query}");
-        let exists = query.find("FILTER EXISTS").expect("the second word");
-        assert!(listed < exists, "{query}");
-        assert!(query[exists..].contains(&format!("?searchComment1 <{}> ?item", v::ON_ITEM)));
-    }
-
-    #[test]
-    fn a_hit_is_found_in_the_text_as_written() {
-        assert_eq!(
-            first_hit("say PARSER now", &["parser"], false),
-            Some((4, 10))
-        );
-        // A character whose lowercase is longer maps back to itself.
-        assert_eq!(first_hit("İx parser", &["parser"], false), Some((4, 10)));
-        assert_eq!(first_hit("ruler rule", &["rule"], true), Some((6, 10)));
-        assert_eq!(first_hit("b then a", &["a", "b"], false), Some((0, 1)));
-        assert_eq!(first_hit("nothing", &["x"], false), None);
-        assert_eq!(word_pattern("c++"), "\\bc\\+\\+");
-        assert_eq!(word_pattern("a.b"), "\\ba\\.b\\b");
-        assert_eq!(excerpt("one\n two", (0, 3)), "one two");
-    }
-
-    /// How many operands `body` puts into the main join, by the STORE'S OWN walk: pad the
-    /// group past `MAX_JOIN_OPERANDS` and read the width back out of the refusal, which names
-    /// it. Not a copy of the walk, which would drift from the store that enforces it.
-    fn join_width(body: &str) -> usize {
-        use ikigai_core::{ArgRef, Capability, Iri, Kernel, Request, Verb};
-        use ikigai_store::budget::MAX_JOIN_OPERANDS;
-        let store = ikigai_store::DurableStore::in_memory().expect("an in-memory store");
-        let kernel = Kernel::new(std::sync::Arc::new(ikigai_store::space(store)));
-        let pad = MAX_JOIN_OPERANDS + 1;
-        let padding: String = (0..pad)
-            .map(|i| format!("?item <urn:test:pad> ?pad{i} .\n"))
-            .collect();
-        let query = format!(
-            "SELECT ?item WHERE {{ GRAPH <urn:iki:ledger:graph:default> {{ {body}{padding} }} }}"
-        );
-        // The broad door, named here and nowhere in the crate: this measures the store's join
-        // walk over a whole-dataset query, which is the door that walk is reached through.
-        let request = Request::new(Verb::Source, Iri::parse("urn:iki:store:select").unwrap())
-            .with_arg("query", ArgRef::Inline(query.into_bytes()));
-        let refusal = futures::executor::block_on(kernel.issue(request, &Capability::root()))
-            .expect_err("padded past the bound, so refused")
-            .to_string();
-        let width: usize = refusal
-            .split("joins ")
-            .nth(1)
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|n| n.parse().ok())
-            .unwrap_or_else(|| panic!("the refusal names the width: {refusal}"));
-        width - pad
-    }
-
-    /// ★ ledger #1452, measured: what `labels=` adds to the main join, at 1, 28 and 100 labels:
-    /// one operand, the first label.
-    /// The control is the 0.11.1 shape, one pattern a label, so the measurement is not vacuous.
-    #[test]
-    fn labels_add_one_operand_to_the_main_join_however_many() {
-        let listed = listed_pattern();
-        let base = join_width(&listed);
-        assert_eq!(base, 4, "the listed pattern is four triple patterns");
-        for n in [1, 28, 100] {
-            let labels: Vec<String> = (0..n).map(|i| format!("l{i}")).collect();
-            let old: String = labels
-                .iter()
-                .map(|l| format!("?item <{}> {} .\n", v::LABEL, literal(l)))
-                .collect();
-            assert_eq!(
-                join_width(&format!("{listed}{old}")) - base,
-                n,
-                "0.11.1 shape"
-            );
-            let filter = Filter {
-                labels,
-                ..Filter::default()
-            };
-            let now = filter_clauses(&filter).unwrap();
-            // `status=open` (the default) and the first label are the two patterns the filter
-            // adds, at any length.
-            assert_eq!(
-                join_width(&format!("{listed}{now}")) - base,
-                2,
-                "{n} label(s)"
-            );
-        }
-    }
-}
-
 // ------------------------------------------------------------------ checkpoints (ledger #5456)
 
 /// What makes a comment a checkpoint (ledger #5456): the writer's account, and the facts the
@@ -5197,4 +4949,252 @@ async fn attach_checkpoints(
         comment.checkpoint = found.remove(&comment.iri);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item() -> Item {
+        Item {
+            iri: "urn:iki:ledger:item:01k5x".to_string(),
+            kind: None,
+            number: 12,
+            title: "Fix the thing".to_string(),
+            digest: None,
+            body: "It is broken.".to_string(),
+            open: true,
+            closed_reason: None,
+            priority: Some(1),
+            deferred: false,
+            author: Some("brian".to_string()),
+            revision: Some("f41a333".to_string()),
+            raised: None,
+            key: None,
+            claimed_by: None,
+            purpose: None,
+            claim_kind: None,
+            lease: None,
+            lease_expires: None,
+            claim_principal: None,
+            claim_epoch: None,
+            awaiting: None,
+            author_source: None,
+            committer: None,
+            committed_at: None,
+            created_claimed: false,
+            modified_claimed: false,
+            closed_at: None,
+            closed_at_claimed: false,
+            created: 1_757_700_000_000,
+            modified: 1_757_700_000_000,
+            labels: vec!["module".to_string()],
+            about: vec!["urn:repo:file:ikigai-cli/src/main.rs".to_string()],
+            blocks: Vec::new(),
+            parents: Vec::new(),
+            children: Vec::new(),
+            related: Vec::new(),
+            caused_by: Vec::new(),
+            mirrored: Vec::new(),
+            defects: Vec::new(),
+            states: Vec::new(),
+            state_values: Vec::new(),
+            unread: Vec::new(),
+            read: (true, true),
+        }
+    }
+
+    #[test]
+    fn the_line_is_one_line_and_carries_the_number_status_and_priority() {
+        let line = item().line();
+        assert!(!line.contains('\n'));
+        assert!(line.contains("#12"), "{line}");
+        assert!(line.contains("open"), "{line}");
+        assert!(line.contains("priority 1"), "{line}");
+        assert!(line.contains("[module]"), "{line}");
+    }
+
+    /// ★ The canonicalization trap: what the store hands back is not the lexical form
+    /// this module wrote.
+    #[test]
+    fn a_canonicalized_timestamp_still_parses() {
+        assert_eq!(millis("2026-09-13T00:00:00Z"), Some(1_789_257_600_000));
+        assert_eq!(millis("2026-09-13T00:00:00.000Z"), Some(1_789_257_600_000));
+        assert_eq!(millis("2026-09-13T00:00:00.5Z"), Some(1_789_257_600_500));
+        assert_eq!(millis("2026-09-13T01:00:00+01:00"), Some(1_789_257_600_000));
+        assert_eq!(millis("not a time"), None);
+    }
+
+    #[test]
+    fn a_timestamp_round_trips_through_the_lexical_form_the_store_holds() {
+        let ms = 1_757_700_123_456 % 100_000_000_000;
+        assert_eq!(millis(&sparql::iso8601(ms)), Some(ms));
+    }
+
+    #[test]
+    fn the_turtle_face_has_no_blank_nodes_and_names_the_about_target() {
+        let mut graph = Graph::new();
+        item().triples(&mut graph);
+        let turtle = String::from_utf8(turtle(&graph).unwrap()).unwrap();
+        assert!(!turtle.contains("_:"), "{turtle}");
+        assert!(
+            turtle.contains("urn:repo:file:ikigai-cli/src/main.rs"),
+            "{turtle}"
+        );
+        assert!(turtle.contains("ledger:number"), "{turtle}");
+    }
+
+    /// ★ The escaping path, end to end: a title that would break a hand-written
+    /// serializer comes back as one literal.
+    #[test]
+    fn a_hostile_title_survives_serialization() {
+        let mut hostile = item();
+        hostile.title = "a \"quote\" and a \\ and a\nnewline".to_string();
+        let mut graph = Graph::new();
+        hostile.triples(&mut graph);
+        let bytes = turtle(&graph).unwrap();
+        // It parses back, which is the only real assertion available.
+        let parsed: Vec<_> = oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::Turtle)
+            .for_reader(bytes.as_slice())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .expect("the serialized graph parses");
+        assert!(parsed
+            .iter()
+            .any(|t| t.object.to_string().contains("newline")));
+    }
+
+    #[test]
+    fn the_filter_puts_readiness_in_the_query() {
+        let filter = Filter {
+            status: Status::Open,
+            holder: Holder::None,
+            deferred: Deferred::Exclude,
+            labels: vec!["rust".to_string()],
+            without: vec!["someday".to_string()],
+            ..Filter::default()
+        };
+        let clauses = filter_clauses(&filter).unwrap();
+        assert!(clauses.contains("ledger#open"), "{clauses}");
+        assert!(clauses.contains("NOT EXISTS"), "{clauses}");
+        assert!(clauses.contains("\"rust\""), "{clauses}");
+    }
+
+    /// ★ `text=` alone is the clause it always was (ledger #3803): one `FILTER` on `?title`,
+    /// with no lead sub-select, so a caller passing none of the search's inputs is asked the
+    /// same query as before.
+    #[test]
+    fn a_title_text_search_is_the_query_it_always_was() {
+        let filter = Filter {
+            text: Some("Parser \"x\"".to_string()),
+            ..Filter::default()
+        };
+        assert_eq!(search_lead(&filter), "");
+        let clauses = filter_clauses(&filter).unwrap();
+        assert!(
+            clauses
+                .ends_with("FILTER(CONTAINS(LCASE(STR(?title)), LCASE(\"Parser \\\"x\\\"\")))\n"),
+            "{clauses}"
+        );
+        assert!(!clauses.contains("EXISTS"), "{clauses}");
+    }
+
+    /// ★ Over bodies and comments, the text pattern comes FIRST and the item pattern after,
+    /// and every later word is checked from the bound item.
+    #[test]
+    fn a_wider_search_starts_from_the_text() {
+        let mut filter = Filter {
+            text: Some("a".to_string()),
+            ..Filter::default()
+        };
+        filter.search.fields = Fields::parse(Some("body,comments")).unwrap();
+        filter.search.words = vec!["b".to_string()];
+        let query = filtered(&filter, &listed_pattern()).unwrap();
+        let lead = query.find("SELECT DISTINCT ?item").expect("a lead");
+        let listed = query.find(v::ITEM_CLASS).expect("the item pattern");
+        assert!(lead < listed, "{query}");
+        let exists = query.find("FILTER EXISTS").expect("the second word");
+        assert!(listed < exists, "{query}");
+        assert!(query[exists..].contains(&format!("?searchComment1 <{}> ?item", v::ON_ITEM)));
+    }
+
+    #[test]
+    fn a_hit_is_found_in_the_text_as_written() {
+        assert_eq!(
+            first_hit("say PARSER now", &["parser"], false),
+            Some((4, 10))
+        );
+        // A character whose lowercase is longer maps back to itself.
+        assert_eq!(first_hit("İx parser", &["parser"], false), Some((4, 10)));
+        assert_eq!(first_hit("ruler rule", &["rule"], true), Some((6, 10)));
+        assert_eq!(first_hit("b then a", &["a", "b"], false), Some((0, 1)));
+        assert_eq!(first_hit("nothing", &["x"], false), None);
+        assert_eq!(word_pattern("c++"), "\\bc\\+\\+");
+        assert_eq!(word_pattern("a.b"), "\\ba\\.b\\b");
+        assert_eq!(excerpt("one\n two", (0, 3)), "one two");
+    }
+
+    /// How many operands `body` puts into the main join, by the STORE'S OWN walk: pad the
+    /// group past `MAX_JOIN_OPERANDS` and read the width back out of the refusal, which names
+    /// it. Not a copy of the walk, which would drift from the store that enforces it.
+    fn join_width(body: &str) -> usize {
+        use ikigai_core::{ArgRef, Capability, Iri, Kernel, Request, Verb};
+        use ikigai_store::budget::MAX_JOIN_OPERANDS;
+        let store = ikigai_store::DurableStore::in_memory().expect("an in-memory store");
+        let kernel = Kernel::new(std::sync::Arc::new(ikigai_store::space(store)));
+        let pad = MAX_JOIN_OPERANDS + 1;
+        let padding: String = (0..pad)
+            .map(|i| format!("?item <urn:test:pad> ?pad{i} .\n"))
+            .collect();
+        let query = format!(
+            "SELECT ?item WHERE {{ GRAPH <urn:iki:ledger:graph:default> {{ {body}{padding} }} }}"
+        );
+        // The broad door, named here and nowhere in the crate: this measures the store's join
+        // walk over a whole-dataset query, which is the door that walk is reached through.
+        let request = Request::new(Verb::Source, Iri::parse("urn:iki:store:select").unwrap())
+            .with_arg("query", ArgRef::Inline(query.into_bytes()));
+        let refusal = futures::executor::block_on(kernel.issue(request, &Capability::root()))
+            .expect_err("padded past the bound, so refused")
+            .to_string();
+        let width: usize = refusal
+            .split("joins ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_else(|| panic!("the refusal names the width: {refusal}"));
+        width - pad
+    }
+
+    /// ★ ledger #1452, measured: what `labels=` adds to the main join, at 1, 28 and 100 labels:
+    /// one operand, the first label.
+    /// The control is the 0.11.1 shape, one pattern a label, so the measurement is not vacuous.
+    #[test]
+    fn labels_add_one_operand_to_the_main_join_however_many() {
+        let listed = listed_pattern();
+        let base = join_width(&listed);
+        assert_eq!(base, 4, "the listed pattern is four triple patterns");
+        for n in [1, 28, 100] {
+            let labels: Vec<String> = (0..n).map(|i| format!("l{i}")).collect();
+            let old: String = labels
+                .iter()
+                .map(|l| format!("?item <{}> {} .\n", v::LABEL, literal(l)))
+                .collect();
+            assert_eq!(
+                join_width(&format!("{listed}{old}")) - base,
+                n,
+                "0.11.1 shape"
+            );
+            let filter = Filter {
+                labels,
+                ..Filter::default()
+            };
+            let now = filter_clauses(&filter).unwrap();
+            // `status=open` (the default) and the first label are the two patterns the filter
+            // adds, at any length.
+            assert_eq!(
+                join_width(&format!("{listed}{now}")) - base,
+                2,
+                "{n} label(s)"
+            );
+        }
+    }
 }
