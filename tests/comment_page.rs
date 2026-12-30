@@ -751,3 +751,120 @@ fn a_legacy_comment_with_a_local_time_is_not_skipped() {
     assert_eq!(item_order(&kernel, "1").len(), 3);
     pages_are_the_items_order(&kernel, &[("limit", "1")]);
 }
+
+/// Write ten checkpoints on `item` at each of `epochs` fresh claim epochs, with nine fields of
+/// about `status_bytes` each (a field holds at most 500 characters).
+fn checkpoints_on(kernel: &Kernel, item: &str, epochs: usize, status_bytes: usize) {
+    for epoch in 0..epochs {
+        let said = sink(
+            kernel,
+            "urn:iki:ledger:claim",
+            &[("item", item), ("content", "worker-1"), ("lease", "30m")],
+        );
+        let epoch_number = said
+            .split("epoch ")
+            .nth(1)
+            .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+            .unwrap_or_else(|| panic!("an epoch in {said}"))
+            .to_string();
+        // Ten checkpoints is the most one epoch takes; each supersedes the one before.
+        for n in 0..10 {
+            let body = serde_json::json!({
+                "by": "agent",
+                "status": format!("epoch {epoch} checkpoint {n} {}", "s".repeat(status_bytes)),
+                "next": "Go on.",
+                "work": "none",
+                "done": (0..4).map(|d| format!("done {d} {}", "d".repeat(190))).collect::<Vec<_>>(),
+                "open": (0..4).map(|d| format!("open {d} {}", "o".repeat(290))).collect::<Vec<_>>(),
+                "findings": [{"text": "A finding.", "verified": false}],
+            })
+            .to_string();
+            sink(
+                kernel,
+                "urn:iki:ledger:checkpoint",
+                &[("item", item), ("epoch", &epoch_number), ("content", &body)],
+            );
+        }
+        ok(
+            kernel,
+            Verb::Delete,
+            "urn:iki:ledger:claim",
+            &[("item", item), ("content", "letting go")],
+        );
+    }
+}
+
+/// ★ Checkpoints are read for a page's comments only (ledger #5496): a page of 50 small
+/// comments on an item with 200 checkpoints it leaves out costs about what it costs with none.
+/// Timings are printed (`--nocapture`), not asserted. And a page's checkpoint, superseded or
+/// not, is byte for byte the item's, though the checkpoint that supersedes it is on another
+/// page.
+#[test]
+fn a_page_reads_the_checkpoints_of_its_own_comments_only() {
+    let kernel = kernel();
+    append(&kernel, "No checkpoints", &[]);
+    append(&kernel, "Two hundred checkpoints", &[]);
+    checkpoints_on(&kernel, "2", 20, 450);
+    for item in ["1", "2"] {
+        for n in 0..50 {
+            sink(
+                &kernel,
+                PAGE,
+                &[("item", item), ("content", &format!("small {n}"))],
+            );
+        }
+    }
+    let mut timings = Vec::new();
+    for item in ["1", "2"] {
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..5 {
+            // A different `limit` a read, so no read is served from the cache.
+            let started = Instant::now();
+            let (page, _) = json(&kernel, PAGE, &[("item", item), ("limit", "50")]);
+            best = best.min(started.elapsed());
+            assert_eq!(ids(&page["comments"]).len(), 50);
+            sink(
+                &kernel,
+                PAGE,
+                &[("item", item), ("content", "bust the cache")],
+            );
+        }
+        timings.push((item, best));
+    }
+    eprintln!("a page of 50 small comments, best of 5: {timings:?} (item 1: no checkpoints; item 2: 200 left out)");
+
+    // Every page of item 2 in threes: each comment is the item's own, checkpoints included,
+    // and a superseded one says so though its successor is on the page before.
+    let (whole, _) = json(&kernel, "urn:iki:ledger:item:2", &[]);
+    let expected: Vec<serde_json::Value> = whole["item"]["comments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .cloned()
+        .collect();
+    let mut got = Vec::new();
+    let mut before: Option<String> = None;
+    loop {
+        let mut args = vec![("item", "2"), ("limit", "3")];
+        if let Some(before) = &before {
+            args.push(("before", before));
+        }
+        let (page, _) = json(&kernel, PAGE, &args);
+        got.extend(page["comments"].as_array().unwrap().iter().cloned());
+        match page["next"].as_str() {
+            Some(next) => before = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(got.len(), expected.len());
+    let superseded = got
+        .iter()
+        .filter(|c| !c["checkpoint"]["superseded_at"].is_null())
+        .count();
+    assert_eq!(
+        superseded, 199,
+        "every checkpoint but the last is superseded"
+    );
+    assert_eq!(got, expected);
+}
