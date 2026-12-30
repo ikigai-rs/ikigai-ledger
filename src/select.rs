@@ -1152,7 +1152,10 @@ pub(crate) async fn ready_exceptions(
         let Some(item) = row.remove("item").map(|b| b.value) else {
             continue;
         };
-        if deferred.insert(item, row.remove("d").map(|b| b.value)).is_some() {
+        if deferred
+            .insert(item, row.remove("d").map(|b| b.value))
+            .is_some()
+        {
             return Ok(None);
         }
     }
@@ -1196,11 +1199,9 @@ pub(crate) async fn ready_exceptions(
             .await?,
     ));
     held.extend(unlisted);
-    // A ready condition's subject is held back only when it is open.
-    let unknown: Vec<&String> = holds.keys().filter(|i| !held.contains(*i)).collect();
-    if !unknown.is_empty() {
-        held.extend(open_among(client, unknown).await?);
-    }
+    // The ready conditions' query starts from `?item ledger:status ledger:open`, so every
+    // subject it holds back is open: no lookup (one cost 290 ms with a condition on 1 in 10).
+    held.extend(holds.into_keys());
     Ok(Some(ReadyCount {
         ready: open.saturating_sub(held.len()),
         held,

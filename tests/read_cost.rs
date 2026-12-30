@@ -219,8 +219,8 @@ type Cases = [Cost; 3];
 const COSTS: &[(&str, Face, Cases, Cases)] = &[
     //                             8 items per ledger              32 items per ledger
     //                             cold     repeat  beta write     cold       repeat  beta write
-    ("ledgers",              Plain, [(86,75),  (0,0), (86,15)],     [(161,255), (0,0), (161,51)]),
-    ("ledgers",              Json,  [(86,75),  (0,0), (86,15)],     [(161,255), (0,0), (161,51)]),
+    ("ledgers",              Plain, [(81,70),  (0,0), (81,14)],     [(156,235), (0,0), (156,47)]),
+    ("ledgers",              Json,  [(81,70),  (0,0), (81,14)],     [(156,235), (0,0), (156,47)]),
     ("alpha:next",           Plain, [(15,15), (0,0), (0,0)],       [(30,55),   (0,0), (0,0)]),
     ("alpha:next",           Json,  [(22,16), (0,0), (0,0)],       [(37,64),   (0,0), (0,0)]),
     ("alpha:items",          Plain, [(4,8),   (0,0), (0,0)],       [(4,32),    (0,0), (0,0)]),

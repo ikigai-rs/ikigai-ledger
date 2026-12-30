@@ -414,7 +414,10 @@ fn the_count_holds_on_damaged_data() {
             "link to a missing item",
             "both statuses",
         ] {
-            assert!(done.contains_key(what), "seed {seed}: no `{what}`: {done:?}");
+            assert!(
+                done.contains_key(what),
+                "seed {seed}: no `{what}`: {done:?}"
+            );
         }
         assert!(small > 0, "seed {seed}: no row took the small reads");
     }

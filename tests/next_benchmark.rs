@@ -782,6 +782,78 @@ fn measure_inventory_one_ledger_26000() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// Ledger #5503: one ledger of 26,000 items with 1 in 25 open (the others closed by a status
+/// edit, which is all readiness reads), and one with a ready condition on 1 item in 10. A claim,
+/// then a read of the list, nine times; the median is printed.
+#[test]
+#[ignore]
+fn measure_inventory_one_ledger_26000_cases() {
+    for case in ["1 in 25 open", "ready condition on 1 in 10"] {
+        let path = std::path::Path::new("target/inventory-cases-bench");
+        let _ = std::fs::remove_dir_all(path);
+        let kernel = kernel_over(ikigai_store::DurableStore::open(path).unwrap());
+        sink(
+            &kernel,
+            "urn:iki:ledger:append",
+            &[("content", "Inventory benchmark")],
+        );
+        bulk(&kernel, 26_000);
+        if case == "1 in 25 open" {
+            let s = "https://ikigai-rs.dev/ns/ledger#status";
+            let o = "https://ikigai-rs.dev/ns/ledger#open";
+            let c = "https://ikigai-rs.dev/ns/ledger#closed";
+            let n = "https://ikigai-rs.dev/ns/ledger#number";
+            sink(
+                &kernel,
+                "urn:iki:store:graph-update",
+                &[
+                    ("graph", G),
+                    (
+                        "content",
+                        &format!(
+                            "DELETE {{ GRAPH <{G}> {{ ?i <{s}> <{o}> }} }} \
+                         INSERT {{ GRAPH <{G}> {{ ?i <{s}> <{c}> }} }} \
+                         WHERE {{ GRAPH <{G}> {{ ?i <{s}> <{o}> ; <{n}> ?k \
+                         FILTER(?k > 30 && FLOOR(?k / 25) != ?k / 25) }} }}"
+                        ),
+                    ),
+                ],
+            );
+        } else {
+            bulk_ready_conditions(&kernel, 26_000);
+        }
+        let read = || {
+            source(
+                &kernel,
+                "urn:iki:ledger:ledgers",
+                &[("as", "application/json")],
+            )
+        };
+        println!("{case}: {}", read());
+        let mut claims = Vec::new();
+        for run in 0..9 {
+            sink(
+                &kernel,
+                "urn:iki:ledger:comment",
+                &[
+                    ("item", &(25 * run + 25).to_string()),
+                    ("content", "A benchmark note"),
+                ],
+            );
+            let start = Instant::now();
+            read();
+            claims.push(start.elapsed());
+        }
+        claims.sort();
+        println!(
+            "one ledger of 26,000, {case}: comment then list {:?} {claims:?}",
+            claims[4]
+        );
+        drop(kernel);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
 #[test]
 #[ignore]
 fn measure_exclusion_faces_50000_open() {
