@@ -73,7 +73,9 @@ pub enum WriteKind {
     /// Adding a label. **Not checked yet**: a shape that lists it is refused when the manifest
     /// is built.
     Label,
-    /// Any comment, a hand-back included.
+    /// Any comment written through `comment`, a hand-back included. **Not a checkpoint**: the
+    /// `checkpoint` Sink checks its own closed shapes (`ledger:CheckpointShape`) and never
+    /// applies a comment write shape, although a checkpoint is also a `ledger:Comment`.
     Comment,
 }
 
