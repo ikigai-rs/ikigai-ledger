@@ -20,7 +20,12 @@
   latest one in plain, JSON and Turtle, hung from the ledger graph's own thread. The item's
   page shows the latest checkpoint as a labeled block and each earlier one as one line; JSON
   comments gain `"kind": "checkpoint"` and a `checkpoint` object with `"trust": "data"`.
-  Tests: `tests/checkpoint.rs`.
+  Only the arguments Meta declares are taken; any other is refused. A `key` already in use
+  answers the existing checkpoint only when it is the same checkpoint on the same item, and is
+  a Conflict that writes nothing otherwise. On the plain faces, control characters and
+  invisible or reordering characters (U+2028, U+2029, the bidirectional controls, U+200B,
+  U+200E, U+200F, U+FEFF) in a writer's value are shown as escapes.
+  Tests: `tests/checkpoint.rs`, `tests/checkpoint_in_update.rs`.
 - The in-crate shape checker reads `sh:minLength`, `sh:maxLength` and `sh:pattern`.
 
 ### Upgrade from older versions
