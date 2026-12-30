@@ -4342,8 +4342,15 @@ pub(crate) fn chosen_row(rows: &[&Row]) -> Row {
 fn prefer(var: &str, value: &sparql::Binding, held: &sparql::Binding) -> bool {
     use std::cmp::Ordering;
     let lexical = || {
-        (value.value.as_str(), value.datatype.as_deref(), value.kind.as_str())
-            < (held.value.as_str(), held.datatype.as_deref(), held.kind.as_str())
+        (
+            value.value.as_str(),
+            value.datatype.as_deref(),
+            value.kind.as_str(),
+        ) < (
+            held.value.as_str(),
+            held.datatype.as_deref(),
+            held.kind.as_str(),
+        )
     };
     match var {
         "status" => match (value.value == v::OPEN, held.value == v::OPEN) {

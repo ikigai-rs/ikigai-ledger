@@ -1089,7 +1089,10 @@ fn an_item_with_two_priorities_ranks_by_the_more_urgent_and_the_doctor_lists_it(
     append(&kernel, "doubled", &[("priority", "4")]);
     let next = next_json(&kernel);
     assert_eq!(next["ranking"][0]["item"]["number"], 1, "{next}");
-    let iri = next["ranking"][1]["item"]["iri"].as_str().unwrap().to_string();
+    let iri = next["ranking"][1]["item"]["iri"]
+        .as_str()
+        .unwrap()
+        .to_string();
     raw(
         &kernel,
         &format!("<{iri}> <https://ikigai-rs.dev/ns/ledger#priority> 1 ."),
@@ -1103,7 +1106,8 @@ fn an_item_with_two_priorities_ranks_by_the_more_urgent_and_the_doctor_lists_it(
     );
     let plain = source(&kernel, "urn:iki:ledger:doctor", &[]);
     assert!(
-        plain.contains("#2 holds 2 priorities (1 and 4); the ledger ranks it by the most urgent, 1"),
+        plain
+            .contains("#2 holds 2 priorities (1 and 4); the ledger ranks it by the most urgent, 1"),
         "{plain}"
     );
     assert!(

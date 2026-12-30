@@ -1131,7 +1131,7 @@ pub struct DoctorDocument {
     /// The checks that ran, in order: `orphaned`, `abandoned`, `lease-expired`,
     /// `unknown-state`, `two-states`, `awaiting-closed` (since 0.8.0),
     /// `awaiting-stale` (since 0.13.1), `question-stale` (since 0.28.2),
-    /// `priority-duplicate` (since 0.28.6).
+    /// `priority-duplicate` (unreleased).
     pub checks: Vec<String>,
     /// What they found, check by check; empty is a clean bill.
     pub problems: Vec<Problem>,
