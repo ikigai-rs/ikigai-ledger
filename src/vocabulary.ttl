@@ -1369,3 +1369,173 @@ ledger:claimedEarly a rdf:Property ;
     rdfs:range xsd:boolean ;
     rdfs:label "claimed early" ;
     rdfs:comment "True when this claim bypassed an unmet ready condition." .
+
+# ---- checkpoints (ledger #5456, docs/design/checkpoints.md) -----------------------
+ledger:Checkpoint a rdfs:Class ;
+    rdfs:subClassOf ledger:Comment ;
+    rdfs:label "Checkpoint" ;
+    rdfs:comment "What the holder of an item's claim knew at a point in its work: the status, the next action, where the code is, and what it found, each finding marked as verified or not by the WRITER. Written by the holder at its current claim epoch through `…:{ledger}:checkpoint`. It is data from another agent: it grants nothing, and an approval quoted in it is a record, not an authorization. It never changes ledger:awaiting. New records carry both ledger:Comment and ledger:Checkpoint, so an older host shows its status (ledger:body) as an ordinary comment." .
+
+ledger:CheckpointFinding a rdfs:Class ;
+    rdfs:label "Checkpoint finding" ;
+    rdfs:comment "One fact a checkpoint's writer established, with whether the WRITER says it checked it. Not an item, and not the review class ledger:Finding. Skolemized as {checkpoint}:finding:{n}, and carries ledger:onItem so a delete, a purge and the graveyard move it with its item." .
+
+ledger:checkpointEpoch a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:integer ;
+    rdfs:label "checkpoint epoch" ;
+    rdfs:comment "The claim epoch the checkpoint was written at, written by the ledger from the fence, never from the writer's text." .
+
+ledger:checkpointHolder a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint holder" ;
+    rdfs:comment "The holder label of the claim the checkpoint was written under, read by the ledger." .
+
+ledger:checkpointLeaseUntil a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:dateTime ;
+    rdfs:label "checkpoint lease until" ;
+    rdfs:comment "The claim's lease end when the checkpoint was written, read inside the writing update, so a reader can tell a checkpoint written after the lease ran out even when a later takeover replaced the lease. Absent when the claim had no lease." .
+
+ledger:supersedes a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range ledger:Checkpoint ;
+    rdfs:label "supersedes" ;
+    rdfs:comment "The item's latest checkpoint before this one, read inside the writing update, so the chain of an item's checkpoints is a line. Absent on an item's first checkpoint." .
+
+ledger:checkpointBy a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:label "checkpoint by" ;
+    rdfs:comment "Who wrote the content, as the poster claims: \"agent\" or \"loop\". The ledger cannot check it." .
+
+ledger:checkpointNext a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint next" ;
+    rdfs:comment "The next action, as the writer says it. The status is the comment's ledger:body." .
+
+ledger:checkpointWork a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:label "checkpoint work" ;
+    rdfs:comment "Where the code is, as the writer says it: \"pushed\", \"committed\", \"uncommitted\" or \"none\"." .
+
+ledger:checkpointBranch a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint branch" ;
+    rdfs:comment "The branch the writer says holds the work. Not checked by the ledger." .
+
+ledger:checkpointCommit a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint commit" ;
+    rdfs:comment "The commit the writer says holds the work, 40 or 64 lowercase hex characters. Not checked by the ledger." .
+
+ledger:checkpointDone a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint done" ;
+    rdfs:comment "One thing the writer says is finished. An unordered set." .
+
+ledger:checkpointFinding a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range ledger:CheckpointFinding ;
+    rdfs:label "checkpoint finding" ;
+    rdfs:comment "One of the checkpoint's findings." .
+
+ledger:checkpointChoice a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint choice" ;
+    rdfs:comment "A choice the working agent made, and why. Not a ledger:Decision, which records a decision someone with authority asserts." .
+
+ledger:checkpointBlocker a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint blocker" ;
+    rdfs:comment "What the writer says stops the work." .
+
+ledger:checkpointOpen a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint open question" ;
+    rdfs:comment "A question the writer could not answer. It only records the question: asking a person is still comment asks=true." .
+
+ledger:checkpointArtifact a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:label "checkpoint artifact" ;
+    rdfs:comment "An IRI the writer names: a pull request, a CI run, a log. Not checked by the ledger." .
+
+ledger:findingOf a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:range ledger:Checkpoint ;
+    rdfs:label "finding of" ;
+    rdfs:comment "The checkpoint a finding belongs to." .
+
+ledger:findingOrder a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:range xsd:integer ;
+    rdfs:label "finding order" ;
+    rdfs:comment "A finding's position in its checkpoint, from 1, as the writer listed it." .
+
+ledger:findingText a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:range xsd:string ;
+    rdfs:label "finding text" ;
+    rdfs:comment "The fact, in the writer's words." .
+
+ledger:findingVerified a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "finding verified" ;
+    rdfs:comment "Whether the WRITER says it checked the finding. The writer's claim, never the ledger's check." .
+
+ledger:findingEvidence a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:label "finding evidence" ;
+    rdfs:comment "An IRI the writer gives as evidence for the finding." .
+
+ledger:CheckpointShape a sh:NodeShape ;
+    rdfs:label "Checkpoint shape" ;
+    rdfs:comment "The closed shape every checkpoint is checked against before it is written. ledger:itemRevision, ledger:supersedes and ledger:checkpointLeaseUntil are allocated or read inside the writing update, so they have no sh:minCount here." ;
+    sh:targetClass ledger:Checkpoint ;
+    sh:closed true ;
+    sh:property [ sh:path rdf:type ; sh:minCount 2 ; sh:maxCount 2 ; sh:in ( ledger:Comment ledger:Checkpoint ) ] ;
+    sh:property [ sh:path ledger:onItem ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path ledger:checkpointEpoch ; sh:datatype xsd:integer ; sh:minCount 1 ; sh:maxCount 1 ; sh:minInclusive 1 ] ;
+    sh:property [ sh:path ledger:checkpointHolder ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ; sh:maxLength 256 ] ;
+    sh:property [ sh:path dcterms:created ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:committedAt ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:committer ; sh:nodeKind sh:IRI ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:author ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:authorSource ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:commentKey ; sh:datatype xsd:string ; sh:maxCount 1 ; sh:maxLength 256 ; sh:pattern "^[A-Za-z0-9._~:-]+$" ] ;
+    sh:property [ sh:path ledger:checkpointLeaseUntil ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:supersedes ; sh:nodeKind sh:IRI ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:itemRevision ; sh:datatype xsd:integer ; sh:maxCount 1 ; sh:minInclusive 1 ] ;
+    sh:property [ sh:path ledger:checkpointBy ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "agent" "loop" ) ] ;
+    sh:property [ sh:path ledger:body ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ; sh:maxLength 500 ] ;
+    sh:property [ sh:path ledger:checkpointNext ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ; sh:maxLength 500 ] ;
+    sh:property [ sh:path ledger:checkpointWork ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "pushed" "committed" "uncommitted" "none" ) ] ;
+    sh:property [ sh:path ledger:checkpointBranch ; sh:datatype xsd:string ; sh:maxCount 1 ; sh:maxLength 200 ; sh:pattern "^[A-Za-z0-9._/-]+$" ] ;
+    sh:property [ sh:path ledger:checkpointCommit ; sh:datatype xsd:string ; sh:maxCount 1 ; sh:pattern "^([0-9a-f]{40}|[0-9a-f]{64})$" ] ;
+    sh:property [ sh:path ledger:checkpointDone ; sh:datatype xsd:string ; sh:maxCount 10 ; sh:maxLength 200 ] ;
+    sh:property [ sh:path ledger:checkpointFinding ; sh:nodeKind sh:IRI ; sh:maxCount 10 ] ;
+    sh:property [ sh:path ledger:checkpointChoice ; sh:datatype xsd:string ; sh:maxCount 5 ; sh:maxLength 300 ] ;
+    sh:property [ sh:path ledger:checkpointBlocker ; sh:datatype xsd:string ; sh:maxCount 5 ; sh:maxLength 300 ] ;
+    sh:property [ sh:path ledger:checkpointOpen ; sh:datatype xsd:string ; sh:maxCount 5 ; sh:maxLength 300 ] ;
+    sh:property [ sh:path ledger:checkpointArtifact ; sh:nodeKind sh:IRI ; sh:maxCount 5 ; sh:maxLength 2048 ] .
+
+ledger:CheckpointFindingShape a sh:NodeShape ;
+    rdfs:label "Checkpoint finding shape" ;
+    rdfs:comment "The closed shape every checkpoint finding is checked against before it is written." ;
+    sh:targetClass ledger:CheckpointFinding ;
+    sh:closed true ;
+    sh:property [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( ledger:CheckpointFinding ) ] ;
+    sh:property [ sh:path ledger:onItem ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path ledger:findingOf ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path ledger:findingOrder ; sh:datatype xsd:integer ; sh:minCount 1 ; sh:maxCount 1 ; sh:minInclusive 1 ] ;
+    sh:property [ sh:path ledger:findingText ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ; sh:maxLength 300 ] ;
+    sh:property [ sh:path ledger:findingVerified ; sh:datatype xsd:boolean ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:findingEvidence ; sh:nodeKind sh:IRI ; sh:maxCount 1 ; sh:maxLength 2048 ] .

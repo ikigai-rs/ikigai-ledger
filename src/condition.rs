@@ -44,6 +44,20 @@ pub const EDIT_CONDITION: &str = "condition";
 /// The `editKind` of a removal.
 pub const EDIT_UNCONDITION: &str = "uncondition";
 
+/// The name of the checkpoint Sink, `urn:iki:ledger:{ledger}:checkpoint` (ledger #5456), and so
+/// a reserved ledger name.
+pub const CHECKPOINT: &str = "checkpoint";
+
+/// The sentence a host refuses to start with when its store holds a ledger named
+/// [`CHECKPOINT`] (see [`preflight`]).
+pub fn checkpoint_name_refusal() -> String {
+    format!(
+        "the ledger \"{CHECKPOINT}\" has the name of the new checkpoint resource \
+         urn:iki:ledger:{CHECKPOINT}, so it cannot be served under that name. Rename it before \
+         upgrading: see the release notes. Nothing was changed."
+    )
+}
+
 /// The sentence a host refuses to start with when its store holds a ledger named
 /// [`ACKNOWLEDGMENT`] (see [`preflight`]).
 pub fn reserved_name_refusal() -> String {
@@ -67,14 +81,20 @@ pub async fn preflight(kernel: &ikigai_core::Kernel) -> Result<()> {
     let listed = kernel
         .issue(request, &ikigai_core::Capability::root())
         .await?;
-    let reserved = crate::Ledger::default_with_name_unchecked(ACKNOWLEDGMENT).graph();
     let text = String::from_utf8_lossy(&listed.bytes);
-    if text
-        .lines()
-        .map(str::trim)
-        .any(|graph| graph == reserved || graph.starts_with(&format!("{reserved}:")))
-    {
-        return Err(Error::Conflict(reserved_name_refusal()));
+    // ★ `checkpoint` is reserved since ledger #5456, for the checkpoint Sink, the same way.
+    for (name, refusal) in [
+        (ACKNOWLEDGMENT, reserved_name_refusal()),
+        (CHECKPOINT, checkpoint_name_refusal()),
+    ] {
+        let reserved = crate::Ledger::default_with_name_unchecked(name).graph();
+        if text
+            .lines()
+            .map(str::trim)
+            .any(|graph| graph == reserved || graph.starts_with(&format!("{reserved}:")))
+        {
+            return Err(Error::Conflict(refusal));
+        }
     }
     Ok(())
 }

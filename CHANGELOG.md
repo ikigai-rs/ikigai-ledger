@@ -16,6 +16,29 @@
   `digest` does not change. Tests: `tests/close_race/claim_digest.rs`.
 - The doctor's `priority-duplicate` check lists an item holding more than one priority, with
   the remedy: set the priority again, which keeps one value. Nothing is rewritten.
+- A checkpoint on an item, written by its holder (ledger #5456, build item 1 of
+  `docs/design/checkpoints.md`). `urn:iki:ledger:{ledger}:checkpoint item= epoch=` takes one
+  JSON object of at most 8 KiB (`by`, `status`, `next` and `work` required; `branch`, `commit`,
+  `done`, `findings`, `chose`, `blockers`, `open` and `artifacts` optional, each bounded) and
+  writes a comment typed `ledger:Comment` and `ledger:Checkpoint`, in one update with its
+  findings (`ledger:CheckpointFinding`, each with `ledger:onItem`), the claim's holder and lease
+  end, and `ledger:supersedes` naming the item's previous checkpoint. Only the holder at its
+  current epoch, as the claim's principal, under `comment:` or `write:`; at most 10 per epoch
+  (`SpaceConfig::checkpoints_per_epoch`), counted in the update. A checkpoint never hands back,
+  rejects or asks, and never changes `awaiting`, whoever writes it. The object is checked
+  against the closed shapes `ledger:CheckpointShape` and `ledger:CheckpointFindingShape`, and a
+  value that looks like a well-known secret (`ghp_`, `github_pat_`, `sk-`, `xox?-`, `AKIA`, a
+  private key, a JWT) is refused. `urn:iki:ledger:{ledger}:item:{id}:checkpoint` reads the
+  latest one in plain, JSON and Turtle, hung from the ledger graph's own thread. The item's
+  page shows the latest checkpoint as a labeled block and each earlier one as one line; JSON
+  comments gain `"kind": "checkpoint"` and a `checkpoint` object with `"trust": "data"`.
+  Only the arguments Meta declares are taken; any other is refused. A `key` already in use
+  answers the existing checkpoint only when it is the same checkpoint on the same item, and is
+  a Conflict that writes nothing otherwise. On the plain faces, control characters and
+  invisible or reordering characters (U+2028, U+2029, the bidirectional controls, U+200B,
+  U+200E, U+200F, U+FEFF) in a writer's value are shown as escapes.
+  Tests: `tests/checkpoint.rs`, `tests/checkpoint_in_update.rs`.
+- The in-crate shape checker reads `sh:minLength`, `sh:maxLength` and `sh:pattern`.
 
 ### Fixed
 
@@ -49,10 +72,18 @@
 
 ### Upgrade from older versions
 
-- Nothing stored changes; no migration runs. An older client ignores `claim_digest`. An older
+- Nothing stored changes in this release; no migration runs. An older client ignores `claim_digest`. An older
   ledger refuses `if_claim_digest` by name, so a client must look for the argument in the close
   action's contract (its Meta) before sending one. Redeploy the vocabulary at `/ns/ledger` for
   the new term `ledger:claimDigest`.
+- `checkpoint` is a reserved ledger name. `ikigai_ledger::condition::preflight` refuses to
+  start over a store holding a ledger named `checkpoint`, in one sentence, as for
+  `acknowledgment`; rename it on the old release first.
+- New vocabulary terms: deploy `/ns/ledger` by hand with this release.
+- An older host reading a store a newer host wrote shows a checkpoint as an ordinary comment
+  whose body is its status; its other fields show on no face, and its findings move with the
+  item on delete and purge (they carry `ledger:onItem`).
+- `model::Comment` gains the public field `checkpoint`.
 
 ## 0.28.5
 

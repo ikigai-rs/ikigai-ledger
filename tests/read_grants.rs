@@ -132,6 +132,12 @@ fn read_script() -> Vec<(&'static str, Verb, String)> {
         ("ledger-transition", Verb::Source, at("transition")),
         ("ledger-item-sessions", Verb::Source, at("item:1:sessions")),
         ("ledger-item-notes", Verb::Source, at("item:2:notes")),
+        // A checkpoint read (ledger #5456): on an item without one, it answers that there is none.
+        (
+            "ledger-item-checkpoint",
+            Verb::Source,
+            at("item:1:checkpoint"),
+        ),
         ("ledger-sessions", Verb::Source, at("sessions")),
         ("ledger-doctor", Verb::Source, at("doctor")),
         ("ledger-stalled", Verb::Source, at("stalled")),

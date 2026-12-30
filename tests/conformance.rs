@@ -166,6 +166,18 @@ fn note_holder() -> Capability {
     .unwrap()
 }
 
+/// #6's holder with the comment grant: it writes the checkpoint (ledger #5456).
+fn checkpoint_writer() -> Capability {
+    Capability::scoped(vec![
+        "urn:cap:ledger:read:default".to_string(),
+        "urn:cap:ledger:comment:default".to_string(),
+        graph_read("default"),
+        graph_write("default"),
+    ])
+    .with_principal("urn:conformance:worker")
+    .unwrap()
+}
+
 /// The dispatcher who sends #6's holder a note: the close grant, with a principal.
 fn note_sender() -> Capability {
     Capability::scoped(vec![
@@ -311,6 +323,18 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
                 .capability(note_holder())
                 .binding("id", "6"),
         )
+        // A checkpoint (ledger #5456) by #6's holder at epoch 1, and the item's read of it.
+        .fixture(
+            Fixture::new("ledger-checkpoint", Verb::Sink)
+                .capability(checkpoint_writer())
+                .arg("item", "6")
+                .arg("epoch", "1")
+                .arg(
+                    "content",
+                    r#"{"by": "agent", "status": "walked", "next": "walk again", "work": "none"}"#,
+                ),
+        )
+        .fixture(Fixture::new("ledger-item-checkpoint", Verb::Source).binding("id", "6"))
         // The mutating actions, each pointed at an item that exists.
         .fixture(
             Fixture::new("ledger-comment", Verb::Sink)
@@ -517,6 +541,7 @@ fn the_walk_reaches_every_resource_this_crate_binds() {
             "ledger-acknowledgment",
             "ledger-append",
             "ledger-backfill-closed-at",
+            "ledger-checkpoint",
             "ledger-claim",
             "ledger-close",
             "ledger-comment",
@@ -532,6 +557,7 @@ fn the_walk_reaches_every_resource_this_crate_binds() {
             "ledger-history",
             "ledger-item",
             "ledger-item-about",
+            "ledger-item-checkpoint",
             "ledger-item-closed",
             "ledger-item-history",
             "ledger-item-holder-is",

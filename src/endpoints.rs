@@ -401,6 +401,7 @@ macro_rules! under_token {
 }
 
 mod across;
+mod checkpoint;
 mod condition;
 mod counts;
 mod evidence;
@@ -451,6 +452,7 @@ pub struct SpaceConfig {
     evidence_kinds: Vec<crate::condition::EvidenceKind>,
     condition_query_bytes: usize,
     questions_per_epoch: u64,
+    checkpoints_per_epoch: u64,
 }
 
 /// What a comment that leaves a question waiting says about it (ledger #5261), and how to
@@ -479,6 +481,7 @@ impl Default for SpaceConfig {
             evidence_kinds: Vec::new(),
             condition_query_bytes: crate::condition::DEFAULT_QUERY_BYTES,
             questions_per_epoch: DEFAULT_QUESTIONS_PER_EPOCH,
+            checkpoints_per_epoch: checkpoint::DEFAULT_CHECKPOINTS_PER_EPOCH,
         }
     }
 }
@@ -523,6 +526,14 @@ impl SpaceConfig {
     /// asks racing cannot both pass it. 0 turns asking off.
     pub fn questions_per_epoch(mut self, most: u64) -> Self {
         self.questions_per_epoch = most;
+        self
+    }
+
+    /// The most checkpoints (`…:{ledger}:checkpoint`) a claim may write at one epoch (ledger
+    /// #5456): 10 by default. Counted inside the writing update, so two checkpoints racing
+    /// cannot both pass it.
+    pub fn checkpoints_per_epoch(mut self, most: u64) -> Self {
+        self.checkpoints_per_epoch = most;
         self
     }
 
@@ -792,6 +803,10 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
         )
         .bind(ItemPartGrammar::part("notes"), note::NotesEndpoint)
         .bind(
+            ItemPartGrammar::part("checkpoint"),
+            checkpoint::CheckpointSource,
+        )
+        .bind(
             LedgerGrammar::action("note"),
             note::NoteEndpoint {
                 participants: participants.clone(),
@@ -829,6 +844,14 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
                 decision: false,
                 tokens: tokens.clone(),
                 questions: config.questions_per_epoch,
+            },
+        )
+        .bind(
+            LedgerGrammar::action("checkpoint"),
+            checkpoint::CheckpointEndpoint {
+                participants: participants.clone(),
+                tokens: tokens.clone(),
+                most: config.checkpoints_per_epoch,
             },
         )
         .bind(
@@ -1823,6 +1846,9 @@ fn comment_triples(comment: &str, item: &str, text: &str, who: &Attribution, now
 #[derive(Default)]
 pub(crate) struct CommentExtra<'a> {
     decision: Option<&'a DecisionInput>,
+    /// What a checkpoint adds to the update (ledger #5456): its triples, its per-epoch limit
+    /// and the lease end and `supersedes` it reads inside the update.
+    checkpoint: Option<&'a checkpoint::Write>,
     /// `(epoch, grant)` when the comment is a dispatch note.
     note: Option<(u64, &'a str)>,
     /// The notes this comment acknowledges, each checked at [`acks_epoch`](Self::acks_epoch).
@@ -1978,6 +2004,15 @@ async fn write_keyed_comment(
         }
         _ => String::new(),
     };
+    // ★ A checkpoint (ledger #5456) lands only while its claim has written fewer than the limit
+    // at its epoch, counted HERE, in every operation's WHERE.
+    let open = match extra.checkpoint {
+        Some(write) => {
+            triples.push_str(&write.triples);
+            format!("{open} {}", client.in_graph(&write.guard))
+        }
+        None => open,
+    };
     // ★ An answer (ledger #5262) lands only while its question waits on this item and no note
     // answers it yet: checked HERE, in the update's own WHERE, so of two answers racing to one
     // question exactly one is written. The fence beside it holds the claim at the epoch.
@@ -2020,6 +2055,10 @@ async fn write_keyed_comment(
     } else {
         client.in_graph(fence)
     };
+    // ★ A checkpoint is the holder's (ledger #5456): the acknowledgment's principal clause.
+    if extra.checkpoint.is_some() {
+        acks_guard.push_str(&client.in_graph(&extra.acker.clause(item)?));
+    }
     let free = format!(
         "{} {open} {free}{fence}{acks_guard}",
         client.in_graph(&live(item))
@@ -2040,6 +2079,11 @@ async fn write_keyed_comment(
         ))
     } else {
         String::new()
+    };
+    // The lease end and the latest checkpoint, read in the insert's own WHERE (ledger #5456).
+    let holder = match extra.checkpoint {
+        Some(write) => format!("{holder} {}", client.in_graph(&write.binds)),
+        None => holder,
     };
     // The stamp and the hand-back first: once the comment is in, the key is taken and the
     // guard is false, so a replay changes neither.
@@ -2096,6 +2140,7 @@ fn written(iri: &str, item: &str, text: &str, who: &Attribution, now: u64) -> mo
         question: None,
         answers: None,
         decision: None,
+        checkpoint: None,
         acks: Vec::new(),
         // The store allocates it in the write, after this answer is rendered.
         revision: None,
@@ -5731,6 +5776,7 @@ impl CommentEndpoint {
             &fence_clause(&item.iri, epoch),
             &CommentExtra {
                 decision: decision.as_ref(),
+                checkpoint: None,
                 note: None,
                 acks: &acks,
                 acks_epoch: epoch.unwrap_or_default(),
