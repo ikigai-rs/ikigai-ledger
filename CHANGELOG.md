@@ -15,7 +15,15 @@
   in the item's own document. It needs the grant that reads
   the item. `item:{id}` takes `comments=all|last|none` with the meaning, default and refusals it
   has on `items`; without it the answer is unchanged. `decision` gains no Source. An older
-  ledger refuses Source on `comment` as unsupported. Tests: `tests/comment_page.rs`.
+  ledger refuses Source on `comment` as unsupported. A page reads the lengths of its chosen
+  comments' text first and loads only as many as can fill it, so twenty comments of 900 KB
+  page under the store's 16 MiB answer bound. An item pages up to about 54,000 comments, the
+  keys the store answers in 16 MiB; past that, and for one comment larger than the store's
+  bound, the refusal names the item or the comment, never `query`. Every refusal ends with
+  "Nothing was read" in its own sentence. Tests: `tests/comment_page.rs`.
+- ⚠ The public `model::Comment` has a new public field, `checkpoint: Option<Checkpoint>`
+  (ledger #5456): code outside this crate that builds a `Comment` by struct literal must now
+  give it (`checkpoint: None` for a plain comment).
 - `claim_digest` on every item's JSON face and `ledger:claimDigest` on its Turtle face, and
   `if_claim_digest=` on close (ledger #5487). A close can now say "only if nobody has claimed
   it since I looked": the close's update checks the claim digest in its first operation, so a

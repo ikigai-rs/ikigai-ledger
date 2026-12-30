@@ -1278,3 +1278,32 @@ fn nothing_was_read_is_its_own_sentence() {
     assert!(!text.contains(", and nothing was read"), "{text}");
     assert!(text.contains("application/json. Nothing was read"), "{text}");
 }
+
+/// The ceiling, measured (ledger #5496): how many comments an item holds before the list of
+/// its comment keys alone passes a store bound of 256 KiB, scaled to the default 16 MiB.
+/// Run with `--ignored --nocapture`; it states a number and asserts none.
+#[test]
+#[ignore = "a measurement: run it by hand"]
+fn measure_the_ceiling() {
+    const BOUND: u64 = 256 * 1024;
+    let kernel = kernel_bounded(BOUND);
+    append(&kernel, "Many comments", &[]);
+    let mut count = 0;
+    loop {
+        for _ in 0..25 {
+            sink(&kernel, PAGE, &[("item", "1"), ("content", "c")]);
+            count += 1;
+        }
+        let read = try_as(&kernel, &reader(), Verb::Source, PAGE, &[("item", "1"), ("limit", "1")]);
+        if read.is_err() {
+            let per = BOUND as f64 / count as f64;
+            println!(
+                "refused at {count} comments under {BOUND} bytes: about {per:.0} bytes a key, \
+                 so about {:.0} comments under 16 MiB",
+                (16 * 1024 * 1024) as f64 / per
+            );
+            break;
+        }
+        assert!(count < 20_000);
+    }
+}

@@ -4248,7 +4248,10 @@ pub struct CommentPage {
 ///
 /// ★ **The page is chosen before any text is read.** Only the chosen comments' fields and
 /// checkpoints are read (`load_comments_among`), so an item whose comments hold megabytes
-/// answers a page in the time its keys take to sort.
+/// answers a page in the time its keys take to sort. Their lengths come first, and they are
+/// loaded newest first, a little at a time, only as many as can fill the page, so the load
+/// stays under the store's answer bound however large the comments are. A comment over that
+/// bound alone, or keys over it (about 54,000 comments at 16 MiB), are refused by name.
 ///
 /// `size` is a comment's cost against `max_bytes`; the JSON face passes the bytes it writes
 /// for the comment, so the answer is bounded. `next` is the last comment chosen, or the last
@@ -4288,7 +4291,7 @@ pub async fn comment_page(
                 name: "item".to_string(),
                 detail: format!(
                     "`{item}` has too many comments to page here: the list of its comments \
-                     alone is larger than this store answers (about 53,000 comments under \
+                     alone is larger than this store answers (about 54,000 comments under \
                      the store's default bound of 16 MiB). Nothing was read"
                 ),
             }

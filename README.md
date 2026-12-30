@@ -1605,9 +1605,19 @@ Turtle face is the page's comments.
   older comment repeats or is skipped.
 - **The page is chosen before any text is read.** One query reads the item's comments' keys
   (revision, time, IRI) in the item's own order, and no text; the page is cut from that list,
-  and a second read takes every field of the chosen comments alone, their checkpoints
-  included. Leaving out megabytes of other comments, or hundreds of checkpoints, costs their
-  keys, not their text. `total` is the length of the same list, so it and the pages agree.
+  and a second read takes the lengths of the chosen comments' text, without the text. Only
+  then are the comments' fields read, their checkpoints included, newest first and a little
+  at a time, as many as can fill the page: a comment the lengths already put past `max-bytes`
+  is never loaded. Leaving out megabytes of other comments, or hundreds of checkpoints, costs
+  their keys, not their text, and twenty comments of 900 KB page as well as twenty short ones.
+  `total` is the length of the same list, so it and the pages agree.
+- **The ceiling.** Every page reads the keys of all the item's comments, and the store bounds
+  each answer (16 MiB by default; a grant can lift it). A key costs about 308 bytes, so an
+  item pages up to about 54,000 comments (measured: a 256 KiB bound refused the keys at 850
+  comments; `measure_the_ceiling` in `tests/comment_page.rs`). Past it a page is refused as
+  InvalidArgument `item`, saying the item has too many comments to page here. A single
+  comment larger than the store's bound (a host may set one below a comment's 1 MiB) is
+  refused naming that comment, as too large to read here.
 - **Data written around the Sink.** A comment with two bodies, two times or two revisions (only
   a write that did not go through this ledger's Sink makes one) is one comment, at the place its
   first row gives it, on the page and in the item's own document alike. A comment whose time
@@ -1621,7 +1631,7 @@ Turtle face is the page's comments.
   page's size, not a limit on the answer.
 - `before` naming a comment of another item, or none, is refused (InvalidArgument `before`), as
   are an empty `before=`, a `limit` outside 1 to 250 and a `max-bytes` that is not a whole
-  number from 1. Every refusal says that nothing was read. An item deleted while its page is
+  number from 1. Every refusal says, in its own sentence, that nothing was read. An item deleted while its page is
   read is not found, never an empty page.
 - `decision` and `note`, which share `comment`'s code, answer no Source.
 - A page is cached on its ledger's graph, like the listings, and recomputed after any write to
