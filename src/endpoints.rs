@@ -6158,10 +6158,18 @@ async fn comment_page(
         .map(str::trim)
         .filter(|b| !b.is_empty());
     let item = require_item(client, inv.inline_str("item")?).await?;
-    let page = model::comment_page(client, &item.iri, before, limit, max_bytes, |c| {
-        c.body.len() as u64
-    })
-    .await?;
+    // ★ What a comment costs against `max-bytes` (ledger #5496): the bytes the face writes for
+    // it, every field included, and the comma between two. The JSON answer is then at most
+    // `max-bytes` and its small envelope, unless one comment alone is larger. The plain face
+    // counts its own lines; Turtle counts the JSON's, a guide there and not a limit.
+    let plain_face = want == PLAIN;
+    let size = |comment: &model::Comment| -> u64 {
+        if plain_face {
+            return comment.render().len() as u64;
+        }
+        serde_json::to_vec(&json::page_comment(comment)).map_or(u64::MAX, |b| b.len() as u64 + 1)
+    };
+    let page = model::comment_page(client, &item.iri, before, limit, max_bytes, size).await?;
     if want == JSON {
         let doc = json::CommentPage {
             schema: json::SCHEMA,

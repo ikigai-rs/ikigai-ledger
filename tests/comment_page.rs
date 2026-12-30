@@ -152,8 +152,15 @@ fn a_page_is_bounded_by_limit_and_bytes_and_its_comments_are_the_items_own() {
     assert_eq!(page["comments"].as_array().unwrap(), &expected);
     assert_eq!(page["next"], expected[2]["id"]);
 
-    // 250 bytes holds two 104-byte texts, not three; 1 byte still holds one.
-    let (page, _) = json(&kernel, PAGE, &[("item", "1"), ("max-bytes", "250")]);
+    // A comment costs the bytes its JSON takes and a comma: max-bytes of two comments and
+    // most of a third holds two, not three; 1 byte still holds one.
+    let cost = |c: &serde_json::Value| serde_json::to_string(c).unwrap().len() + 1;
+    let two = cost(&expected[0]) + cost(&expected[1]) + cost(&expected[2]) - 1;
+    let (page, _) = json(
+        &kernel,
+        PAGE,
+        &[("item", "1"), ("max-bytes", &two.to_string())],
+    );
     assert_eq!(ids(&page["comments"]).len(), 2);
     let (page, _) = json(&kernel, PAGE, &[("item", "1"), ("max-bytes", "1")]);
     assert_eq!(ids(&page["comments"]).len(), 1);
@@ -867,4 +874,86 @@ fn a_page_reads_the_checkpoints_of_its_own_comments_only() {
         "every checkpoint but the last is superseded"
     );
     assert_eq!(got, expected);
+}
+
+/// What a JSON page holds besides its comments: `schema`, `ledger`, `item`, `total`, the
+/// brackets and `next`, two IRIs at most. Generous on purpose: it is a bound, not a size.
+const ENVELOPE: usize = 512;
+
+/// Read every page with `extra` and check each JSON answer is within `max_bytes` and the
+/// envelope, unless it is one comment alone; hand back the pages' sizes.
+fn every_page_within(kernel: &Kernel, item: &str, max_bytes: usize) -> Vec<usize> {
+    let bytes = max_bytes.to_string();
+    let extra = [("max-bytes", bytes.as_str())];
+    let mut before: Option<String> = None;
+    let mut sizes = Vec::new();
+    let mut seen = 0;
+    loop {
+        let mut args = vec![("item", item)];
+        args.extend_from_slice(&extra);
+        if let Some(before) = &before {
+            args.push(("before", before));
+        }
+        let (page, size) = json(kernel, PAGE, &args);
+        let held = ids(&page["comments"]).len();
+        seen += held;
+        assert!(
+            size <= max_bytes + ENVELOPE || held == 1,
+            "a page of {held} comments answered {size} bytes for max-bytes={max_bytes}"
+        );
+        sizes.push(size);
+        match page["next"].as_str() {
+            Some(next) => before = Some(next.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(seen, item_order(kernel, item).len());
+    sizes
+}
+
+/// ★ `max-bytes` bounds the JSON answer (ledger #5496): each comment is counted as the JSON
+/// writes it, every field included. It counted the text before encoding, so quotes (each
+/// written as two bytes), a long `author` and checkpoints all passed it.
+#[test]
+fn max_bytes_bounds_the_json_answer() {
+    let kernel = kernel();
+    // Quotes: 400 KB of them is 800 KB of JSON, so two are past the default 1 MiB.
+    append(&kernel, "Quotes", &[]);
+    for _ in 0..3 {
+        sink(
+            &kernel,
+            PAGE,
+            &[("item", "1"), ("content", &"\"".repeat(400_000))],
+        );
+    }
+    let sizes = every_page_within(&kernel, "1", 1_048_576);
+    assert_eq!(sizes.len(), 3, "one comment a page: {sizes:?}");
+
+    // A long author on short comments.
+    append(&kernel, "Authors", &[]);
+    let author = "a".repeat(100_000);
+    for n in 0..20 {
+        sink(
+            &kernel,
+            PAGE,
+            &[
+                ("item", "2"),
+                ("content", &format!("short {n}")),
+                ("author", &author),
+            ],
+        );
+    }
+    let sizes = every_page_within(&kernel, "2", 1_048_576);
+    assert!(sizes.len() >= 2, "{sizes:?}");
+
+    // Checkpoints: their fields count too.
+    append(&kernel, "Checkpoints", &[]);
+    checkpoints_on(&kernel, "3", 3, 450);
+    let sizes = every_page_within(&kernel, "3", 20_000);
+    assert!(sizes.len() > 1, "{sizes:?}");
+
+    // One comment larger than max-bytes comes whole, alone on its page.
+    let (page, size) = json(&kernel, PAGE, &[("item", "1"), ("max-bytes", "10")]);
+    assert_eq!(ids(&page["comments"]).len(), 1);
+    assert!(size > 800_000);
 }

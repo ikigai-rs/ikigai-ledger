@@ -5,11 +5,14 @@
 ### Added
 
 - A page of one item's comments (ledger #5496): `comment` answers Source with `item`, `limit`
-  (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (default 1048576), newest
-  first, in exactly the reverse of the item's own order. JSON (`schema` 1) carries `ledger`,
+  (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (default 1048576, each
+  comment counted as the face writes it, so it bounds the JSON answer), newest first, in
+  exactly the reverse of the item's own order. JSON (`schema` 1) carries `ledger`,
   `item`, `total`, `comments` (as the item's JSON writes them) and `next`; plain and Turtle
-  faces too. The page is chosen by the comments' keys before any text is read, so an item with
-  megabytes of comments answers a page in the time its keys take. It needs the grant that reads
+  faces too. The page is chosen by the comments' keys before any text or checkpoint is read,
+  so an item with megabytes of comments answers a page in the time its keys take. A comment
+  with two values of an order key (written around the Sink) is listed once, on the page and
+  in the item's own document. It needs the grant that reads
   the item. `item:{id}` takes `comments=all|last|none` with the meaning, default and refusals it
   has on `items`; without it the answer is unchanged. `decision` gains no Source. An older
   ledger refuses Source on `comment` as unsupported. Tests: `tests/comment_page.rs`.

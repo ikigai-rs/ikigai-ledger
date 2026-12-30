@@ -1590,7 +1590,7 @@ source urn:iki:ledger:comment item=12 before=urn:iki:ledger:default:comment:01mâ
 | `item` | the item, in every spelling the comment Sink takes (required) |
 | `limit` | at most this many comments, 1 to 250 (default 50) |
 | `before` | a comment's IRI, the `next` of the page before: only comments older than it |
-| `max-bytes` | at most this many bytes of comment text (default 1048576); the page ends before the comment that would pass it, and always holds at least one |
+| `max-bytes` | at most this many bytes of comments (default 1048576), each counted as the face writes it; the page ends before the comment that would pass it, and always holds at least one |
 
 The JSON face (`schema` 1) is `ledger`, `item` (its IRI), `total` (every comment on the item),
 `comments` (each exactly as the item's own JSON writes it) and `next` (the `before` of the next
@@ -1603,11 +1603,26 @@ Turtle face is the page's comments.
   document lists them (see "Commit order"), ties included, and `before` is a position in that
   order. A comment written while somebody pages is newer than every page already read, so no
   older comment repeats or is skipped.
-- **The page is chosen before any text is read.** One query sorts the item's comments by their
-  keys (revision, time, IRI) and keeps `limit + 1` IRIs; a second reads every field of those
-  alone. Leaving out megabytes of other comments costs their keys, not their text.
+- **The page is chosen before any text is read.** One query reads the item's comments' keys
+  (revision, time, IRI) in the item's own order, and no text; the page is cut from that list,
+  and a second read takes every field of the chosen comments alone, their checkpoints
+  included. Leaving out megabytes of other comments, or hundreds of checkpoints, costs their
+  keys, not their text. `total` is the length of the same list, so it and the pages agree.
+- **Data written around the Sink.** A comment with two bodies, two times or two revisions (only
+  a write that did not go through this ledger's Sink makes one) is one comment, at the place its
+  first row gives it, on the page and in the item's own document alike. A comment whose time
+  cannot be read is left out of both, and not counted.
+- **What `max-bytes` bounds.** On the JSON face each comment counts the bytes the JSON writes
+  for it, every field included (its author, its checkpoint, the escapes of its text), and a
+  comma: the answer is at most `max-bytes` plus a small fixed envelope (`schema`, `ledger`,
+  `item`, `total`, `next`), except when a single comment is larger than `max-bytes`, which comes
+  whole, alone on its page. On the plain face a comment counts its own lines as that face
+  writes them, and on the Turtle face it counts its JSON: there `max-bytes` is a guide to the
+  page's size, not a limit on the answer.
 - `before` naming a comment of another item, or none, is refused (InvalidArgument `before`), as
-  are a `limit` outside 1 to 250 and a `max-bytes` that is not a whole number from 1.
+  are an empty `before=`, a `limit` outside 1 to 250 and a `max-bytes` that is not a whole
+  number from 1. Every refusal says that nothing was read. An item deleted while its page is
+  read is not found, never an empty page.
 - `decision` and `note`, which share `comment`'s code, answer no Source.
 - A page is cached on its ledger's graph, like the listings, and recomputed after any write to
   that ledger, a new comment included.
