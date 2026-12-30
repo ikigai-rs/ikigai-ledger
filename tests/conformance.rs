@@ -317,6 +317,8 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
                 .arg("item", &item)
                 .arg("content", "a comment from the conformance walk"),
         )
+        // A page of the same item's comments (ledger #5496).
+        .fixture(Fixture::new("ledger-comment", Verb::Source).arg("item", &item))
         .fixture(
             Fixture::new("ledger-decision", Verb::Sink)
                 .arg("item", &item)
