@@ -484,13 +484,13 @@ impl Endpoint for CountsEndpoint {
         "ledger-counts"
     }
     fn describe(&self) -> Description {
-        read_scopes(Description::new("ledger-counts")
+        shared_by_scope_set(read_scopes(Description::new("ledger-counts")
             .title("Daily open and closed item counts")
             .summary("UTC end-of-day counts from the first filed item through today (today is provisional). Closed items without closedAt require the explicit backfill command. Turtle observations through the latest backfilled close day carry closedAtSource backfill (approximate). all = open + closed. Reopen history is retained from this release onward.")
             .verb(Verb::Source).verb(Verb::Meta)
             .input(ledger_arg("counts"))
             .input(ArgSpec::new("days").summary("Only the most recent N UTC days; a positive integer.").class(v::ext::XSD_INTEGER).optional())
-            .input(ArgSpec::new("as").summary("Representation media type.").class(v::ext::XSD_STRING).one_of(FACES).default_value(CSV).optional()).output(CSV).output(TURTLE))
+            .input(ArgSpec::new("as").summary("Representation media type.").class(v::ext::XSD_STRING).one_of(FACES).default_value(CSV).optional()).output(CSV).output(TURTLE)))
     }
 }
 

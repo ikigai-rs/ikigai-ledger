@@ -904,32 +904,34 @@ impl Endpoint for LifecycleEndpoint {
                 .one_of(self.lifecycles.names())
                 .binding()
         };
-        Description::new("ledger-lifecycle")
-            .title("A lifecycle")
-            .summary(
-                "The legal states of an item, in order: which are in flight (worked under a \
+        shared_by_scope_set(
+            Description::new("ledger-lifecycle")
+                .title("A lifecycle")
+                .summary(
+                    "The legal states of an item, in order: which are in flight (worked under a \
                  claim) and, for every other state, the drain that owns an item parked there. \
                  `filed` is the state of an item that holds none, and a lifecycle may declare \
                  which moves are legal. Each ledger uses one, fixed by the host; \
                  `urn:iki:ledger:{ledger}:item:{id}:state` enforces it.",
-            )
-            .verb(Verb::Meta)
-            .action(
-                ikigai_core::ActionSpec::new(Verb::Source)
-                    .summary("The states, in order, with what each one means.")
-                    .requires(CAP_READ)
-                    .input(name_input())
-                    .input(as_arg(&FACES))
-                    .output(PLAIN)
-                    .output(TURTLE),
-            )
-            .action(
-                ikigai_core::ActionSpec::new(Verb::Exists)
-                    .summary("Whether this host offers a lifecycle by that name.")
-                    .requires(CAP_READ)
-                    .input(name_input())
-                    .output(PLAIN),
-            )
+                )
+                .verb(Verb::Meta)
+                .action(
+                    ikigai_core::ActionSpec::new(Verb::Source)
+                        .summary("The states, in order, with what each one means.")
+                        .requires(CAP_READ)
+                        .input(name_input())
+                        .input(as_arg(&FACES))
+                        .output(PLAIN)
+                        .output(TURTLE),
+                )
+                .action(
+                    ikigai_core::ActionSpec::new(Verb::Exists)
+                        .summary("Whether this host offers a lifecycle by that name.")
+                        .requires(CAP_READ)
+                        .input(name_input())
+                        .output(PLAIN),
+                ),
+        )
     }
 }
 
@@ -1336,7 +1338,7 @@ impl Endpoint for DoctorEndpoint {
     }
 
     fn describe(&self) -> Description {
-        read_scopes(
+        shared_by_scope_set(read_scopes(
             Description::new("ledger-doctor")
                 .title("What is structurally wrong with a ledger")
                 .summary(
@@ -1364,6 +1366,6 @@ impl Endpoint for DoctorEndpoint {
                 .input(as_arg(&STATE_FACES))
                 .output(PLAIN)
                 .output(JSON),
-        )
+        ))
     }
 }

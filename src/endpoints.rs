@@ -2131,6 +2131,31 @@ fn read_scopes(desc: Description) -> Description {
         .fold(desc, |desc, scope| desc.requires(*scope))
 }
 
+/// Declare `desc`'s `Source` principal-independent: shared by scope set (ledger #5017,
+/// `docs/design/shared-answers-by-scope.md` in `ikigai-gonk`). The kernel keys the answer by
+/// the caller's scope set WITHOUT the principal and invokes the endpoint under that
+/// capability, so below it `principal()` is `None` and `acts_as` is false for everyone.
+///
+/// ★ Declare only a read whose whole sub-request path never reads who asks. The declared set
+/// is held by `declared_scope_set_reads_are_the_listed_ones` in `tests/shared_answers.rs`:
+/// adding or removing one fails it until the list there changes too.
+///
+/// A flat description (verbs, inputs and `requires` declared once) gets an explicit `Source`
+/// action built from exactly what it already synthesized, so the floor and the inputs stay
+/// as they were: a per-verb action REPLACES the flat fields for its verb.
+pub(crate) fn shared_by_scope_set(mut desc: Description) -> Description {
+    if let Some(source) = desc.actions.iter_mut().find(|a| a.verb == Verb::Source) {
+        source.sharing = Some(ikigai_core::Sharing::ScopeSet);
+        return desc;
+    }
+    let source = desc
+        .action_specs()
+        .into_iter()
+        .find(|a| a.verb == Verb::Source)
+        .expect("a description declared shared by scope set declares Source");
+    desc.action(source.shared_by_scope_set())
+}
+
 /// [`READ_SCOPES`] on one explicitly-authored action — `item:{id}`, which cannot declare
 /// flatly because its `Source` and `Exists` read where its `Sink` writes and its `Delete`
 /// deletes.
@@ -2685,12 +2710,12 @@ impl Endpoint for ItemsEndpoint {
                 .optional(),
         )
         .input(as_arg(&READ_FACES));
-        read_scopes(
+        shared_by_scope_set(read_scopes(
             shape_args(described)
                 .output(PLAIN)
                 .output(TURTLE)
                 .output(JSON),
-        )
+        ))
     }
 }
 
@@ -2767,7 +2792,7 @@ impl Endpoint for CountEndpoint {
     }
 
     fn describe(&self) -> Description {
-        read_scopes(
+        shared_by_scope_set(read_scopes(
             filter_inputs(
                 Description::new("ledger-count")
                     .title("How many items match")
@@ -2784,7 +2809,7 @@ impl Endpoint for CountEndpoint {
             .input(as_arg(&COUNT_FACES))
             .output(PLAIN)
             .output(JSON),
-        )
+        ))
     }
 }
 
@@ -3622,7 +3647,7 @@ impl Endpoint for ItemEndpoint {
                 .class(v::ext::XSD_STRING)
                 .binding()
         };
-        Description::new("ledger-item")
+        shared_by_scope_set(Description::new("ledger-item")
             .title("One ledger item")
             .summary(
                 "Read an item with its comments and links, edit its fields, or delete it \
@@ -3730,7 +3755,7 @@ impl Endpoint for ItemEndpoint {
                     .output(JSON)
                     .output(PLAIN),
                 CAP_DELETE,
-            ))
+            )))
     }
 }
 
@@ -10420,34 +10445,36 @@ impl Endpoint for PolicyEndpoint {
                 .class(v::ext::XSD_STRING)
                 .binding()
         };
-        Description::new("ledger-policy")
-            .title("An ordering policy")
-            .summary(
-                "What one `urn:iki:ledger:next` policy weighs, and in what order. A policy \
+        shared_by_scope_set(
+            Description::new("ledger-policy")
+                .title("An ordering policy")
+                .summary(
+                    "What one `urn:iki:ledger:next` policy weighs, and in what order. A policy \
                  is a resource rather than a config key so the manifold advertises which \
                  orderings exist, and so one can be versioned, diffed and handed to another \
                  host.",
-            )
-            .verb(Verb::Meta)
-            // Per-verb, because the two verbs really do serve different faces: `Exists`
-            // answers `true` in text/plain and nothing else, and declaring the graph face
-            // on it would promise a Turtle document that no `as=` could ever produce.
-            .action(
-                ikigai_core::ActionSpec::new(Verb::Source)
-                    .summary("What this policy weighs, and in what order.")
-                    .requires(CAP_READ)
-                    .input(name_input())
-                    .input(as_arg(&FACES))
-                    .output(PLAIN)
-                    .output(TURTLE),
-            )
-            .action(
-                ikigai_core::ActionSpec::new(Verb::Exists)
-                    .summary("Whether this host offers a policy by that name.")
-                    .requires(CAP_READ)
-                    .input(name_input())
-                    .output(PLAIN),
-            )
+                )
+                .verb(Verb::Meta)
+                // Per-verb, because the two verbs really do serve different faces: `Exists`
+                // answers `true` in text/plain and nothing else, and declaring the graph face
+                // on it would promise a Turtle document that no `as=` could ever produce.
+                .action(
+                    ikigai_core::ActionSpec::new(Verb::Source)
+                        .summary("What this policy weighs, and in what order.")
+                        .requires(CAP_READ)
+                        .input(name_input())
+                        .input(as_arg(&FACES))
+                        .output(PLAIN)
+                        .output(TURTLE),
+                )
+                .action(
+                    ikigai_core::ActionSpec::new(Verb::Exists)
+                        .summary("Whether this host offers a policy by that name.")
+                        .requires(CAP_READ)
+                        .input(name_input())
+                        .output(PLAIN),
+                ),
+        )
     }
 }
 
@@ -10696,7 +10723,7 @@ impl Endpoint for LedgersEndpoint {
     }
 
     fn describe(&self) -> Description {
-        read_scopes(
+        shared_by_scope_set(read_scopes(
             Description::new("ledger-ledgers")
                 .title("Which ledgers exist")
                 .summary(
@@ -10714,7 +10741,7 @@ impl Endpoint for LedgersEndpoint {
                 .output(PLAIN)
                 .output(TURTLE)
                 .output(JSON),
-        )
+        ))
     }
 }
 
