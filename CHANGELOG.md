@@ -60,6 +60,22 @@
   Tests: `tests/checkpoint.rs`, `tests/checkpoint_in_update.rs`.
 - The in-crate shape checker reads `sh:minLength`, `sh:maxLength` and `sh:pattern`.
 
+### Changed
+
+- The list of ledgers (`urn:iki:ledger:ledgers`) counts each row's `ready` as the open subjects
+  less the open subjects held back (ledger #5503, `select::ready_exceptions`), instead of reading
+  the IRI of every open item. What the list answers does not change, and every fallback to the
+  whole read stays with its refusals (a `blocks` cycle, a ready condition with an open party, an
+  open item with two `deferred` values). Ready conditions are read only when the ledger has one.
+  After a write, one ledger of 26,000 items (3 in 4 open) lists in 127 ms, was 262 ms; with 1 in
+  25 open, 95 ms, was 135 ms; with a ready condition on 1 item in 10, 250 ms, was 352 ms (Apple
+  silicon, release build, medians of 9; `docs/next-profile.md`). `tests/read_cost.rs`: the list
+  makes more store requests (81, was 66, cold over 8 items per ledger) and reads fewer rows (70,
+  was 105). `next` is unchanged. `items` and `open` are computed as before. Tests:
+  `tests/ledgers_ready_oracle.rs` now also runs other seeds and damaged data (an item losing its
+  title, number or type, a stray open subject, two `deferred` values, two claims, a link to a
+  missing item, an item with both statuses).
+
 ### Fixed
 
 - An item holding more than one value of a single-valued field reads the same whatever order
