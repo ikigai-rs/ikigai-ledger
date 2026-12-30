@@ -406,6 +406,26 @@ fn script() -> Vec<Step> {
             at("item:1:notes"),
             &[("epoch", "1")],
         ),
+        // A checkpoint by that claim's holder (ledger #5456), and the next one's read of it.
+        step(
+            "ledger-checkpoint",
+            Verb::Sink,
+            at("checkpoint"),
+            &[
+                ("item", "#1"),
+                ("epoch", "1"),
+                (
+                    "content",
+                    r#"{"by": "agent", "status": "Half done.", "work": "none", "next": "Finish it."}"#,
+                ),
+            ],
+        ),
+        step(
+            "ledger-item-checkpoint",
+            Verb::Source,
+            at("item:1:checkpoint"),
+            &[],
+        ),
         step("ledger-claim", Verb::Delete, at("claim"), &[("item", "#1")]),
         // The flight seams (ledger #775): a state read and a real transition, and the three
         // assertions a loop checks after a step — all under the same grant list.
