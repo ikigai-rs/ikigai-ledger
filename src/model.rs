@@ -293,6 +293,9 @@ pub struct Item {
     pub title: String,
     /// The derived digest of the six replaceable fields, absent for ambiguous data.
     pub digest: Option<String>,
+    /// The derived digest of who holds the item and what it awaits (ledger #5487): holder,
+    /// principal, claim epoch and awaiting, never the lease's end. Absent for ambiguous data.
+    pub claim_digest: Option<String>,
     /// Everything after the first blank line of what was filed.
     pub body: String,
     /// Open or closed.
@@ -671,6 +674,9 @@ impl Item {
         push(v::ext::TITLE, plain(&self.title));
         if let Some(digest) = &self.digest {
             push(v::DIGEST, plain(digest));
+        }
+        if let Some(digest) = &self.claim_digest {
+            push(v::CLAIM_DIGEST, plain(digest));
         }
         if !self.body.is_empty() {
             push(v::BODY, plain(&self.body));
@@ -4295,11 +4301,60 @@ pub(crate) const DIGEST_FIELDS: [(&str, &str); 6] = [
 ];
 pub(crate) const DIGEST_VERSION: &str = "ledger-digest/1";
 
-fn item_digest(rows: &[&Row]) -> Option<String> {
+/// The claim digest's fields (ledger #5487), framed exactly as [`DIGEST_FIELDS`] are under
+/// [`CLAIM_DIGEST_VERSION`]: the version string, then for each field in this order its
+/// lexical value's length in Unicode scalar values, a colon, and the value, an absent field
+/// being the empty string. The lease's end is left out, so a renewal does not move it.
+///
+/// ```
+/// use sha2::{Digest, Sha256};
+/// // An unclaimed item: every field absent.
+/// let framed = "ledger-claim-digest/10:0:0:0:";
+/// assert_eq!(
+///     format!("sha256:{:x}", Sha256::digest(framed)),
+///     ikigai_ledger::model::claim_digest_of(&[None, None, None, None]),
+/// );
+/// // A claim: the JSON face's `claim.holder`, `claim.principal`, `claim.epoch` (in
+/// // decimal), and `awaiting` as its IRI: `dispatcher` is urn:iki:ledger:awaiting:dispatcher
+/// // and `person` is urn:iki:ledger:awaiting:person.
+/// let framed = "ledger-claim-digest/16:worker0:1:30:";
+/// assert_eq!(
+///     format!("sha256:{:x}", Sha256::digest(framed)),
+///     ikigai_ledger::model::claim_digest_of(&[Some("worker"), None, Some("3"), None]),
+/// );
+/// ```
+pub(crate) const CLAIM_DIGEST_FIELDS: [(&str, &str); 4] = [
+    ("holder", v::CLAIMED_BY),
+    ("principal", v::CLAIM_PRINCIPAL),
+    ("epoch", v::CLAIM_EPOCH),
+    ("awaiting", v::AWAITING),
+];
+pub(crate) const CLAIM_DIGEST_VERSION: &str = "ledger-claim-digest/1";
+
+/// The claim digest of these lexical values, in [`CLAIM_DIGEST_FIELDS`] order: what a client
+/// in another language computes from an item's JSON face to check `claim_digest`.
+pub fn claim_digest_of(values: &[Option<&str>; 4]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    hash.update(DIGEST_VERSION);
-    for (field, _) in DIGEST_FIELDS {
+    hash.update(CLAIM_DIGEST_VERSION);
+    for value in values {
+        let value = value.unwrap_or("");
+        hash.update(value.chars().count().to_string());
+        hash.update(b":");
+        hash.update(value);
+    }
+    format!("sha256:{:x}", hash.finalize())
+}
+
+fn item_digest(rows: &[&Row]) -> Option<String> {
+    framed_digest(rows, DIGEST_VERSION, &DIGEST_FIELDS)
+}
+
+fn framed_digest(rows: &[&Row], version: &str, fields: &[(&str, &str)]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(version);
+    for (field, _) in fields {
         let binding = rows.first()?.get(field);
         if rows.iter().skip(1).any(|r| r.get(field) != binding) {
             return None;
@@ -4378,6 +4433,7 @@ fn item_from_rows(rows: &[&Row]) -> Option<Item> {
         number: row.get("number")?.as_i64()?,
         title: row.get("title")?.value.clone(),
         digest: item_digest(rows),
+        claim_digest: framed_digest(rows, CLAIM_DIGEST_VERSION, &CLAIM_DIGEST_FIELDS),
         body: row.get("body").map(|b| b.value.clone()).unwrap_or_default(),
         open: row.get("status")?.value == v::OPEN,
         closed_reason: row
@@ -4541,6 +4597,7 @@ mod tests {
             number: 12,
             title: "Fix the thing".to_string(),
             digest: None,
+            claim_digest: None,
             body: "It is broken.".to_string(),
             open: true,
             closed_reason: None,

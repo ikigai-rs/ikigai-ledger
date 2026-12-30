@@ -366,6 +366,10 @@ pub struct Item {
     /// Send as `if_digest` on edit, close, reopen or Delete. Null for ambiguous fields.
     #[serde(default)]
     pub digest: Option<String>,
+    /// Send as `if_claim_digest` on close (ledger #5487): who holds the item and what it
+    /// awaits, under ledger-claim-digest/1. Null for ambiguous fields.
+    #[serde(default)]
+    pub claim_digest: Option<String>,
     /// The rest; `""` when there is none.
     pub body: String,
     /// `open` or `closed`.
@@ -1486,6 +1490,7 @@ pub(crate) fn item(
         kind: item.kind.clone(),
         title: item.title.clone(),
         digest: item.digest.clone(),
+        claim_digest: item.claim_digest.clone(),
         body: if shape.body {
             String::new()
         } else {
