@@ -559,7 +559,8 @@ fn measure_the_json_reads_with_checkpoints() {
         }
     }
     let json = ("as", "application/json");
-    let reads: [(&str, String, Vec<(&str, &str)>); 5] = [
+    type Read<'a> = (&'a str, String, Vec<(&'a str, &'a str)>);
+    let reads: [Read; 5] = [
         ("item:1", at("item:1"), vec![json]),
         (
             "items comments=all",
