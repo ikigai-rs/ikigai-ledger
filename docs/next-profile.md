@@ -788,8 +788,8 @@ An operator with about 26,300 items reported that reading the list of ledgers
   reason: tried in review, that took 13.7 s.
 - **Cached for unwritten ledgers.** Every small read is a kernel sub-request that names no
   instant. The standing-offers query named it (`FILTER(?live > now)`), so it was a new query
-  at every instant and never a cache hit; it now compares a place's end in Rust, for `next`
-  too. A ledger nobody wrote to answers every read of its row from the kernel's cache.
+  at every instant and never a cache hit; the list now uses a form that compares a place's end in Rust
+  (`wait::standing_offers_uncut`); `next` keeps its query word for word. A ledger nobody wrote to answers every read of its row from the kernel's cache.
 - **No kept state.** The first round kept each ledger's count with a tape of the reads it came
   from (`Tape`, `ReadyMemo`). With small reads, an unwritten ledger's row costs about 2.1 ms
   (5,000 items, every read a cache hit), four of them about 8.5 ms of a 310 ms read: the most
@@ -858,7 +858,6 @@ one after the other on 2026-12-30.
 
 ### `next` is not slower
 
-`next` reads nothing new; only its standing-offers query changed (the place's end compared in
-Rust), and nothing is hashed. `measure_next`, 20,000 items, quiet, three runs, same machine,
+`next` runs main's code: its queries are unchanged and nothing is hashed. `measure_next`, 20,000 items, quiet, three runs, same machine,
 2026-12-30: main's offers query 478, 473 and 471 ms; this change 473, 471 and 471 ms. At 1,000
 and 5,000 items the runs overlap too (58 to 62 ms, 141 to 148 ms).

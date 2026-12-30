@@ -1508,20 +1508,39 @@ pub(crate) async fn standing_offers(
     client: &StoreClient<'_, '_>,
     now: u64,
 ) -> Result<Vec<Standing>> {
+    standing_offers_with(client, now, true).await
+}
+
+/// [`standing_offers`] whose query names no instant (ledger #5467): a place's end is compared in
+/// Rust, so the query is the same at every instant and the kernel's cache answers it for a ledger
+/// nobody wrote to. The same offers. For the list of ledgers; `next` keeps the form above.
+pub(crate) async fn standing_offers_uncut(
+    client: &StoreClient<'_, '_>,
+    now: u64,
+) -> Result<Vec<Standing>> {
+    standing_offers_with(client, now, false).await
+}
+
+async fn standing_offers_with(
+    client: &StoreClient<'_, '_>,
+    now: u64,
+    cut_in_query: bool,
+) -> Result<Vec<Standing>> {
     // ★ "Open" is a FILTER over the union's few rows, never a pattern joined to it (ledger
     // #5009): joined, the store started from the `status open` pattern and probed the union
     // once per open item, which was 0.47 s of a 5.2 s `next` at 50,000 open items, with no
     // offer or place anywhere. As a filter it costs what the offers and places cost.
-    //
-    // ★ The place's end is compared in Rust, not in the query (ledger #5467): a query that
-    // names the instant is a new query at every instant, and the kernel cache never answers
-    // it, so the list of ledgers asked it again of every ledger nobody wrote to.
+    let (selected, cut) = if cut_in_query {
+        ("?item", format!(" . FILTER(?live > {})", datetime(now)))
+    } else {
+        ("?item ?live", String::new())
+    };
     let rows = client
         .select(&format!(
-            "SELECT DISTINCT ?item ?live WHERE {{ {} }}",
+            "SELECT DISTINCT {selected} WHERE {{ {} }}",
             client.in_graph(&format!(
                 "{{ ?item <{to}> ?to }} UNION \
-                 {{ ?place <{on}> ?item ; <{expires}> ?live }}\n\
+                 {{ ?place <{on}> ?item ; <{expires}> ?live{cut} }}\n\
                  FILTER EXISTS {{ ?item <{status}> <{open}> }}\n\
                  FILTER NOT EXISTS {{ ?item <{by}> ?held }}",
                 to = v::OFFERED_TO,

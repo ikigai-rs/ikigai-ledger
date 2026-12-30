@@ -12,8 +12,9 @@
   conditions and the standing offers, subtracted in Rust. A `blocks` cycle, a ready condition
   with an open party, or an item with more than one `deferred` value still takes the whole read,
   with its refusals word for word. Each small read is a kernel sub-request that names no
-  instant, so a ledger nobody wrote to answers them from the kernel's cache; the standing-offers
-  query no longer names the instant either, and compares a place's end in Rust. One ledger of
+  instant, so a ledger nobody wrote to answers them from the kernel's cache; the list asks the
+  standing offers in a form that names no instant and compares a place's end in Rust (`next`
+  keeps its query). One ledger of
   26,000 items, a claim, then a read of the list: 573 ms before, 260 ms after (medians of 9, same
   machine). The list answers the same fields and numbers on every face, for every caller, and an
   offer that runs out still changes `ready` at its end. Tests: `tests/ledgers_ready_oracle.rs`

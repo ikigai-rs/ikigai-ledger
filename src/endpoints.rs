@@ -10083,7 +10083,7 @@ async fn ready_count(
 ) -> Result<(usize, Option<u64>)> {
     let small = match select::ready_iris(client, kinds).await? {
         Some(mut ready) => {
-            let offers = wait::standing_offers(client, now).await?;
+            let offers = wait::standing_offers_uncut(client, now).await?;
             let offer_ends = wait::remove_offered(&mut ready, &offers, now);
             Some((ready.len(), offer_ends))
         }
