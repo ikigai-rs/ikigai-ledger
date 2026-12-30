@@ -5,6 +5,7 @@
 //! deferred, has these labels, has none of those) is a *filter*, and keeping it there is
 //! why a ranking policy can be a dozen lines instead of a rules engine.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ikigai_core::{Error, Result};
@@ -3115,20 +3116,17 @@ async fn fill_readiness_by_values(client: &StoreClient<'_, '_>, items: &mut [Ite
 async fn load_open_readiness_rows(client: &StoreClient<'_, '_>, lead: &str) -> Result<Vec<Row>> {
     // Bind open subjects before the optional joins. EXISTS preserves every stored status
     // value on a subject that also has open, including hand-edited multiple statuses.
-    // Keep the store's ordering: it decides which row supplies single-valued fields when
-    // a subject has multiple values, before items_from_rows sorts the resulting items.
-    //
-    // ⚠ So the inner select's shape is part of what `next` decides (ledger #5009). Starting it
-    // from `?item ledger:status ledger:open`, rather than filtering every item by `EXISTS`,
-    // returns the same rows a fifth faster on a ledger with four closed items per open one,
-    // but in another order: an item holding two priorities ranked by the other one, and
-    // `ranked_answer_matches_original_query` failed.
+    // The row order does not decide anything: `chosen_row` picks a single-valued field of a
+    // subject holding several values in Rust (ledger #5112). So the inner select starts from
+    // `?item ledger:status ledger:open` (ledger #5009 measured it a fifth faster than
+    // `FILTER EXISTS` on every item, on a ledger with four closed items per open one), and
+    // still binds every stored status of an open subject, hand-edited duplicates included.
     let query = format!(
         "SELECT ?item ?kind ?number ?title ?status ?priority ?deferred ?holder ?created \
          ?modified ?state ?expires ?awaiting WHERE {{ {} }} \
          ORDER BY DESC({RECENCY}) DESC(?number)",
         client.in_graph(&format!(
-            "{{ SELECT ?item ?number ?title ?status WHERE {{ {lead}{listed} {filters} }} }}\n\
+            "{{ SELECT ?item ?number ?title ?status WHERE {{ {lead}{opened} {listed} }} }}\n\
              OPTIONAL {{ ?item <{created}> ?created }}\n\
              OPTIONAL {{ ?item <{modified}> ?modified }}\n\
              OPTIONAL {{ ?item <{type_}> ?kind . FILTER(?kind != <{item_class}>) }}\n\
@@ -3149,7 +3147,7 @@ async fn load_open_readiness_rows(client: &StoreClient<'_, '_>, lead: &str) -> R
             state = v::STATE,
             expires = v::LEASE_EXPIRES,
             awaiting = v::AWAITING,
-            filters = format_args!("FILTER EXISTS {{ ?item <{}> <{}> }}", v::STATUS, v::OPEN),
+            opened = format_args!("?item <{}> <{}> .", v::STATUS, v::OPEN),
         ))
     );
     client.select(&query).await
@@ -4403,12 +4401,74 @@ fn framed_digest(rows: &[&Row], version: &str, fields: &[(&str, &str)]) -> Optio
     Some(format!("sha256:{:x}", hash.finalize()))
 }
 
+/// One row standing for all of an item's rows: for each variable, the value a subject
+/// holding several reads by (ledger #5112), chosen in Rust so that no query's row order
+/// decides it.
+///
+/// - `priority`: the most urgent, the lowest number (0 is the most urgent).
+/// - `status`: open when any value is `ledger:open`, as every open-items read selects it.
+/// - `number` and `epoch`: the smallest number.
+/// - Every other variable: the value that sorts first by its lexical form, then its datatype.
+///
+/// An item holding one value of each, which every current writer leaves, reads as before.
+/// The doctor's `priority-duplicate` lists the items this rule has to decide for priority.
+pub(crate) fn chosen_row<'a>(rows: &[&'a Row]) -> Cow<'a, Row> {
+    // An item with one value of each field is read from its row as it is, with nothing copied.
+    let Some((first, rest)) = rows.split_first() else {
+        return Cow::Owned(Row::new());
+    };
+    let mut chosen = Cow::Borrowed(*first);
+    for row in rest {
+        for (var, value) in row.iter() {
+            let replace = match chosen.get(var) {
+                None => true,
+                Some(held) => prefer(var, value, held),
+            };
+            if replace {
+                chosen.to_mut().insert(var.clone(), value.clone());
+            }
+        }
+    }
+    chosen
+}
+
+/// Whether `value` is chosen over `held` for `var` ([`chosen_row`]).
+fn prefer(var: &str, value: &sparql::Binding, held: &sparql::Binding) -> bool {
+    use std::cmp::Ordering;
+    let lexical = || {
+        (
+            value.value.as_str(),
+            value.datatype.as_deref(),
+            value.kind.as_str(),
+        ) < (
+            held.value.as_str(),
+            held.datatype.as_deref(),
+            held.kind.as_str(),
+        )
+    };
+    match var {
+        "status" => match (value.value == v::OPEN, held.value == v::OPEN) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => lexical(),
+        },
+        "priority" | "number" | "epoch" => match (value.as_i64(), held.as_i64()) {
+            (Some(a), Some(b)) if a != b => a.cmp(&b) == Ordering::Less,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            _ => lexical(),
+        },
+        _ => lexical(),
+    }
+}
+
 /// One subject's rows → an [`Item`], or `None` when the reader cannot list it: no readable
 /// number, or no readable timestamp at all — exactly what [`defects`] reports.
 fn item_from_rows(rows: &[&Row]) -> Option<Item> {
-    let row = rows
-        .iter()
+    rows.iter()
         .find(|row| row.get("number").and_then(|n| n.as_i64()).is_some())?;
+    let chosen = chosen_row(rows);
+    let row = chosen.as_ref();
     // Every distinct value of one timestamp across the rows, read or not.
     let read =
         |var: &str, predicate: &'static str, unread: &mut Vec<(&'static str, sparql::Binding)>| {

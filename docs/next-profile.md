@@ -386,11 +386,79 @@ Two more changes were measured and dropped:
   the scans below, and then failed in five runs in a row; why it passed that once was not
   determined. Making this change safe needs a rule for which value an item with several
   values ranks by that does not depend on the store's row order. That is a hub decision.
+  Ledger #5112 made that rule and then took the change: see "The readiness read from the
+  open items (ledger #5112)" below.
 - **Joining the `label`, `about` and `blocks` scans to `status open`.** It saved 0.45 s on
   `label` with four closed items per open one, and 0.05 s with one. But the store then
   starts from the open items and probes each predicate once per item, so a sparse
   predicate got slower: `about` went from 0.3 ms to 298 ms, and `blocks` from 16 ms to
   316 ms. Whether it pays depends on how dense a predicate is, so it is not a narrow fix.
+
+## The readiness read from the open items (ledger #5112)
+
+### In plain words
+
+`next`'s readiness read now starts from the open items instead of testing every item in
+the ledger for `status open`. An item holding two values of one field is read by a fixed
+rule (`chosen_row` in `src/model.rs`), so the row order no longer decides anything.
+
+On a ledger with a long closed history this saves a real share of the call: a cold `next`
+with no filter takes about 13% less at 20,000 open items with four closed for each, and
+26% less on the operator's queue (537 open, 12,888 closed). The list of ledgers, which
+runs the same read for each ledger, saves 11% and 20%. With one closed item for each open
+one it saves about 3%. A `next` narrowed by `kind=` was already cheap (ledger #5111) and
+does not change.
+
+The rule for keeping the change was: keep it if it saves at least a tenth of the whole call
+on the no-filter `next` or the list of ledgers. It does on both, at the long-history shapes.
+
+### The medians
+
+Cold calls only: each follows a write to the ledger's graph. Milliseconds, the median of 9
+calls on each side (3 runs of 3 calls, main and this branch in turns).
+
+| shape | request | main (f4661b7) ms | this branch ms | saved |
+|---|---|---:|---:|---:|
+| 20,000 open × 1 closed | `next` | 852.9 | 825.0 | 3% |
+| 20,000 open × 1 closed | `ledgers` | 925.6 | 895.4 | 3% |
+| 20,000 open × 4 closed | `next` | 1,454.0 | 1,258.2 | 13% |
+| 20,000 open × 4 closed | `ledgers` | 1,737.1 | 1,544.3 | 11% |
+| operator: 537 open, 12,888 closed | `next` | 90.2 | 66.6 | 26% |
+| operator: 537 open, 12,888 closed | `next kind=Rare limit=0` | 3.7 | 3.6 | 3% |
+| operator: 537 open, 12,888 closed | `ledgers` | 112.4 | 90.4 | 20% |
+
+The operator's shape has 24 closed items for each open one (12,888), close to the
+operator's 12,700. The fixture is `Shape::queue` from `tests/next_profile.rs` (see "The
+fixture" above), with one item of a rare kind for the operator's shape.
+
+### How it was measured
+
+- **Machine:** Apple M5 Pro (18 cores), 64 GiB of memory, macOS 27.3.1, Rust 1.100.1,
+  release profile, ikigai-core 0.5.19, ikigai-store 0.7.3, oxigraph 0.5.14, spareval 0.2.10.
+  Both builds resolved the same `Cargo.lock`. Nothing else ran on the machine while the
+  samples were taken.
+- **Main** is `f4661b7`, extracted with `git archive` into its own directory, with this
+  branch's `tests/next_profile.rs` copied in and nothing else, and built into its own target
+  directory. ⚠ The two copies build to the same crate hash, so sharing one target directory
+  can run one copy's code under the other's name; check the binary before trusting a number.
+- **The test** is `next_open_lead` in `tests/next_profile.rs`. It fills each store once under
+  `NEXT_PROFILE_DIR` and keeps it, so both builds time the same files. Each run makes one
+  untimed call of each request, then times `NEXT_PROFILE_RUNS` cold calls of each.
+- **Order:** main then this branch, three rounds, so each side has 9 samples per request.
+- Only the plain face was timed, and no warm calls: the change is in the read a cold call
+  makes, and a warm call is answered from the cache before that read.
+
+```sh
+# in each copy, with its own CARGO_TARGET_DIR, alternating main and this branch three times:
+NEXT_PROFILE_DIR=/abs/path/stores NEXT_PROFILE_RUNS=3 \
+  cargo test --release --test next_profile next_open_lead -- --ignored --nocapture --test-threads=1
+```
+
+### Not done
+
+- 50,000 open items, the JSON faces and warm calls, which the item also lists, were not timed
+  in this round's 45 minutes. The commands above time them with a larger `Shape` and
+  `("as", "application/json")` added to the requests.
 
 ## Narrowed `next` (ledger #5111)
 
