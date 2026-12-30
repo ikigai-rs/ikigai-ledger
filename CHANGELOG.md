@@ -10,7 +10,11 @@
   the most urgent value (the lowest number); for status, open when any value is open; for
   every other single-valued field, the value that sorts first. An item with one value of
   each, which every current writer leaves, reads exactly as before.
-- `next`'s readiness read starts from the open items rather than testing every item.
+- `next`'s readiness read starts from the open items rather than testing every item. A cold
+  `next` with no filter takes 13% less at 20,000 open items with four closed for each, and
+  26% less on a queue of 537 open and 12,888 closed; the list of ledgers 11% and 20% less
+  (`docs/next-profile.md`). Every answer is the same: `tests/next_open_lead_oracle.rs`
+  compares each face, filter and `limit=` with the read it replaced.
 
 ### Added
 
