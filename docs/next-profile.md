@@ -855,3 +855,10 @@ one after the other on 2026-12-30.
   times what 0.27.6's row did (64 ms in the review's measurement), which had no `ready`.
 - The first round's numbers (an x86-64 machine shared with other work) are not comparable with
   these and are left out; its "one ledger written" case wrote a triple no real write makes.
+
+### `next` is not slower
+
+`next` reads nothing new; only its standing-offers query changed (the place's end compared in
+Rust), and nothing is hashed. `measure_next`, 20,000 items, quiet, three runs, same machine,
+2026-12-30: main's offers query 478, 473 and 471 ms; this change 473, 471 and 471 ms. At 1,000
+and 5,000 items the runs overlap too (58 to 62 ms, 141 to 148 ms).
