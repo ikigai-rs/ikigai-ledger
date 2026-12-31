@@ -2214,3 +2214,157 @@ fn a_comment_too_large_to_maintain_lands_once_and_clears_the_marker() {
     let q = format!("ASK {{ GRAPH <{G}> {{ ?c ?p ?body FILTER(STRLEN(?body) = {len}) }} }}");
     assert!(select(&kernel, &q).contains("true"), "the comment landed");
 }
+
+/// Round 8, point 2: the writers main gained since the branch began, each with the switch on.
+/// A question asked, answered (a note with `answers=`) and withdrawn (a hand-back); a
+/// checkpoint; and a close with `if_claim_digest`. Each keeps the marker and leaves the sets
+/// equal to a fresh backfill.
+#[test]
+fn mains_new_writers_maintain_the_sets() {
+    let kernel = fixture(6);
+    let claim = |k: &Kernel, item: &str| {
+        sink(
+            k,
+            "urn:iki:ledger:claim",
+            &[("item", item), ("content", "worker-1")],
+        );
+    };
+    claim(&kernel, "2");
+    claim(&kernel, "4");
+    let question = std::cell::RefCell::new(String::new());
+    maintained(&kernel, "ask", |k| {
+        let answer = sink(
+            k,
+            "urn:iki:ledger:comment",
+            &[
+                ("item", "2"),
+                ("content", "Which?"),
+                ("asks", "true"),
+                ("epoch", "1"),
+            ],
+        );
+        let iri = answer
+            .split(['(', ')'])
+            .nth(1)
+            .expect("the answer names the question")
+            .to_string();
+        *question.borrow_mut() = iri;
+    });
+    maintained(&kernel, "answer", |k| {
+        try_as(
+            k,
+            &Capability::scoped(vec![
+                "urn:cap:ledger:read:default".to_string(),
+                "urn:cap:ledger:comment:default".to_string(),
+                "urn:cap:ledger:close:default".to_string(),
+                "urn:cap:ledger:claim:default".to_string(),
+                graph_read("default"),
+                graph_write("default"),
+            ])
+            .with_principal("urn:iki:gonk:passkey:dispatcher")
+            .unwrap(),
+            Verb::Sink,
+            "urn:iki:ledger:note",
+            &[
+                ("item", "2"),
+                ("epoch", "1"),
+                ("answers", question.borrow().as_str()),
+                ("content", "This one."),
+            ],
+        )
+        .unwrap();
+    });
+    maintained(&kernel, "withdraw (a hand-back ends the question)", |k| {
+        sink(
+            k,
+            "urn:iki:ledger:comment",
+            &[
+                ("item", "4"),
+                ("content", "Which?"),
+                ("asks", "true"),
+                ("epoch", "1"),
+            ],
+        );
+        sink(
+            k,
+            "urn:iki:ledger:comment",
+            &[
+                ("item", "4"),
+                ("content", "Giving up"),
+                ("handback", "true"),
+            ],
+        );
+    });
+    claim(&kernel, "5");
+    maintained(&kernel, "checkpoint", |k| {
+        let body = serde_json::json!({
+            "by": "agent",
+            "status": "Half done.",
+            "next": "Finish.",
+            "work": "none",
+        });
+        sink(
+            k,
+            "urn:iki:ledger:checkpoint",
+            &[
+                ("item", "5"),
+                ("epoch", "1"),
+                ("content", &body.to_string()),
+            ],
+        );
+    });
+    maintained(&kernel, "close with if_claim_digest", |k| {
+        let item: serde_json::Value = serde_json::from_str(&source(
+            k,
+            "urn:iki:ledger:item:5",
+            &[("as", "application/json")],
+        ))
+        .unwrap();
+        let digest = item["item"]["claim_digest"].as_str().unwrap().to_string();
+        sink(
+            k,
+            "urn:iki:ledger:close",
+            &[
+                ("item", "5"),
+                ("reason", "done"),
+                ("if_claim_digest", &digest),
+            ],
+        );
+    });
+}
+
+/// Round 8, point 2: delete and purge write their archive in batches since ledger #5513. The
+/// batches go to the graveyard (and the session graph) only, never the live graph, which holds
+/// the sets and the marker; the one live update is the commit, which names its item. So an item
+/// whose comments pass 1 MiB is deleted, then purged, with the marker kept and the sets equal to
+/// a backfill; and a live item purged at once the same.
+#[test]
+fn a_delete_and_a_purge_in_batches_maintain_the_sets() {
+    let kernel = fixture(6);
+    let big = "x".repeat(400 * 1024);
+    for _ in 0..3 {
+        sink(
+            &kernel,
+            "urn:iki:ledger:comment",
+            &[("item", "2"), ("content", &big), ("author", "a")],
+        );
+    }
+    maintained(&kernel, "a delete past 1 MiB", |k| {
+        delete(k, "urn:iki:ledger:item:2", &[]);
+    });
+    maintained(&kernel, "its purge", |k| {
+        let answer = delete(k, "urn:iki:ledger:purge", &[("content", "2")]);
+        assert!(answer.contains("destroyed"), "{answer}");
+    });
+    for _ in 0..3 {
+        sink(
+            &kernel,
+            "urn:iki:ledger:comment",
+            &[("item", "4"), ("content", &big), ("author", "a")],
+        );
+    }
+    maintained(&kernel, "a purge of a live item past 1 MiB", |k| {
+        let answer = delete(k, "urn:iki:ledger:purge", &[("content", "4")]);
+        assert!(answer.contains("destroyed"), "{answer}");
+    });
+}

@@ -1483,9 +1483,11 @@ turning the switch on later never serves a stale projection; a raw `urn:iki:stor
 be covered. One maintained item costs at most 154 of the store's 1,024 algebra nodes per update
 (`docs/design/ordered-listing.md`, "What a write costs and copies"); the cap of two was measured
 against a plain close (700 nodes). A larger write (a close with a condition, `if_digest` and a
-waiter is 1,011 nodes with its maintenance; an `about` Sink with many targets) that the store
+waiter is 1,041 nodes with its maintenance since main's guarded close, past the bound; an `about` Sink with many targets) that the store
 refuses with its maintenance, for the algebra bound or the text bound, is sent again with only
-the marker's clear: it lands as it does today, and the listing falls back. The switch is process-wide
+the marker's clear: it lands as it does today, and the listing falls back. A write that does not change
+an item's status maintains only the two modified sets: the created sets' keys never change, so
+their minute leaves are not copied; a close, reopen, state move, import or delete maintains all four. The switch is process-wide
 (the write door that clears the marker has no space to ask): a space that sets `ordered_listing`
 decides, and a space that never sets it leaves it as it is, so a second default space does not
 turn it off (`a_second_default_space_leaves_the_switch_on`). A `cursor=` over a key whose item is

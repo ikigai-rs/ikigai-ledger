@@ -594,7 +594,7 @@ fn insert(
 ///
 /// ⚠ **The cap counts items, not size.** A writer's own operations can be much larger: a `done`
 /// close of a claimed item with a close condition, sent with `if_digest` and a waiter in its
-/// queue, is 1,011 nodes WITH its maintenance (`a_conditioned_close_with_if_digest_and_a_waiter_lands`),
+/// queue, is 1,041 nodes WITH its maintenance since main's guarded close (ledger #5487), past the bound (`a_conditioned_close_with_if_digest_and_a_waiter_lands`),
 /// and an `about` Sink takes any number of targets, one operation each. Past the store's
 /// algebra or text bound the maintained update is refused before anything is written, and
 /// `sparql::update_in` sends the writer's own update again with the marker's clear in place

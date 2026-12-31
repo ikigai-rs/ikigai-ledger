@@ -233,7 +233,7 @@ close only:
 
 | Update | Nodes | Operations | Bytes | Outcome |
 |---|---|---|---|---|
-| `done` close of a claimed item with a close condition, `if_digest` and a waiter, whole | 1,011 | 33 | 68,245 | lands, maintained (`a_conditioned_close_with_if_digest_and_a_waiter_lands`) |
+| `done` close of a claimed item with a close condition, `if_digest` and a waiter, whole (since the merge of main, ledger #5487) | 1,041 | 33 | 69,667 | refused by the store, nothing written; sent again with the marker's clear, lands (`a_conditioned_close_with_if_digest_and_a_waiter_lands`) |
 | `about` Sink of 110 targets, with maintenance | 1,107 | 229 | 124,098 | refused by the store, nothing written |
 | the same, sent again with the marker's clear | 955 | 225 | 105,764 | lands, marker cleared (`an_about_sink_too_large_to_maintain_lands_and_clears_the_marker`) |
 
@@ -269,12 +269,22 @@ instead of one constant edge.
 | append (and import, which writes through it) | maintains | `append_maintains_the_sets` |
 | edit | maintains | `edit_maintains_the_sets` |
 | comment | maintains | `comment_maintains_the_sets` |
-| close, reopen | maintains | `close_and_reopen_maintain_the_sets` |
+| close, reopen | maintains all four sets (`update_moving`) | `close_and_reopen_maintain_the_sets`, `a_close_moves_the_created_sets_and_a_comment_does_not` |
 | claim, release | maintains | `claim_and_release_maintain_the_sets` |
 | lapse | maintains | `lapse_maintains_the_sets` |
 | label add, remove | maintains | `label_add_and_remove_maintain_the_sets` |
 | defer, resume | maintains | `defer_and_resume_maintain_the_sets` |
-| delete | maintains | `delete_maintains_the_sets` |
+| delete | maintains all four sets (`update_moving`): its live commit is one update naming the item; the archive batches of ledger #5513 (`write_data`) go to the graveyard and the session graph only, so a stop between two batches leaves the item live, at its place, under a true marker | `delete_maintains_the_sets`, `a_delete_and_a_purge_in_batches_maintain_the_sets` |
+| purge of a live item | maintains all four sets: the same commit as a delete | `a_delete_and_a_purge_in_batches_maintain_the_sets` |
+| question: ask (`asks=true`) | maintains (light: no status change) | `mains_new_writers_maintain_the_sets` |
+| question: answer (a note with `answers=`), and what it does to the claim (its `awaiting`) | maintains (light): `awaiting` is no key field | `mains_new_writers_maintain_the_sets` |
+| question: withdraw (a hand-back, release, close or reopen ends it) | maintains, as the writer that ends it does | `mains_new_writers_maintain_the_sets` |
+| checkpoint (through the comment Sink's one update) | maintains (light) | `mains_new_writers_maintain_the_sets` |
+| close with `if_claim_digest` (ledger #5487) | maintains all four sets, as a close; the conditioned close with `if_digest` and a waiter is past the algebra bound since this merge (1,041 nodes) and is sent again with the marker's clear | `mains_new_writers_maintain_the_sets`, `a_conditioned_close_with_if_digest_and_a_waiter_lands` |
+| state move (`flight`, the lifecycle Sink) | maintains all four sets (`update_moving`) | `claim_and_release_maintain_the_sets` covers its claim side; rule only for the move |
+| import's event replay | maintains all four sets (`update_moving`) | rule only |
+| ids' counter and nonce for each ledger (ledger #5399) | not a writer: the nonce and the sequence are held in process memory (`COUNTERS`); the stored append counter is written inside append's own update, which names its item | `append_maintains_the_sets` |
+| ledger #5113 (`next`'s labels from the open items) | not a writer: it changes a read only | none needed |
 | purge | neither maintains nor clears: it replaces only `recoverable`, `purgedAt`, `purgeReason` and `purgedBy` on a `ledger:Tombstone` (`sparql::update_outside_order_in`) | `a_purge_keeps_the_marker` |
 | `blocks` link (two items) | maintains | `a_link_between_two_open_items_lands_and_maintains_the_sets` |
 | closedAt migration | maintains up to 2 items; clears past the cap | `the_closed_at_migration_at_the_cap_maintains_the_sets`, `the_closed_at_migration_over_the_cap_lands_and_clears_the_marker` |
