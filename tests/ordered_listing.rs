@@ -131,18 +131,26 @@ fn backfill(kernel: &Kernel) -> bool {
             order::VALID
         ));
     }
-    if !quads.is_empty() {
-        sink(
-            kernel,
-            "urn:iki:store:update",
-            &[
-                (
-                    "content",
-                    &format!("INSERT DATA {{ GRAPH <{G}> {{ {quads} }} }}"),
-                ),
-                ("graph", G),
-            ],
-        );
+    // In chunks under the store's text bound, the marker (the last line) in the last.
+    let mut chunk = String::new();
+    let lines: Vec<&str> = quads.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        chunk.push_str(line);
+        chunk.push('\n');
+        if chunk.len() > 900_000 || i + 1 == lines.len() {
+            sink(
+                kernel,
+                "urn:iki:store:update",
+                &[
+                    (
+                        "content",
+                        &format!("INSERT DATA {{ GRAPH <{G}> {{ {chunk} }} }}"),
+                    ),
+                    ("graph", G),
+                ],
+            );
+            chunk.clear();
+        }
     }
     complete
 }
@@ -2367,4 +2375,102 @@ fn a_delete_and_a_purge_in_batches_maintain_the_sets() {
         let answer = delete(k, "urn:iki:ledger:purge", &[("content", "4")]);
         assert!(answer.contains("destroyed"), "{answer}");
     });
+}
+
+/// Round 8, point 4: one cold page of `items` (limit 50, the default order) through the served
+/// code, at `PROFILE_ITEMS` items (default 5,000) in a store at `PROFILE_DIR`, with the switch
+/// on: first with the marker (the keyset page), then with the marker removed (the fallback,
+/// which is main's own listing as merged into this branch). Five cold samples each: every
+/// sample reopens the store. A measurement, not a check:
+/// `PROFILE_DIR=… PROFILE_ITEMS=10000 cargo test --release --test ordered_listing measure_cold_page -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement: run by hand with --ignored --nocapture"]
+fn measure_cold_page() {
+    let dir = std::env::var("PROFILE_DIR").expect("PROFILE_DIR");
+    let items: usize = std::env::var("PROFILE_ITEMS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let open = || kernel_on_with(DurableStore::open(std::path::Path::new(&dir)).unwrap());
+    {
+        let kernel = open();
+        let xsd = "http://www.w3.org/2001/XMLSchema#";
+        let mut nq = String::new();
+        for n in 1..=items {
+            let iri = format!("urn:iki:ledger:default:item:p{n:08}");
+            let t = |s: usize| {
+                format!(
+                    "\"2026-{:02}-{:02}T{:02}:{:02}:{:02}Z\"^^<{xsd}dateTime>",
+                    1 + (s / 2_000_000) % 12,
+                    1 + (s / 80_000) % 28,
+                    (s / 3600) % 24,
+                    (s / 60) % 60,
+                    s % 60
+                )
+            };
+            let status = if n % 3 == 0 { "closed" } else { "open" };
+            for (p, o) in [
+                (
+                    format!("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+                    format!("<{NS}Item>"),
+                ),
+                (format!("{NS}number"), format!("\"{n}\"^^<{xsd}integer>")),
+                (format!("{NS}status"), format!("<{NS}{status}>")),
+                (format!("{DCT}created"), t(n * 7)),
+                (format!("{DCT}modified"), t(n * 7 + (n * 7919) % 50_000)),
+                (format!("{DCT}title"), format!("\"Item {n}\"")),
+            ] {
+                nq.push_str(&format!("<{iri}> <{p}> {o} <{G}> .\n"));
+            }
+            if n % 2000 == 0 || n == items {
+                sink(
+                    &kernel,
+                    "urn:iki:store:load",
+                    &[("content", &nq), ("format", "application/n-quads")],
+                );
+                nq.clear();
+            }
+        }
+        assert!(backfill(&kernel));
+    }
+    let sample = |label: &str| {
+        let mut times = Vec::new();
+        for _ in 0..5 {
+            let kernel = open();
+            let start = std::time::Instant::now();
+            let page = source(&kernel, "urn:iki:ledger:items", &[("limit", "50")]);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert!(page.contains("item(s)"), "{page}");
+        }
+        let mut sorted = times.clone();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "{items} items, {label}: median {:.1} ms, samples {:?}",
+            sorted[2],
+            times
+                .iter()
+                .map(|t| (t * 10.0).round() / 10.0)
+                .collect::<Vec<_>>()
+        );
+    };
+    sample("keyset page (switch on, marker present)");
+    {
+        let kernel = open();
+        sink(
+            &kernel,
+            "urn:iki:store:update",
+            &[
+                (
+                    "content",
+                    &format!(
+                        "DELETE WHERE {{ GRAPH <{G}> {{ ?s <{}> ?o }} }}",
+                        order::VALID
+                    ),
+                ),
+                ("graph", G),
+            ],
+        );
+        assert!(!marker_present(&kernel));
+    }
+    sample("main's listing (the fallback, marker removed)");
 }

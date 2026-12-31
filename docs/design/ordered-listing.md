@@ -427,3 +427,39 @@ whole; a leaf split is the remedy.
 read of the item's place just before the write, the old entries as constants, and a guard in
 the same update that clears the marker when the place changed in between (see "Writers"); no
 store change. The rare writers clear the marker; a write naming more than two items does too.
+
+## Measured again after merging main (round 8, 2026-12-31)
+
+**The served page is no longer clearly faster than main's listing.** One cold page of `items`
+(limit 50, the default order), through the served code with the switch on, the store reopened
+for every sample (`measure_cold_page` in `tests/ordered_listing.rs`, release build, Apple
+silicon, rustc 1.100.1, five samples each; items bulk-loaded, a third closed, then backfilled).
+"Main's listing" is the same build with the marker removed, so the listing takes its fallback,
+which is main's own listing code (e07eefd) as merged here, ledger #4722 included.
+
+| Items | Keyset page, median (samples) | Main's listing, median (samples) |
+|---|---|---|
+| 5,000 | 306.0 ms (304.2, 304.5, 307.0, 306.0, 306.9) | 209.2 ms (209.2, 209.3, 209.2, 208.5, 208.7) |
+| 10,000 | 360.9 ms (359.9, 362.5, 360.9, 360.9, 361.3) | 399.1 ms (398.3, 399.1, 397.3, 400.9, 400.0) |
+
+The selection itself stays flat (the prototype's 0.4 to 1.9 ms above), but the served keyset
+page then loads each of its rows with its own read (`model::load_item`, 51 reads for a page of
+50) and counts the whole set for the page's `total` (`model::count_items`), and that count grows
+with the ledger. At 5,000 items the keyset page is slower than main's listing; at 10,000 it is
+about 10% faster. Whether this should land as it is, or only once the page reads its rows in one
+query and stops counting the whole set, is the owner's call.
+
+Writers' whole updates with the switch on, after the merge (`the_writers_whole_updates_fit_the_stores_algebra_bound`,
+`a_conditioned_close_with_if_digest_and_a_waiter_lands`, `--nocapture`), against the same
+writers at 6643f70, before the merge and before the light form:
+
+| Update | Nodes before | Operations before | Bytes before | Nodes now | Operations now | Bytes now |
+|---|---|---|---|---|---|---|
+| comment on an open keyed item (light form) | 244 | 11 | 25,878 | 346 | 11 | 23,142 |
+| plain close of an open keyed item (all four sets) | 700 | 30 | 54,165 | 730 | 30 | 55,503 |
+| `blocks` link between two open keyed items (light form, two items) | 399 | 17 | 45,317 | 457 | 17 | 34,805 |
+| conditioned close with `if_digest` and a waiter | 1,011, maintained | 33 | 68,245 | 1,041, refused, sent again with the marker's clear | 33 | 69,667 |
+
+The light form costs more algebra than the full one (its safety net reads the item's status,
+number and created), and main's own writers grew; it writes fewer bytes, and it no longer copies
+the created minute leaves (`a_comment_leaves_a_full_created_minute_alone`).
