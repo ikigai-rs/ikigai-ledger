@@ -442,7 +442,7 @@ async fn write_mirror(
             integer(version)
         ))
     );
-    there.update(&update).await
+    there.update(&update, &[target]).await
 }
 
 /// Bring every mirror of `subject` up to its current snapshot, and also the mirror of
@@ -763,14 +763,17 @@ pub(super) async fn link(
                 &link_objects(predicate, &target, &edge),
             )?;
             client
-                .update(&batch(&[
-                    event,
-                    format!(
-                        "DELETE {{ {} }} WHERE {{ {} }}",
-                        client.in_graph(&format!("<{node}> ?p ?o")),
-                        client.in_graph(&format!("<{node}> ?p ?o"))
-                    ),
-                ]))
+                .update(
+                    &batch(&[
+                        event,
+                        format!(
+                            "DELETE {{ {} }} WHERE {{ {} }}",
+                            client.in_graph(&format!("<{node}> ?p ?o")),
+                            client.in_graph(&format!("<{node}> ?p ?o"))
+                        ),
+                    ]),
+                    &[&from.iri, &target],
+                )
                 .await?;
             return Err(Error::NotFound(format!(
                 "no ledger item at `{target}`: it was deleted while this link was in flight, \
