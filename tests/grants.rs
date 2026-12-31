@@ -278,6 +278,13 @@ fn script() -> Vec<Step> {
             at("comment"),
             &[("item", "#1"), ("content", "A note on it.")],
         ),
+        // A page of #1's comments (ledger #5496), under what reading the item needs.
+        step(
+            "ledger-comment",
+            Verb::Source,
+            at("comment"),
+            &[("item", "#1"), ("limit", "1")],
+        ),
         step(
             "ledger-decision",
             Verb::Sink,
@@ -405,6 +412,26 @@ fn script() -> Vec<Step> {
             Verb::Source,
             at("item:1:notes"),
             &[("epoch", "1")],
+        ),
+        // A checkpoint by that claim's holder (ledger #5456), and the next one's read of it.
+        step(
+            "ledger-checkpoint",
+            Verb::Sink,
+            at("checkpoint"),
+            &[
+                ("item", "#1"),
+                ("epoch", "1"),
+                (
+                    "content",
+                    r#"{"by": "agent", "status": "Half done.", "work": "none", "next": "Finish it."}"#,
+                ),
+            ],
+        ),
+        step(
+            "ledger-item-checkpoint",
+            Verb::Source,
+            at("item:1:checkpoint"),
+            &[],
         ),
         step("ledger-claim", Verb::Delete, at("claim"), &[("item", "#1")]),
         // The flight seams (ledger #775): a state read and a real transition, and the three
@@ -698,5 +725,76 @@ fn satisfies(capability: &Capability, declared: &str) -> bool {
             Some(held) => held.iter().any(|s| s.starts_with(prefix)),
         },
         None => capability.allows(declared),
+    }
+}
+
+/// Ledger #5112, under the grants an operator configures: `next`, which now starts its
+/// readiness read from the open items, and the doctor's `priority-duplicate` check both
+/// answer under the published grant list and under a worker's narrower one (read, claim,
+/// comment and the graph's grants), and say the same as under root.
+#[test]
+fn next_and_the_priority_duplicate_check_answer_under_the_published_grants() {
+    let kernel = kernel();
+    let at = |what: &str| format!("urn:iki:ledger:{LEDGER}:{what}");
+    sink(
+        &kernel,
+        &at("append"),
+        &[("content", "urgent"), ("priority", "2")],
+    );
+    let doubled = sink(
+        &kernel,
+        &at("append"),
+        &[("content", "doubled"), ("priority", "4")],
+    );
+    let iri = doubled.split_whitespace().nth(1).unwrap().to_string();
+    // The out-of-band write the check exists for: a second priority beside the first.
+    sink(
+        &kernel,
+        "urn:iki:store:update",
+        &[(
+            "content",
+            &format!(
+                "INSERT DATA {{ GRAPH <urn:iki:ledger:graph:{LEDGER}> {{ \
+                 <{iri}> <https://ikigai-rs.dev/ns/ledger#priority> 1 }} }}"
+            ),
+        )],
+    );
+    let worker = Capability::scoped([
+        format!("urn:cap:ledger:read:{LEDGER}"),
+        format!("urn:cap:ledger:claim:{LEDGER}"),
+        format!("urn:cap:ledger:comment:{LEDGER}"),
+        graph_read(LEDGER),
+        graph_write(LEDGER),
+    ]);
+    for (name, cap) in [("published", published_grants(LEDGER)), ("worker", worker)] {
+        for args in [vec![], vec![("as", "application/json")]] {
+            let next = try_as(&kernel, &cap, Verb::Source, &at("next"), &args)
+                .unwrap_or_else(|e| panic!("{name}: next {args:?} was refused: {e}"));
+            // the clock ticks between the two calls: compare all but the time of answering
+            let undated = |text: &str| {
+                text.lines()
+                    .map(|l| match l.find("\"generated_at\":") {
+                        Some(at) => format!("{}{}", &l[..at], &l[at + 40..]),
+                        None => l.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                undated(&next),
+                undated(&source(&kernel, &at("next"), &args)),
+                "{name}: next {args:?}"
+            );
+        }
+        let next = try_as(&kernel, &cap, Verb::Source, &at("next"), &[]).unwrap();
+        assert!(
+            next.starts_with(" 1. acme#2  open    priority 1 "),
+            "{name}: #2 ranks by priority 1: {next}"
+        );
+        let doctor = try_as(&kernel, &cap, Verb::Source, &at("doctor"), &[])
+            .unwrap_or_else(|e| panic!("{name}: the doctor was refused: {e}"));
+        assert!(
+            doctor.contains("priority-duplicate acme#2 holds 2 priorities (1 and 4)"),
+            "{name}: {doctor}"
+        );
     }
 }

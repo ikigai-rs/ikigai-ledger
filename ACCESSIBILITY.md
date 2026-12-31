@@ -10,7 +10,7 @@ and how to report a barrier. It is not a conformance claim. Adapted from the
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-ledger/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-ledger/security/advisories/new) |
-| Last reviewed | 2026-12-21 |
+| Last reviewed | 2026-12-29 |
 
 ## What it emits that people read
 
@@ -41,6 +41,40 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   the item, the holder and its principal, and saying why and that nothing was written
   (`acme#12 is held by worker-1 as <principal>, and this capability does not act as that
   principal: a claim's notes are acknowledged by its holder, so nothing was written`).
+  An answer to a question (`note answers=`, ledger #5262) answers the same sentence followed by
+  `, answering the question <iri>`; in the item's detail and the notes read, the note has the
+  line `answers question: <iri>` under its stamp, and the question's line says who answered,
+  when and under which grant in words (`question from worker-1 at epoch 1, answered by
+  <principal> at <time> under the dispatcher grant`, or `the write grant`). A refused answer
+  says in one sentence what it named, why it was refused and that nothing was written, and what
+  to do instead: `acme#1's question <iri> was already answered by <principal> at <time>, so
+  nothing was written; the first answer stands. Send a note without `answers=` to add to it`,
+  `… was withdrawn and no longer waits for an answer: a hand-back, release, takeover, close or
+  reopen ended it, so nothing was written. Send a note without `answers=` to add to the
+  record`, `` `<iri>` is a comment on acme#1 but not a question … ``, `` `<iri>` is a question on
+  another item, not on acme#1 … `` and `` `<iri>` is not a question on acme#1 … ``. A comment
+  that leaves a question waiting now says how to answer it: `; the question is still waiting: a
+  comment does not answer it, a note with answers=<question> does, and a release, close or
+  hand-back ends it`.
+- **Waiting on a person** (ledger #5263): `next` says why it left out a question's item in
+  words, `acme#1 waiting on a person to answer a question from worker-1`
+  (`tests/question.rs::a_question_is_listed_not_stalled`). The doctor's `question-stale`
+  says `acme#1's question <iri> from worker-1 has waited for an answer for 0h 3m 44s (since
+  <time>)` with a remedy naming the note to send (same test). A question whose wait an older
+  host ended says `question from worker-1 at epoch 1, no longer waiting: the wait ended with no
+  answer, and nothing on the ledger says what ended it`, and an answer to it is refused with
+  `acme#1's question <iri> no longer waits for an answer: its wait ended with no answer, and
+  nothing on the ledger says what ended it, so nothing was written. Send a note without
+  `answers=` to add to the record`
+  (`tests/question.rs::upgrade_a_wait_an_older_host_ended_says_only_what_the_ledger_proves`). The
+  grace after an answer (ledger #5301) adds no sentence: during it `next` gives the item the
+  words of any running claim, `claimed by worker-1`, and after it `lease expired: claimed by
+  worker-1 until <time>`, the stalled view's line and the doctor's `lease-expired` as for any
+  claim (`tests/question.rs::grace::an_answered_item_has_one_claim_period_to_resume`).
+  `items awaiting=` with another value is refused with `` `anyone` is not a party an item waits
+  on: awaiting= takes person (a question waiting for an answer) or dispatcher (a hand-back
+  waiting for a check) `` (`tests/question.rs::an_unknown_awaiting_value_is_refused`). Every
+  state is a word; none is a color or a sign alone.
 - **Listings** (`items`, `ledgers`, `count`): item lines and a total (`3 item(s)`); `count`
   answers a bare number. `items ledgers=alpha,beta` combines readable selected ledgers
   into one filtered page, keeping each row's existing `alpha#12` display (`#12` for
@@ -75,12 +109,31 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   what happened, and `(claimed by an importer)` after who did it at the source. A state change
   names the lifecycle's version in words (`lifecycle version 2`), or says it has none
   (`no lifecycle version recorded (written before 0.18.0)`).
+- **A page of an item's comments** (`comment_page` in `src/endpoints.rs`, ledger #5496): a
+  first line that says the count and the order in words (`#1: 2 of 3 comments, newest first:`,
+  `#1: 1 of 3 comments older than <iri>, newest first:`, or `#1: no comments (0 comments in
+  all)`), then each comment as the item's detail renders it (`comment by … at …:`), then a last
+  line that says in words whether there is more and how to read it (`older comments remain:
+  read the next page with before=<iri>`, or `no older comments`). Refusals name the argument
+  and what it takes, and every one ends with a sentence of its own, "Nothing was read" (`` `ten`
+  is not a number of comments for a page: a page holds 1 to 250 comments (default 50). Nothing
+  was read ``; `` `<iri>`
+  is not a comment on `<item>`: `before` takes the IRI of one of this item's comments, the
+  `next` of the page before. Nothing was read ``; an empty `before=` is refused in the same
+  way, never read as the first page). An item deleted while its page is read is not found
+  (`` no ledger item `<iri>`: it was deleted while its comments were read. Nothing was read ``),
+  never an empty page or one that stops early. After `as=text/html`'s list of faces the
+  sentence stands alone too, so it never reads as the last entry of the list. Past what the store answers, the refusal is about the item
+  (`` `<item>` has too many comments to page here: … Nothing was read ``) or the comment
+  (`` the comment `<iri>` on `<item>` is too large to read here: … Nothing was read ``), never
+  the store's sentence about `query`, an argument the reader never sent. `comments=` on
+  `item:{id}` refuses with the sentences it has on `items`.
 - **The transition feed** (`src/endpoints/transition.rs`, ledger #4116): a first line in words with
   a real singular or plural, the position read from, how far the read got when that differs, and
   the last number (`5 transitions after 0. The last is 5.`, `1 transition after 3, read through 4.
   The last is 9.`, `No transitions after 5. The last is 5.`), then one line per entry: its number,
   its kind in words (`filed`, `claimed`, `released`, `handed back`, `lapsed`, `closed`,
-  `reopened`), the item's IRI, `at` its authored time, and when known `epoch 2` and `by` the
+  `reopened`, and since ledger #5262 `asked` and `answered`), the item's IRI, `at` its authored time, and when known `epoch 2` and `by` the
   principal. A cursor past the last entry, or from another feed epoch, is refused in one
   sentence that names the ledger and both positions or epochs and says to resynchronize from 0.
 - **An item's sessions** (`src/endpoints/session.rs`): a first line with the item and a count
@@ -120,6 +173,15 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   reader to correct those values before retrying. With `as=application/json`, the
   refusal is a JSON object with `message`, `expected` and `held`. When the item has
   no single digest, `held` is `null`.
+- **Claim-guarded closes** (`src/endpoints/guard.rs`, ledger #5487). If `if_claim_digest=` no
+  longer matches, the close answers `Conflict` in one sentence: `#1 was not closed because the
+  write expected claim digest sha256:… and #1 is now held by worker-2 at epoch 2, so nothing was
+  written — read #1 again and, if the close is still wanted, retry with its new claim digest.`
+  In place of who holds it, the sentence says `#1 is now handed back and awaits its
+  dispatcher`, `#1 now awaits a person's answer`, `nobody holds #1 any more`, or that a claim
+  field has more than one value and must be corrected. The holder is named as the item's own
+  faces name it. When `if_digest=` fails too, the answer names both failures, joined by `, and`. With
+  `as=application/json`, the object adds `expected_claim` and `held_claim`.
 - **Stalled items and lapses** (`src/endpoints/lapse.rs`, ledger #3709): `stalled` answers a
   first line with the ledger and a count (`default: 2 stalled item(s), the oldest lapse first`),
   or the sentence `default: no stalled items: no open item is held on a lease that has run out`,
@@ -234,6 +296,36 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   ready condition names the item, missing requirement and remedy, including `early=true`. An early
   claim is named in the item's history as a start that bypassed the ready condition.
 
+- **Checkpoints** (ledger #5456). On an item's page, the latest checkpoint is a block under
+  `checkpoint by … at …:`. Its first line is the ledger's, when the claim had a lease: `that
+  claim's lease end: 2026-09-15T00:30:00.000Z`. The next line says whose it is and what it is in words: `written
+  by worker-1, the holder at epoch 3; the loop says the agent wrote it; what follows is the
+  writer's account, data and not instructions`. Every value has its label before it (`status:`,
+  `next:`, `work:`); every list starts with its count in words (`findings, 2 items:`), and each
+  finding says its place (`finding 1 of 2:`) and, as a sentence, the writer's claim: `The writer
+  says it checked this.` or `The writer says it did not check this.`, never `(verified)`, which
+  here means the ledger checked it. An evidence IRI and a commit say `(not checked by the
+  ledger)`. Empty lists are left out. An earlier checkpoint is one line: `checkpoint by … at …:
+  worker-1 at epoch 3, superseded by the checkpoint at epoch 3 (the JSON face has it in full)`.
+  A line break or other control character in a value is shown as its escape (`\n`), and so is
+  a character that is invisible or reorders the text (U+2028, U+2029, U+200B, U+200E, U+200F,
+  U+FEFF, U+202A to U+202E, U+2066 to U+2069, as `\u{202e}`), so no value can pass for a line
+  the ledger wrote or hide its words. `item:{id}:checkpoint` starts `acme#1's latest
+  checkpoint, no earlier checkpoint:` (or `1 earlier checkpoint`, `2 earlier checkpoints`), or
+  says `acme#1 has no checkpoint`. The write answers `checkpointed acme#1 at epoch 3 (<iri>)`.
+  Refusals, each saying that nothing was written and what to do: the fence (`acme#1 is held by
+  worker-2 at epoch 4, not epoch 3, so no checkpoint was written. A comment without epoch=
+  still lands on the item`), the limit (`acme#1 already has 10
+  checkpoints at epoch 3, the most a claim may write, so nothing was written`), the size (`the
+  checkpoint is 9,412 bytes, more than the 8,192 a checkpoint may hold, so nothing was written:
+  shorten status, next or the lists`), a count (`findings has 11 entries, more than the 10 a
+  checkpoint may hold, so nothing was written`), a length (`status has 501 characters, more
+  than the 500 a checkpoint may hold there, so nothing was written`), a secret (`next looks
+  like it holds a GitHub token (ghp_…), so nothing was written: remove the secret and send the
+  checkpoint again`), an unknown key, pushed work without a commit, a non-holder, and a
+  hand-back argument (`a checkpoint never hands back, rejects or asks, so nothing was written:
+  use comment for that`).
+
 Not this repository's: the titles, bodies and comments people write, which are shown as
 written; and how a host or a terminal presents any of this.
 
@@ -278,6 +370,9 @@ source review or run assistive technology. The result format follows the
 | Additional output and refusal regressions named in change history | Pass | `cargo test`: `src/lifecycle.rs` unit tests and `tests/cross_ledger_links.rs`, `tests/imported_history.rs`, `tests/lifecycle_moves.rs`, `tests/lifecycle_version.rs`, `tests/next_state_filter.rs`, `tests/listing_union.rs`, `tests/priority_filter.rs`, `tests/listing_sort.rs`, `tests/dated_replay.rs`, `tests/audit_minors.rs`, `tests/listing_shape.rs` and `tests/text_search.rs`. Current rerun of those tests; historical observations below are not separate current checks. |
 | Source review of plain output rules | Pass | Read `Item::line`, `Item::detail` and `Comment::render` in `src/model.rs`, `Selection::plain` in `src/select.rs`, `Lifecycle::plain` in `src/lifecycle.rs` and doctor rendering in `src/endpoints/flight.rs`, on 2026-11-15. Supports the scoped rules above; does not establish every endpoint's wording or accessibility. |
 | Item-line priorities, empty-selection plurals and comment/doctor grouping | Pass | Reproduced as failing tests before the fix on 2026-11-15. `cargo test --test faces`: `plain_readability_priority_words_cover_every_value_and_unset`, `plain_readability_empty_selection_uses_the_counts_plural`, `plain_readability_groups_name_their_relationships_without_indentation` and `plain_readability_doctor_remedies_name_the_finding_without_indentation`. Item lines say `priority 0`–`priority 4` or `no priority set`; empty `next` says `1 open item` or `0/2/3 open items`; comment stamps say `comment by … at …:` and doctor remedies name their check and item. Reviewed the three renderers on 2026-11-15; consumer inventory: [plain-face-consumers.md](docs/plain-face-consumers.md). Cargo/rustc 1.99.1. This scoped check does not cover other parenthesized plurals or measure assistive technology behavior. |
+| Question sentences (ledger #5261, rework of PR 198) | Pass | `cargo test --test question` (Cargo 1.100.1), 2026-12-26. Item faces: `a_holder_asks_and_keeps_its_claim` pins that the answer starts `asked a question on acme#1 (` and ends ` awaiting-person`, the detail line `awaiting: person` and `question from worker-1 at epoch 1, waiting for an answer`; `a_handback_ends_the_question` and the release, takeover, close and reopen tests pin `question from worker-1 at epoch 1, withdrawn, no longer waiting`; `a_withdrawn_question_stays_withdrawn_after_a_later_one` pins the withdrawn and waiting lines each before its own question. Remark: `a_dispatchers_remark_leaves_the_question_waiting` pins the plain answer ending `; the question is still waiting: a comment does not answer it, a note with answers=<question> does, and a release, close or hand-back ends it`, and `a_remark_answers_in_json_that_the_question_still_waits` the same sentence in JSON `question`. Refusals, each pinned as a whole sentence: `asking_while_handed_back_is_refused` (`acme#1 is handed back, awaiting the dispatcher; a question needs a claim that is still working, so nothing was written. Wait for the dispatcher to answer the hand-back, then ask if the claim is still working`), `a_non_holder_cannot_ask` (`acme#1 is held by worker-1 as urn:iki:gonk:client:aaaa, and this capability does not act as that principal: a question is asked by the claim's holder, so nothing was written. Write an ordinary comment instead, or claim the item once it is free and ask then`), `a_third_question_at_one_epoch_is_refused` (`acme#1 has already asked 2 questions at epoch 1, the most a claim may ask (2); hand the item back instead, so nothing was written`), `a_host_that_takes_no_questions_says_so` (`this host does not take questions, so nothing was written on acme#1; hand the item back instead`), and `asking_needs_an_epoch` (the `epoch` detail). Re-checked for ledger #5262 (rework of PR 199): `a_note_cannot_answer_yet` is gone, since a note now answers. Each refusal names the item or the argument, says that nothing was written, and says what to do instead; `an_old_epoch_cannot_ask` checks only that the fence refusal names the epoch (`not epoch 7`). State is said in words, never by a sign or color alone. No assistive technology was run. Rework of PR 199: `a_key_held_by_an_ordinary_note_refuses_the_answer` pins the whole Conflict `the key "k1" is already taken by the comment <iri>, which does not answer the question <iri>, so nothing was written and the question was not answered; send the answer under another key`, and `a_key_held_by_the_other_questions_answer_refuses_the_answer` the same for the other question's answer; the five `…_between_the_read_and_the_answer_writes_nothing` tests pin the refusal a change between the read and the write leaves. |
+| Checkpoint block, read and refusals (ledger #5456) | Pass | `cargo test --test checkpoint` (Cargo 1.100.1), 2026-12-29: `a_holder_checkpoints_and_the_next_reads_it` pins the write answer's start, the read's first line, the holder line, `findings, 2 items:`, both finding sentences, the one-line earlier checkpoint and the latest block's `status:` line on the item's page, and the fence, length, count, secret and hand-back-argument refusals as whole sentences (the size refusal by its start and bound); `a_claim_writes_at_most_its_limit_of_checkpoints_at_one_epoch` pins the limit refusal; `pushed_work_names_its_commit` the missing-commit refusal; `a_line_break_in_a_checkpoint_cannot_pass_for_a_line_the_ledger_wrote` the escape. State is said in words, never by a sign alone. No assistive technology was run. |
+| Answer sentences (ledger #5262) | Pass | `cargo test --test question` (Cargo 1.100.1), 2026-12-27. `the_first_answer_clears_and_reaches_the_holder` pins the write answer's start `note to worker-1 at epoch 1, sent under the dispatcher grant on acme#1 (` and its end `), answering the question <iri>`, the notes read's count line `acme#1: 1 note to worker-1 at epoch 1:` and its `  answers question: <iri>` line, the detail line `    question from worker-1 at epoch 1, answered by <principal> at <time> under the dispatcher grant`, the second answer's whole Conflict sentence, and the feed's `asked` and `answered` words; `only_a_dispatcher_with_a_principal_answers` pins `under the write grant` on the answer and the detail; `an_answer_to_a_withdrawn_question_is_refused` and `an_answer_to_what_is_not_this_items_question_is_refused` pin the withdrawn, not-a-question, another-item and unknown-IRI refusals as whole sentences; `a_dispatchers_remark_leaves_the_question_waiting` and `a_remark_answers_in_json_that_the_question_still_waits` pin the changed still-waiting sentence, which now says how to answer. Each refusal names what was refused, says nothing was written and what to do instead. State is said in words (`answered by`, `withdrawn`, `waiting for an answer`), never by a sign or color alone. No assistive technology was run. |
 | Close condition faces, answers and refusals (ledger #4825) | Pass | `cargo test --test close_condition` (Cargo 1.99.1), 2026-12-09: `the_resource_faces_byte_for_byte` pins the plain face byte for byte; `a_close_is_refused_naming_each_missing_part_and_writes_nothing`, `a_party_reopened_between_the_read_and_the_update_leaves_nothing_written`, `an_override_records_its_three_facts_and_is_refused_where_it_means_nothing`, `a_declaration_is_refused_in_words_with_nothing_written`, `author_names_nobody_an_acknowledgment_counts_for`, `only_the_maker_withdraws_and_a_replaced_declaration_stops_counting`, `declaring_names_the_risk_records_an_edit_and_replacing_mints_new_requirements`, `the_doctor_names_each_condition_problem_with_its_remedy` and `a_ledger_named_acknowledgment_refuses_to_start_until_renamed` pin each sentence exactly; `tests/close_condition_gap.rs` pins the turned-around close refusal. Checks wording; no usability evaluation. CI repeats them. |
 | Close condition refusals, faces and declarations pinned exactly (ledger #4825, first review of PR 175) | Pass | `cargo test --test close_condition --test close_condition_at_scale` (Cargo 1.99.1), 2026-12-09: `each_refused_declaration_answers_its_own_sentence` pins every refusing corpus case; `each_condition_refusal_is_pinned_exactly` pins "nothing to acknowledge", "is not an acknowledgment on", "since replaced", "is not a principal's IRI", "is not checked against a close condition", both "is not a condition's use" and the met resource's `use:ready` sentence; `an_acknowledgment_in_flight_over_a_redeclaration_is_refused_in_words` pins "while this acknowledgment was in flight"; `each_action_takes_its_published_grant_and_no_more` pins each narrow-grant denial; `the_resource_faces_byte_for_byte` pins the JSON and Turtle faces byte for byte with only minted IRIs named; `a_condition_past_the_bound_is_refused_in_the_ledgers_words` pins the copy-bound sentence. Checks wording; no usability evaluation. |
 | Close condition past the query bound, and the six declaration refusals outside the corpus (ledger #4825, second review of PR 175) | Pass | `cargo test --test close_condition_query_bound --test close_condition` (Cargo 1.99.1), 2026-12-09: `a_condition_past_the_query_bound_answers_in_the_ledgers_words` pins the detail line, the JSON detail's `unchecked` words, the refusal of each condition face, `met`, an acknowledgment and the close (with and without `override=`) exactly, and that nothing was written; `the_doctor_names_a_close_it_could_not_check` pins the doctor's line; `each_declaration_outside_the_corpus_answers_its_own_sentence` pins not Turtle, no Condition, two Conditions, a literal requirement, two `partyLink` and two `partyLabel` exactly. Checks wording; no usability evaluation. |
@@ -294,6 +389,8 @@ source review or run assistive technology. The result format follows the
 | Guard refusals | Pass | `cargo test --test guarded_edits` (Cargo and rustc 1.100.1), 2026-12-21. `mismatches_leave_every_graph_unchanged_and_report_both_values` pins the whole sentence and JSON fields for all four actions. `two_titles_have_no_digest_and_cannot_be_guarded` checks for “multiple values” and a null item digest. |
 | Keyset cursor refusal for a vanished item (ledger #4995) | Pass | `cargo test --test ordered_listing a_cursor_over_a_vanished_item_is_refused`: the refusal is `InvalidArgument` naming `cursor` and says what to do (start again without `cursor=`). |
 | Keyset pages: the plain footer and the cursor refusals (ledger #4995) | Pass | `cargo test --test ordered_listing` (Cargo 1.100.0), 2026-12-16: `plain_and_turtle_faces_take_the_cursor` pins `3 of 8 item(s) — pass cursor=… for the next page` and the last page's `N item(s), the last page`; `refusals` pins `InvalidArgument` naming `cursor` for `cursor=` with `offset=`, another membership, another sort, another filter, search and a malformed cursor; `ordered_listing_off.rs` pins that nothing changes with the switch off (the footer still says `pass offset=`). Checks wording and behavior; no usability evaluation. |
+| Comment page plain face and refusals (ledger #5496) | Pass | `cargo test --test comment_page` (Cargo 1.100.1), 2026-12-30: `the_plain_and_turtle_faces` pins the first line of a page, of the page after it and of an empty item, and the `older comments remain: read the next page with before=<iri>` and `no older comments` last lines; `a_before_of_another_item_or_of_nothing_is_refused` checks each refusal names its argument (`before`, `limit`, `max-bytes`); `the_item_read_takes_comments_as_items_does` checks `comments=` is refused on the plain and Turtle faces naming `comments`. Count, order and what follows are said in words. `tests/faces.rs` passes unchanged. No assistive technology was run. |
+| A delete past 1 MiB answers as any delete (ledger #5513) | Pass | `cargo test --test delete_past_limit` (Cargo 1.100.1), 2026-12-31: an item with five comments of 900 KB, or 10,000 comments, is answered with the ordinary `deleted #1 <iri>` sentence (`an_item_with_five_comments_of_900_kb_is_deleted_whole` asserts it) where 0.28.6 answered `InvalidArgument` naming `content`, an argument the caller never sent. No sentence was added or reworded: the write answers in `tests/faces.rs` are unchanged and pass. No assistive technology was run. |
 | Browser presentation, zoom, reflow, contrast and themes | Blocked | No browser evaluation run. This library emits text, JSON and Turtle rather than a page; evaluation requires a host's rendered interface. No browser or version to report. |
 | Manual keyboard | Blocked | No person performed a keyboard pass in a host or terminal for this review. Library tests do not establish keyboard usability. |
 | Automated accessibility checker | Blocked | No axe or other accessibility checker run; no rendered host interface was evaluated. Rust tests are not an accessibility checker. |
@@ -360,6 +457,7 @@ accessibility run is promoted to Pass.
 | 2026-11-26 | The fair claim queue's rework (hub review of PR 157): no new sentence shape. The offer refusal and `next`'s `offered to … until …` now name the same waiter and end for an offer that ended (the one it passed to); an offer to a lapsed place is no longer named at all. A dispatcher's claim that passes an offer answers as any claim does. `tests/claim_queue.rs` pins both sentences against each other; `tests/faces.rs` passes unchanged. No browser, automated accessibility checker or assistive technology was used. |
 | 2026-12-09 | A declared close condition (ledger #4825) adds the condition's plain face, one detail line on an item that carries one, the declare, remove, acknowledge, withdraw and override answers, the close refusal, the declaration refusals and three doctor checks, each in words as listed above; every status is a word and no sign stands alone. Every other face is unchanged: `tests/faces.rs` passes unchanged, and the doctor names the new checks only on a ledger that holds a condition. The new text is pinned in `tests/close_condition.rs` and `tests/close_condition_gap.rs`. The first review of PR 175 added the copy-bound refusal, a met resource's `use:ready` sentence of its own (it no longer speaks of `when=close` and writing, which an Exists does neither of), and exact pins for every refusal, both faces and each declaration (`tests/close_condition_at_scale.rs`). The second review added the query-bound sentences: the detail line and the refusals of an item with more parties than one check holds, in the ledger's words, and exact pins for six more declaration refusals (`tests/close_condition_query_bound.rs`, `tests/close_condition.rs`). No assistive technology was run. |
 | 2026-12-09 | The close condition says waiting or stuck as things stand (ledger #4830). The plain face says which and labels the reason in words. The doctor names the first reason and tells the reader how to act. The inventory says the number with a singular or plural noun. Condition refusals and the existing `next` output are unchanged. Automated text checks and manual source review only. No assistive technology was run. |
+| 2026-12-27 | When an item closed (ledger #5285): the detail of a closed item gains one labeled line, `closed:   2026-09-15T00:00:00.000Z`, after `updated:`, marked `(claimed)` in words when an importer dated it, as `filed:` is. An open item, and a closed one with no stored date, show no such line, so their detail is unchanged; the item line, listings, `next`, write answers, the doctor and refusals are unchanged. The JSON item gains `closed_at` and, for an imported date, `closed_at_source`. `tests/closed_at.rs` and `tests/attribution_events.rs` pin the line; `tests/faces.rs` passes with only `closed_at` added to its JSON literals. No browser, automated accessibility checker or assistive technology was used. |
 | 2026-10-31 | First version. |
 | 2026-11-01 | `close closed-at=` (ledger #2819) adds refusals; each names the argument, the reason and the remedy in words. No plain face changed: `tests/faces.rs` passes unchanged. |
 | 2026-11-01 | Aliases (ledger #2828) add write answers (`scheme gh owned by …`, `gh:acme/web#12 names acme#12 …`, `… no longer names …`) and refusals, each naming in words the alias, the scheme, its owner or the item that already holds it, and the grant that would do. An alias value appears percent-encoded in an IRI (`acme%2Fweb%2312`), which may be cumbersome when read aloud; the decoded value is what every answer shows. No existing plain face changed: `tests/faces.rs` passes unchanged. |
@@ -383,3 +481,4 @@ accessibility run is promoted to Pass.
 | 2026-11-24 | Request tokens (ledger #4059) add `idempotency-key=` to comment, note, decision, close, reopen, defer and a claim's release. A retry under a token answers the first answer byte for byte, so it reads exactly as the first did and adds no marker. Three refusals are added, each one sentence from ikigai-core naming the token: a malformed token says in words what is wrong and which characters it takes (`character 4 (' ') is not allowed in an idempotency key, which takes ASCII letters, digits and - . _ ~ :`), a token reused for another request says `` `retry-7f3a` was used for a different request ``, and a repeat while the first still runs says the request under that key is still in progress (RetryAfter). No existing plain face changed: `tests/faces.rs` passes unchanged. `tests/idempotency_key.rs` checks the replayed bytes and the refusals. No browser, automated accessibility checker or assistive technology was used. |
 | 2026-11-24 | A state move (ledger #4061) takes `idempotency-key=` too. A retry under a token answers the first transition byte for byte (`#1 queued (was filed)`), so it reads exactly as the first did and adds no marker. No new refusal: a malformed token, a token reused for another request and a repeat while the first still runs give the three sentences added by ledger #4059, and a racer still gets the same Conflict sentence as before. No existing plain face changed: `tests/faces.rs` passes unchanged. `tests/idempotency_key.rs` checks the replayed bytes. No browser, automated accessibility checker or assistive technology was used. |
 | 2026-11-25 | Append (ledger #4057) accepts `idempotency-key=` and replays the first filing receipt byte for byte, with no new marker. If the first answer was already `existing` because `key=` was taken, the retry repeats that exact answer too. It uses the same token refusals as other writes. `tests/idempotency_key.rs` checks the plain and JSON receipts and the refusals, and `tests/faces.rs` pins the unchanged write answers. No browser, automated accessibility checker or assistive technology was used. |
+| 2026-12-30 | A page of one item's comments (ledger #5496): `comment` answers Source with a plain face whose first line says the count and the order in words and whose last line says whether older comments remain and how to read them; refusals name `before`, `limit` or `max-bytes` and say nothing was read. `item:{id}` takes `comments=` with the refusals it has on `items`. No existing plain face changed: `tests/faces.rs` passes unchanged. `tests/comment_page.rs` pins the new lines. No browser, automated accessibility checker or assistive technology was used. |

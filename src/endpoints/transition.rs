@@ -3,7 +3,7 @@
 //!
 //! ★ **Written in the same store update as the state it records.** [`record`] is one more
 //! operation in the batch that writes a transition's node (the item on a filing, or a claim,
-//! release, lapse or status event, or a hand-back comment), so the state and its entry commit
+//! release, lapse or status event, or a hand-back, question or answer comment), so the state and its entry commit
 //! together or not at all: an outbox, not a dual write. The sequence is allocated under the
 //! store's write lock from `ledger:transitionHead`, so it is COMMIT order, per ledger, and
 //! never authored time: an entry also carries its node's `dcterms:created`, which a host whose
@@ -72,6 +72,8 @@ pub(crate) fn record(client: &StoreClient<'_, '_>, item: &str, node: &str) -> St
              FILTER NOT EXISTS {{ ?seen <{event_p}> <{node}> }}\n\
              OPTIONAL {{ <{node}> <{status}> ?status }}\n\
              OPTIONAL {{ <{node}> <{hand_back}> ?handBack }}\n\
+             OPTIONAL {{ <{node}> <{question}> ?asks }}\n\
+             OPTIONAL {{ <{node}> <{answers}> ?answers }}\n\
              OPTIONAL {{ <{node}> <{created}> ?at }}\n\
              OPTIONAL {{ <{node}> <{committer}> ?principal }}\n\
              OPTIONAL {{ <{item}> <{claim_epoch}> ?claimEpoch }}\n\
@@ -84,7 +86,9 @@ pub(crate) fn record(client: &StoreClient<'_, '_>, item: &str, node: &str) -> St
                   IF(?class = <{status_c}> && ?status = <{closed}>, \"closed\", \
                   IF(?class = <{status_c}> && ?status = <{open}>, \"reopened\", \
                   IF(?class = <{comment_c}> && BOUND(?handBack), \"handed back\", \
-                  ?none))))))) AS ?kind)\n\
+                  IF(?class = <{comment_c}> && BOUND(?asks), \"asked\", \
+                  IF(?class = <{comment_c}> && BOUND(?answers), \"answered\", \
+                  ?none))))))))) AS ?kind)\n\
              FILTER(BOUND(?kind))\n\
              OPTIONAL {{ <{feed}> <{head}> ?headWas }}\n\
              OPTIONAL {{ <{feed}> <{feed_epoch}> ?feedEpochWas }}\n\
@@ -95,6 +99,8 @@ pub(crate) fn record(client: &StoreClient<'_, '_>, item: &str, node: &str) -> St
             event_p = v::TRANSITION_EVENT,
             status = v::STATUS,
             hand_back = v::HAND_BACK,
+            question = v::QUESTION,
+            answers = v::ANSWERS,
             created = v::ext::CREATED,
             item_c = v::ITEM_CLASS,
             claim_c = v::CLAIM_EVENT_CLASS,
@@ -326,7 +332,7 @@ impl Endpoint for TransitionFeedEndpoint {
             .title("The ledger's transition feed")
             .summary(
                 "The ledger's transitions in commit order: each filing, claim, release, \
-                 hand-back, lapse, close and reopen, numbered from 1 in the same store update \
+                 hand-back, lapse, close, reopen, question asked and question answered, numbered from 1 in the same store update \
                  that made it. Read the entries after a position with `after=`. The time on \
                  an entry is when it was authored, for display: order by the number.",
             )

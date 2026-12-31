@@ -262,6 +262,7 @@ fn the_json_item_document_is_schema_1() {
     "kind": null,
     "title": "Fix the thing",
     "digest": "sha256:fe1e1685c28496a13beaa17474ce1d3fb2cb3e06ac99b701f0177ca65a878995",
+    "claim_digest": "sha256:e72dcfa6ecd66b082f3477037f32de94f633d64279119c8c3f048a4779847566",
     "body": "It is broken.\nBadly.",
     "status": "open",
     "closed_reason": null,
@@ -329,7 +330,9 @@ fn the_json_item_document_is_schema_1() {
       "committed": "2026-09-15T00:00:00.000Z",
       "claimed_dates": []
     },
-    "omitted": []
+    "omitted": [],
+    "closed_at": null,
+    "blocking": 1
   }
 }"##
     );
@@ -359,6 +362,7 @@ fn the_json_items_document_is_schema_1() {
       "kind": null,
       "title": "Keyed",
       "digest": "sha256:b32afb99c8e916b6e381a4e0d71fa17b871b6298989d9e5b7fa4e0721fa9b5f4",
+      "claim_digest": "sha256:b03ca403668f1e79dbf51267868a3cf64bfa8a65338d9ad678bc80c7b74fbfe9",
       "body": "",
       "status": "open",
       "closed_reason": null,
@@ -379,7 +383,8 @@ fn the_json_items_document_is_schema_1() {
       "state": "filed",
       "awaiting": null,
       "raised": null,
-      "omitted": []
+      "omitted": [],
+      "closed_at": null
     },
     {
       "number": 3,
@@ -388,6 +393,7 @@ fn the_json_items_document_is_schema_1() {
       "kind": null,
       "title": "Third",
       "digest": "sha256:59c3cef565d8479d7a3d8b016aebb669fa7fd67a97343b27a05d27f77c2c026a",
+      "claim_digest": "sha256:b03ca403668f1e79dbf51267868a3cf64bfa8a65338d9ad678bc80c7b74fbfe9",
       "body": "",
       "status": "closed",
       "closed_reason": "wontfix",
@@ -417,7 +423,8 @@ fn the_json_items_document_is_schema_1() {
       "state": "filed",
       "awaiting": null,
       "raised": null,
-      "omitted": []
+      "omitted": [],
+      "closed_at": "2026-09-15T00:00:00.000Z"
     }
   ],
   "unreadable": []
@@ -485,6 +492,7 @@ fn the_json_next_document_is_schema_1() {
         "kind": null,
         "title": "Keyed",
         "digest": "sha256:b32afb99c8e916b6e381a4e0d71fa17b871b6298989d9e5b7fa4e0721fa9b5f4",
+        "claim_digest": "sha256:b03ca403668f1e79dbf51267868a3cf64bfa8a65338d9ad678bc80c7b74fbfe9",
         "body": "",
         "status": "open",
         "closed_reason": null,
@@ -505,7 +513,8 @@ fn the_json_next_document_is_schema_1() {
         "state": "filed",
         "awaiting": null,
         "raised": null,
-        "omitted": []
+        "omitted": [],
+        "closed_at": null
       }
     }
   ],
@@ -525,6 +534,7 @@ fn the_json_next_document_is_schema_1() {
         "kind": null,
         "title": "Second",
         "digest": "sha256:90e8efcf090612a2a89800af3b491cc74124aaa3d12d4109f6df76a8865e3b21",
+        "claim_digest": "sha256:b03ca403668f1e79dbf51267868a3cf64bfa8a65338d9ad678bc80c7b74fbfe9",
         "body": "",
         "status": "open",
         "closed_reason": null,
@@ -545,7 +555,8 @@ fn the_json_next_document_is_schema_1() {
         "state": "filed",
         "awaiting": null,
         "raised": null,
-        "omitted": []
+        "omitted": [],
+        "closed_at": null
       }
     },
     {
@@ -561,6 +572,7 @@ fn the_json_next_document_is_schema_1() {
         "kind": null,
         "title": "Fix the thing",
         "digest": "sha256:fe1e1685c28496a13beaa17474ce1d3fb2cb3e06ac99b701f0177ca65a878995",
+        "claim_digest": "sha256:e72dcfa6ecd66b082f3477037f32de94f633d64279119c8c3f048a4779847566",
         "body": "It is broken.\nBadly.",
         "status": "open",
         "closed_reason": null,
@@ -628,7 +640,9 @@ fn the_json_next_document_is_schema_1() {
           "committed": "2026-09-15T00:00:00.000Z",
           "claimed_dates": []
         },
-        "omitted": []
+        "omitted": [],
+        "closed_at": null,
+        "blocking": 1
       }
     }
   ]
@@ -899,7 +913,7 @@ fn plain_readability_doctor_remedies_name_the_finding_without_indentation() {
         "doctor: default (lifecycle kata-flight): 1 problem(s)\n\n\
          \x20 orphaned       #1 is held by satellite (a machine claim) in `filed`, which is not in flight\n\
          \x20 remedy for orphaned on #1: release it (`delete urn:iki:ledger:claim item=1`), or move it into flight (`sink urn:iki:ledger:default::item:1:state from=filed to=<an in-flight state>`)\n\n\
-         checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale at 2026-09-15T00:00:00.000Z\n"
+         checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale, question-stale, priority-duplicate at 2026-09-15T00:00:00.000Z\n"
     );
     assert!(doctor
         .lines()

@@ -1,12 +1,358 @@
 # Changelog
 
-## Unreleased (0.28.2)
+## Unreleased
 
 ### Added
 
 - Keyset pages over a ledger-maintained ordered projection, behind a switch that is OFF (ledger #4995, `docs/design/ordered-listing.md`). `SpaceConfig::ordered_listing(true)` (process-wide; off by default; a space that never sets it leaves it as it is) lets `items` for the default listing (`sort` `-modified` or `created`, `status` open or all, no other filter) read its page from four sets kept as quads in the ledger's own graph (a calendar trie with minute buckets, exact-term lookups only), answer a JSON `cursor` field on a page with more rows and take `cursor=` for the next; the plain face ends with `pass cursor=…`, the Turtle face accepts `cursor=` and carries none. `cursor=` with `offset=` (not 0), another listing shape or a cursor from another listing is refused with `InvalidArgument`. Every other request, and every ledger without the validity marker the key backfill (ledger #4996, not in this release) writes, takes today's query unchanged. `items` declares `cursor` as an optional argument. New public `ikigai_ledger::order`. `next` has no `cursor=`.
 - **How a write keeps the sets.** With the switch on, a write through the crate that names its items (append, edit, comment, close, reopen, claim, release, lapse, label, defer, resume, delete) first reads each named item's current place in the sets (its `ledger:orderAt` values), then names those old entries as constants in its own update, so the store copies only quads about that item's place, never the whole projection. The same update is guarded: it moves the item's members only while its place is still exactly what was read. If another write changed it in between, or the read failed, the update maintains nothing and clears the validity marker instead, so the next listing takes today's query until the backfill rebuilds the sets. A write's maintenance is five operations and at most 154 of the store's 1,024 algebra nodes per item, so one update maintains at most two items (`order::MAINTAINED_ITEMS`; a `blocks` link names two); a write that names no item (migrations) or more than two (the closedAt migration) clears the marker and lands; the offers sweep settles one item per update and maintains each. The cap counts items, not size: a write whose update the store refuses with its maintenance, for the algebra bound (1,024 nodes) or the text bound, is sent again with only the marker's clear, so it lands as it does today and the listing falls back (an `about` Sink with many targets; a conditioned close with `if_digest` and a waiter is 1,011 nodes and still fits). An item is keyed only when its times and number pass the listing's own canonical rules and each of `created`, `modified`, `number` and `status` has one value; otherwise the write clears the marker, so the listing falls back and never shows the item twice. Request-token records and the replay receipt sweep write only `replay:` nodes, the offers sweep's removal of lapsed places writes only the places' own quads, and a purge writes only the tombstone's purge fields: none can move a place, so they leave the marker alone; the sweep now removes only receipts under this ledger's `replay:` names, where every release has written them. With the switch off every write that names items, or none, clears the marker and adds no quad, so a stale projection is never served.
-- **Upgrade:** with the switch off (the default) no listing, count, export or doctor answer changes and no projection quad is stored, but every write to a live ledger graph gains one operation: a `DELETE WHERE` on the ledger's validity marker, 2 algebra nodes and about 146 bytes (143 for the default ledger plus its separator), and the store probes one more pattern. So a write whose own update is 1,023 or 1,024 algebra nodes, which 0.28.1 accepted, is now refused by the store's 1,024-node bound (`tests/ordered_listing_off.rs`, `a_write_with_the_switch_off_adds_only_the_markers_clear`), and so is a write whose own update is within 146 bytes of the store's 1 MiB text bound (`MAX_SPARQL_BYTES`), which 0.28.1 also accepted: the clear takes it past the bound, with the switch on or off.
+- **Upgrade:** with the switch off (the default) no listing, count, export or doctor answer changes and no projection quad is stored, but every write to a live ledger graph gains one operation: a `DELETE WHERE` on the ledger's validity marker, 2 algebra nodes and about 146 bytes (143 for the default ledger plus its separator), and the store probes one more pattern. So a write whose own update is 1,023 or 1,024 algebra nodes, which 0.28.6 accepted, is now refused by the store's 1,024-node bound (`tests/ordered_listing_off.rs`, `a_write_with_the_switch_off_adds_only_the_markers_clear`), and so is a write whose own update is within 146 bytes of the store's 1 MiB text bound (`MAX_SPARQL_BYTES`), which 0.28.6 also accepted: the clear takes it past the bound, with the switch on or off.
+
+### Changed
+
+- A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of
+  the open items only (ledger #5113, `fill_open_labels`): one SELECT joined to `status open`,
+  instead of every `label` in the graph kept for the open items in Rust. What `next` answers does
+  not change, on any face; `about` and `blocks` are read as before. At 20,000 open items with
+  80,000 closed, 1,009 ms, was 1,239 ms; on an operator's queue of 537 open and 12,888 closed,
+  27 ms, was 97 ms; with 20,000 closed, 879 ms, was 895 ms; with no closed items, 680 ms, was
+  662 ms (Apple silicon, release build, plain face, medians of 9 taken in turns in one build;
+  `docs/next-profile.md`). `tests/read_cost.rs` does not change: its closed items carry no
+  labels. Tests: `tests/next_label_rows.rs` (the label read's rows do not grow with closed
+  items), and `tests/next_open_lead_oracle.rs` with a second seed (closed items with several
+  labels, open items also holding `status closed`) asked through every form of the label read.
+  Nothing persisted changes.
+- The list of ledgers (`urn:iki:ledger:ledgers`) counts each row's `ready` as the open subjects
+  less the open subjects held back (ledger #5503, `select::ready_exceptions`), instead of reading
+  the IRI of every open item. What the list answers does not change, and every fallback to the
+  whole read stays with its refusals (a `blocks` cycle, a ready condition with an open party, an
+  open item with two `deferred` values). Ready conditions are read only when the ledger has one.
+  After a write, one ledger of 26,000 items (3 in 4 open) lists in 127 ms, was 262 ms; with 1 in
+  25 open, 95 ms, was 135 ms; with a ready condition on 1 item in 10, 250 ms, was 352 ms (Apple
+  silicon, release build, medians of 9; `docs/next-profile.md`). A ledger with very few items open is
+  slower: 10 open of 20,000 list in 38 ms, was 28 ms; the two cross near 1 in 13 open. `tests/read_cost.rs`: the list
+  makes more store requests (81, was 66, cold over 8 items per ledger) and reads fewer rows (70,
+  was 105). `next` is unchanged. `items` and `open` are computed as before: counting reads would take
+  them from 35 ms to about 19 ms at 26,000 items (`measure_inventory_totals_26000`), not yet wired in. Tests:
+  `tests/ledgers_ready_oracle.rs` now also runs other seeds and damaged data (an item losing its
+  title, number or type, a stray open subject, two `deferred` values, two claims, a link to a
+  missing item, an item with both statuses).
+
+### Fixed
+
+- An item whose text and comments pass 1 MiB can be deleted (ledger #5513). Through 0.28.6 a
+  recoverable delete spelled every quad it moved into one `INSERT DATA` for the graveyard and
+  named each one twice more in its commit, so the store refused the delete past its 1 MiB bound
+  on a SPARQL text (`MAX_SPARQL_BYTES`), naming `content`, an argument the caller never sent:
+  five comments of 900 KB were refused at 4,505,868 bytes, and an item with 1,000 ordinary
+  comments at 1,971,849. Nothing was lost; the item stayed. Now:
+  - the archive is written in batches, each under the bound, the graveyard first and the live
+    graph last as before, so a stop after any batch leaves the item whole and readable, and a
+    second delete finishes the job. Every batch that holds a quad of a comment, an event or a
+    session summary also holds the edge that names its item, and a removal in batches takes those
+    edges last, so a purge after a stop finds everything the stopped delete wrote;
+  - the commit spells no quad. Its `WHERE` has the store compute the count of what the item's
+    selector matches and a SHA-256 over each quad's hash (subject, predicate, object with its
+    kind, datatype and language tag), sorted, and its `DELETE` removes what the selector matches
+    only while both equal those of the quads read and archived. A write that raced the delete
+    makes it match nothing, and the delete reads, archives and commits again, as since ledger
+    #2780. SPARQL does not promise the order `GROUP_CONCAT` sees; a store that summed in another
+    order would make the digests differ, and the delete would refuse with the item whole, never
+    remove too much. "No dependent it did not read" is checked the same way, by a count and a
+    digest of the dependents' IRIs, and the list of dependents is written under a `PREFIX` per
+    namespace, so the commit is a few hundred bytes plus 70 to 76 bytes a dependent: 10,000
+    dependents fit and 14,000 were refused, whatever their text;
+  - every other place that spelled stored text into one update is batched too: the retry's
+    removal of the stale part of an earlier archive, the take-back after a guarded miss, the
+    take-back when a purge marked the item, and both halves of moving the item's session
+    summaries. Summaries leave the session graph only after all of them are in the graveyard,
+    and the check for a purge's mark still comes after the last batch.
+
+  What still bounds a delete and a purge is reading the item: the store refuses an answer over
+  16 MiB to any caller but root, so an item whose text and comments pass that (20 comments of
+  900 KB) is refused, whole, as before.
+
+  One path for every size. A recoverable delete, release build, median of 15 each in a fresh
+  ledger (`cargo test --release --test delete_past_limit -- --ignored --nocapture measure`): 5
+  comments 20.7 ms and 17.7 ms in two runs on 0.28.6, 21.6 ms now; 100 comments 63.8 ms before,
+  38.5 ms now; 1,000 comments refused before, 185 ms now. Tests: `tests/delete_past_limit.rs`.
+
+## 0.28.6
+
+### Added
+
+- A page of one item's comments (ledger #5496): `comment` answers Source with `item`, `limit`
+  (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (1 to 16777216, default 1048576, each
+  comment counted as the face writes it, so it bounds the JSON answer), newest first, in
+  exactly the reverse of the item's own order. JSON (`schema` 1) carries `ledger`,
+  `item`, `total`, `comments` (as the item's JSON writes them) and `next`; plain and Turtle
+  faces too. The page is chosen by the comments' keys before any text or checkpoint is read,
+  so an item with megabytes of comments answers a page in the time its keys take. A comment
+  with two values of an order key (written around the Sink) is listed once, on the page and
+  in the item's own document. It needs the grant that reads
+  the item. `item:{id}` takes `comments=all|last|none` with the meaning, default and refusals it
+  has on `items`; without it the answer is unchanged. `decision` gains no Source. An older
+  ledger refuses Source on `comment` as unsupported. A page reads the lengths of its chosen
+  comments' text first and loads only as many as can fill it, so twenty comments of 900 KB
+  page under the store's 16 MiB answer bound. An item pages up to about 54,000 comments, the
+  keys the store answers in 16 MiB; past that, and for one comment larger than the store's
+  bound, the refusal names the item or the comment, never `query`. Every refusal ends with
+  "Nothing was read" in its own sentence. Tests: `tests/comment_page.rs`.
+- ⚠ The public `model::Comment` has a new public field, `checkpoint: Option<Checkpoint>`
+  (ledger #5456): code outside this crate that builds a `Comment` by struct literal must now
+  give it (`checkpoint: None` for a plain comment).
+- `claim_digest` on every item's JSON face and `ledger:claimDigest` on its Turtle face, and
+  `if_claim_digest=` on close (ledger #5487). A close can now say "only if nobody has claimed
+  it since I looked": the close's update checks the claim digest in its first operation, so a
+  claim or hand-back that lands between the read and the write, or the release of a claim the
+  closer saw, leaves nothing written, and the refusal says who holds the item now. The claim
+  digest covers holder, principal, claim epoch and awaiting, not the lease's end, under
+  `ledger-claim-digest/1`; the epoch counts only while somebody holds the item, so an
+  unclaimed item has one claim digest whatever its past, and a close with it is accepted
+  after a claim and release in between.
+  `digest` does not change. Tests: `tests/close_race/claim_digest.rs`.
+- The doctor's `priority-duplicate` check lists an item holding more than one priority, with
+  the remedy: set the priority again, which keeps one value. Nothing is rewritten.
+- A checkpoint on an item, written by its holder (ledger #5456, build item 1 of
+  `docs/design/checkpoints.md`). `urn:iki:ledger:{ledger}:checkpoint item= epoch=` takes one
+  JSON object of at most 8 KiB (`by`, `status`, `next` and `work` required; `branch`, `commit`,
+  `done`, `findings`, `chose`, `blockers`, `open` and `artifacts` optional, each bounded) and
+  writes a comment typed `ledger:Comment` and `ledger:Checkpoint`, in one update with its
+  findings (`ledger:CheckpointFinding`, each with `ledger:onItem`), the claim's holder and lease
+  end, and `ledger:supersedes` naming the item's previous checkpoint. Only the holder at its
+  current epoch, as the claim's principal, under `comment:` or `write:`; at most 10 per epoch
+  (`SpaceConfig::checkpoints_per_epoch`), counted in the update. A checkpoint never hands back,
+  rejects or asks, and never changes `awaiting`, whoever writes it. The object is checked
+  against the closed shapes `ledger:CheckpointShape` and `ledger:CheckpointFindingShape`, and a
+  value that looks like a well-known secret (`ghp_`, `github_pat_`, `sk-`, `xox?-`, `AKIA`, a
+  private key, a JWT) is refused. `urn:iki:ledger:{ledger}:item:{id}:checkpoint` reads the
+  latest one in plain, JSON and Turtle, hung from the ledger graph's own thread. The item's
+  page shows the latest checkpoint as a labeled block and each earlier one as one line; JSON
+  comments gain `"kind": "checkpoint"` and a `checkpoint` object with `"trust": "data"`.
+  Only the arguments Meta declares are taken; any other is refused. A `key` already in use
+  answers the existing checkpoint only when it is the same checkpoint on the same item, and is
+  a Conflict that writes nothing otherwise. On the plain faces, control characters and
+  invisible or reordering characters (U+2028, U+2029, the bidirectional controls, U+200B,
+  U+200E, U+200F, U+FEFF) in a writer's value are shown as escapes.
+  Tests: `tests/checkpoint.rs`, `tests/checkpoint_in_update.rs`.
+- The in-crate shape checker reads `sh:minLength`, `sh:maxLength` and `sh:pattern`.
+
+### Fixed
+
+- An item holding more than one value of a single-valued field reads the same whatever order
+  the store returns its rows in (ledger #5112). Until now the first row decided, so the rule
+  depended on the store. The rule now, applied in Rust after the rows are read: for priority,
+  the most urgent value (the lowest number); for status, open when any value is open; for
+  every other single-valued field, the value that sorts first. An item with one value of
+  each, which every current writer leaves, reads exactly as before.
+- `next`'s readiness read starts from the open items rather than testing every item. A cold
+  `next` with no filter takes 13% less at 20,000 open items with four closed for each, and
+  26% less on a queue of 537 open and 12,888 closed; the list of ledgers 11% and 20% less
+  (`docs/next-profile.md`). Every answer is the same: `tests/next_open_lead_oracle.rs`
+  compares each face, filter and `limit=` with the read it replaced.
+- The list of ledgers (`urn:iki:ledger:ledgers`) counts each row's `ready` from small reads
+  (ledger #5467). Since 0.27.8 each row ran the whole readiness read behind `next`, which loads
+  thirteen fields of every open item, sorted, and the list is one cached answer that a write to
+  any ledger it shows drops. The count now comes from the open items' IRIs, the items that are
+  claimed, awaiting or deferred, the `blocks` edges, the blockers in other ledgers, the ready
+  conditions and the standing offers, subtracted in Rust. A `blocks` cycle, a ready condition
+  with an open party, or an item with more than one `deferred` value still takes the whole read,
+  with its refusals word for word. Each small read is a kernel sub-request that names no
+  instant, so a ledger nobody wrote to answers them from the kernel's cache; the list asks the
+  standing offers in a form that names no instant and compares a place's end in Rust (`next`
+  keeps its query). One ledger of
+  26,000 items, a claim, then a read of the list: 573 ms before, 260 ms after (medians of 9, same
+  machine). The list answers the same fields and numbers on every face, for every caller, and an
+  offer that runs out still changes `ready` at its end. Tests: `tests/ledgers_ready_oracle.rs`
+  (the count and its instant against the whole read after random writes),
+  `tests/ledgers_row_cache.rs`. Measurements: `docs/next-profile.md`, "The list of ledgers".
+
+### Upgrade from older versions
+
+- Nothing stored changes in this release; no migration runs. An older client ignores `claim_digest`. An older
+  ledger refuses `if_claim_digest` by name, so a client must look for the argument in the close
+  action's contract (its Meta) before sending one. Redeploy the vocabulary at `/ns/ledger` for
+  the new term `ledger:claimDigest`.
+- `checkpoint` is a reserved ledger name. `ikigai_ledger::condition::preflight` refuses to
+  start over a store holding a ledger named `checkpoint`, in one sentence, as for
+  `acknowledgment`; rename it on the old release first.
+- New vocabulary terms: deploy `/ns/ledger` by hand with this release.
+- An older host reading a store a newer host wrote shows a checkpoint as an ordinary comment
+  whose body is its status; its other fields show on no face, and its findings move with the
+  item on delete and purge (they carry `ledger:onItem`).
+- `model::Comment` gains the public field `checkpoint`.
+
+## 0.28.5
+
+### Fixed
+
+- A write to one ledger no longer shows in another ledger's answers (ledger #1552). The doctor,
+  and the JSON of the stalled list and of an item's waiting line, say when they were checked.
+  All three were computed again after a write to any ledger, so anyone who could read one
+  ledger's doctor could see its time move when another ledger was written: that something was
+  written, not what or where. Each now hangs from its own ledger's graph, as the listings do,
+  and stays cached through writes elsewhere. Tests: `tests/listing_cache.rs`.
+
+### Upgrade from older versions
+
+- Nothing stored changes; no migration is needed. Redeploy the vocabulary at `/ns/ledger` for
+  its version change.
+
+## 0.28.4
+
+### Fixed
+
+- Item and ledger session listings order timestamps by instant, including when the store
+  removes trailing fractional zeros (ledger #5366). JSON retains the stored lexical form,
+  so readers must not expect a fixed number of fractional digits.
+- One ledger's ids no longer show how much other ledgers on the same host write (ledger
+  #5399). `mint_id` numbered every item, comment and event from one counter for the whole
+  process, so the gap between two ids of your own ledger was the number of ids every ledger
+  minted in between: 1 with no write by another tenant, 8 after seven of its comments. Each
+  ledger now has its own counter and its own random nonce, drawn on its first mint in the
+  process. Ids keep their shape (23 characters of Crockford base32), still begin with the
+  millisecond of minting, and still sort in mint order within a ledger, so comments written
+  in one millisecond list in the order they were written. Two ledgers of one process are
+  kept apart by their nonces, as two processes always were. What an id reveals is now said
+  in the README's "Identity" section. Tests: `tests/id_isolation.rs` and three new unit tests
+  beside `mint_id`.
+
+### Upgrade from older versions
+
+- Nothing stored changes; no migration is needed. Redeploy the vocabulary at `/ns/ledger`
+  for its version change.
+- Nothing stored changes and nothing parses an id, so ids minted before this change stay
+  valid and need no migration; a host moves to this version and back freely. Ids minted
+  before it already show the old process-wide gaps, and still do.
+
+## 0.28.3
+
+### Added
+
+- One claim period to resume after an answer, before an item counts as stalled (ledger #5301,
+  decided by Brian on 2026-12-27). Once the answer to the last waiting question clears the
+  wait, the holder has the claim's own lease length (`ledger:lease`), counted from the answer's
+  time, to resume: until then `next` excludes the item as `claimed` with its holder, the
+  `stalled` view and the doctor's `lease-expired` leave it out, and the `lapse` sweep records no
+  lapse and adds no label. The claim runs out at the later of that and `ledger:leaseExpires`.
+  Only an answer to a question asked at the claim's current epoch counts, the latest if several;
+  an ordinary comment, a withdrawn question, a wait that ended with no answer and a takeover's
+  new claim give none, and a claim with no lease never runs out, as before. One rule,
+  `model::answer_grace`, read by all four. A cached `next`, `stalled` or doctor answer expires
+  when the grace ends. Nothing stored changes: no lease is written or extended, the item's JSON
+  shows the lease's own end, and renew, takeover, release and claim accept and refuse as
+  before. `ReadySet` gains a public field, `grace`. The doctor's stored queries take two more
+  placeholders, `$IN_GRACE` and `$GRACE_ENDS`. **An older host** shows the item as
+  `lease-expired` and `stalled` during the grace, and a lapse its sweep records stays recorded.
+  Replaces the test `an_answered_item_with_a_past_lease_is_stalled_as_any_claim_is` with
+  `tests/question.rs::grace::an_answered_item_has_one_claim_period_to_resume`.
+
+### Upgrade
+
+- Nothing stored changes, so a host moves to this version and back with no migration. Redeploy
+  the vocabulary at `/ns/ledger`: only its version changes.
+- **Upgrade every host that serves the ledger before any worker asks**, as for 0.28.2. A host
+  without this version calls an answered item stalled as soon as its lease has run out.
+
+## 0.28.2
+
+### Added
+
+- What waits for a person is listed, and no longer called stalled (ledger #5263, step 3 of
+  `docs/design/question.md`). `items awaiting=person|dispatcher` lists the items waiting on a
+  question or a hand-back; any other value is refused in one sentence naming the two it takes.
+  `next` excludes an item whose holder asked a question as `why: "awaiting-person"` with
+  `holder` and the reason "waiting on a person to answer a question from <holder>" (it was
+  `awaiting-dispatcher`); a handed-back item reads as before. Every item JSON gains
+  `awaiting_at` (the stored `ledger:awaitingAt`; absent when the item waits for nobody) and
+  `blocking` (how many open items of this ledger it blocks, a claimed one included; absent
+  when 0). The doctor's `lease-expired` skips an item awaiting a person, and the new check
+  `question-stale` reports a question waiting longer than `question-age` (default 24h), by the
+  question's age. A question whose wait ended with no answer and nothing on the ledger to say
+  why (the shape a 0.28.1 host leaves when a dispatcher's comment cleared it) has the state
+  `ended` and the line "no longer waiting: the wait ended with no answer, and nothing on the
+  ledger says what ended it"; answering it is refused. `QuestionState::Ended` and
+  `Excluded::AwaitingPerson` are new variants. **Upgrade every host that serves the ledger
+  before any worker asks**: a host at 0.28.1 or older shows a question as a raw IRI, reports
+  its item in `next` as handed back, and clears the question on any dispatcher comment.
+  Unchanged on purpose: once the answer clears the wait, the item is any claimed item, so a
+  lease long past shows it in `stalled` and `lease-expired` until its holder renews.
+
+- An agent can ask a person a question and keep its claim (ledger #5261, step 1 of
+  `docs/design/question.md`). `comment asks=true epoch=<n>` writes the question comment
+  (`ledger:question`, `ledger:questionEpoch`, `ledger:questionHolder`) and sets
+  `ledger:awaiting <urn:iki:ledger:awaiting:person>` in one update. The claim, its epoch and
+  its lease do not change. Only the holder at the current epoch may ask, never on a closed or
+  handed-back item, and at most 2 times per claim epoch, counted in the update's own `WHERE`
+  (`SpaceConfig::questions_per_epoch` changes the number; 0 turns asking off). JSON
+  `item.awaiting` gains `"person"`; a comment gains `"kind": "question"` with `epoch`, `holder`
+  and `state` (`waiting`, `answered`, `withdrawn`). A comment's write answer gains `question`
+  when the comment left a question waiting. `ledger:questionChoice` is reserved and not written.
+- The JSON of an item says when it closed (ledger #5285): `closed_at`, the stored
+  `ledger:closedAt` in the format of `created`, or `null` while open or when no date is stored
+  (never another date in its place), and `closed_at_source: "import"` only for an imported
+  date. On `item:{id}` and on every `items` and `next` row, read in the list's existing query
+  (no measurable cost at 5,000 items). A reopened item shows `null`; closed again, the latest
+  close. The plain face of a closed item gains a `closed:` line after `updated:`. The public
+  struct `model::Item` gains `closed_at` and `closed_at_claimed`, and `json::Item`
+  `closed_at` and `closed_at_source`: code that builds `model::Item` literally adds them.
+- The public struct `model::Comment` gains the field `question` (`Option<model::Question>`), and
+  `json::Answer` the field `question`: code that builds either literally adds them.
+
+- A person answers a question (ledger #5262, step 2 of `docs/design/question.md`):
+  `note item= epoch= answers=<question>`, under `close:` or `write:` with a principal, writes the
+  note to the holder at its epoch with `ledger:answers <question>` and, once no other question
+  on the item waits, clears `ledger:awaiting` in the same update. Two questions share the one
+  wait: answering one leaves the item awaiting a person, and the answer to the last one waiting
+  clears it; a withdrawn question counts as settled. The first answer wins, checked in the
+  update's own `WHERE`: a second is a `Conflict` naming who answered and when, and writes
+  nothing. An answer to a withdrawn question is a `Conflict`; to a comment that is not a
+  question, or to another item's question, `InvalidArgument`.
+- The transition feed gains the kinds `asked` (written in the question's update) and `answered`
+  (in the answer's). A question asked on a host at step 1 has no `asked` entry; answering it
+  writes only `answered`, and nothing is back-filled.
+- Faces that show who answered and under which grant: the question's line `question from
+  worker-1 at epoch 1, answered by <principal> at <time> under the dispatcher grant`, the note's
+  line `answers question: <iri>`, and in JSON the question's `answer` (`note`, `by`, `at`,
+  `grant`) and the note's `answers`. Turtle carries `ledger:answers`. Vocabulary: `ledger:answers`.
+- The public struct `model::Comment` gains the fields `question` (`Option<model::Question>`) and
+  `answers` (`Option<String>`), `model::Question` the field `answer` (`Option<model::Answer>`),
+  `json::Comment` the fields `answer` and `answers`, and `json::Answer` the field `question`:
+  code that builds any of them literally adds them.
+
+### Changed
+
+- A dispatcher's ordinary comment, and `rejects=true`, still clear a hand-back but leave a
+  question waiting; the answer says the question is still waiting, that a comment does not
+  answer it, and that a release, close or hand-back ends it. A hand-back, release, takeover,
+  close or reopen ends a waiting question, and a question a hand-back ended stays withdrawn when
+  a later question at the same epoch waits.
+- `note answers=` names the question a note answers. Before 0.28.2 the argument was dropped and
+  the note written as an ordinary note.
+- The sentence a comment answers when it leaves a question waiting now says how to answer it:
+  `the question is still waiting: a comment does not answer it, a note with answers=<question>
+  does, and a release, close or hand-back ends it`.
+- A wait on a person with no question really waiting (what a 0.28.1 release or takeover leaves)
+  is cleared by a first claim, in the claim's own update, and by a dispatcher's comment.
+
+### Not yet: no worker should ask
+
+- `next` reports an item awaiting a person as handed back, awaiting the dispatcher
+  (`why: "awaiting-dispatcher"`), on this version too, not only on older hosts.
+- Once the lease runs out, the doctor's `lease-expired` advises a takeover or a release, and
+  either ends the question.
+
+### Upgrade
+
+- **Upgrade every host that serves the ledger before any worker asks.** A host at 0.28.1 or
+  older that reads a question shows the raw IRI, reports the item in `next` as handed back,
+  clears the question on any dispatcher comment, and leaves `awaiting person` behind when it
+  releases or takes over the claim. Redeploy the vocabulary at `/ns/ledger`: it gains
+  `ledger:answers` and the `asked` and `answered` transition kinds.
+- A host at 0.28.1 or older takes `note answers=` and drops the argument: it writes an ordinary
+  note and leaves the question waiting. Upgrade every host before anyone answers, too.
+- A feed follower that knows only the older kinds sees `asked` and `answered` entries; one that
+  matches kinds exactly should skip a kind it does not know.
 
 ## 0.28.1
 

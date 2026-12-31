@@ -926,10 +926,12 @@ impl WaitEndpoint {
             deadline
         };
         let repr = clock.until(repr, deadline);
+        // Hung from this ledger's graph alone, as the doctor is: `checked_at` shows each
+        // recomputation.
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)
-            .depends_on(ikigai_store::GRAPH_UPDATE_THREAD))
+            .depends_on(ikigai_store::graph_thread(&client.ledger().graph())))
     }
 
     async fn join(
@@ -1493,7 +1495,7 @@ impl Endpoint for OffersEndpoint {
 
 /// One effective offer in a ledger, for `next`.
 pub(crate) struct Standing {
-    item: String,
+    pub(crate) item: String,
     waiter: String,
     principal: Option<String>,
     ends: u64,
@@ -1511,16 +1513,39 @@ pub(crate) async fn standing_offers(
     client: &StoreClient<'_, '_>,
     now: u64,
 ) -> Result<Vec<Standing>> {
+    standing_offers_with(client, now, true).await
+}
+
+/// [`standing_offers`] whose query names no instant (ledger #5467): a place's end is compared in
+/// Rust, so the query is the same at every instant and the kernel's cache answers it for a ledger
+/// nobody wrote to. The same offers. For the list of ledgers; `next` keeps the form above.
+pub(crate) async fn standing_offers_uncut(
+    client: &StoreClient<'_, '_>,
+    now: u64,
+) -> Result<Vec<Standing>> {
+    standing_offers_with(client, now, false).await
+}
+
+async fn standing_offers_with(
+    client: &StoreClient<'_, '_>,
+    now: u64,
+    cut_in_query: bool,
+) -> Result<Vec<Standing>> {
     // ★ "Open" is a FILTER over the union's few rows, never a pattern joined to it (ledger
     // #5009): joined, the store started from the `status open` pattern and probed the union
     // once per open item, which was 0.47 s of a 5.2 s `next` at 50,000 open items, with no
     // offer or place anywhere. As a filter it costs what the offers and places cost.
+    let (selected, cut) = if cut_in_query {
+        ("?item", format!(" . FILTER(?live > {})", datetime(now)))
+    } else {
+        ("?item ?live", String::new())
+    };
     let rows = client
         .select(&format!(
-            "SELECT DISTINCT ?item WHERE {{ {} }}",
+            "SELECT DISTINCT {selected} WHERE {{ {} }}",
             client.in_graph(&format!(
                 "{{ ?item <{to}> ?to }} UNION \
-                 {{ ?place <{on}> ?item ; <{expires}> ?live . FILTER(?live > {at}) }}\n\
+                 {{ ?place <{on}> ?item ; <{expires}> ?live{cut} }}\n\
                  FILTER EXISTS {{ ?item <{status}> <{open}> }}\n\
                  FILTER NOT EXISTS {{ ?item <{by}> ?held }}",
                 to = v::OFFERED_TO,
@@ -1529,15 +1554,22 @@ pub(crate) async fn standing_offers(
                 status = v::STATUS,
                 open = v::OPEN,
                 by = v::CLAIMED_BY,
-                at = datetime(now),
             ))
         ))
         .await?;
     let mut offers = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for row in &rows {
         let Some(iri) = row.get("item") else {
             continue;
         };
+        let live = match row.get("live") {
+            None => true,
+            Some(live) => model::millis(&live.value).is_some_and(|live| live > now),
+        };
+        if !live || !seen.insert(iri.value.clone()) {
+            continue;
+        }
         let Some(item) = model::load_item(client, &iri.value).await? else {
             continue;
         };
@@ -1598,6 +1630,38 @@ pub(crate) fn exclude_offered(
         return Some(now);
     }
     // A made-up offer that is not shown is not bounded by its moving end, only by its place.
+    offers
+        .iter()
+        .map(|o| {
+            if o.synthesized {
+                o.lapses
+            } else {
+                o.ends.min(o.lapses)
+            }
+        })
+        .min()
+}
+
+/// [`exclude_offered`] with no waiter, over a ready set of IRIs (ledger #5467): every offered
+/// item leaves `ready`, whoever asks, since an offer is honored only for the waiter it names.
+/// Returns the same instant [`exclude_offered`] would.
+pub(crate) fn remove_offered(
+    ready: &mut std::collections::BTreeSet<String>,
+    offers: &[Standing],
+    now: u64,
+) -> Option<u64> {
+    if offers.is_empty() {
+        return None;
+    }
+    let mut shown_moving = false;
+    for o in offers {
+        if ready.remove(&o.item) {
+            shown_moving |= o.synthesized;
+        }
+    }
+    if shown_moving {
+        return Some(now);
+    }
     offers
         .iter()
         .map(|o| {

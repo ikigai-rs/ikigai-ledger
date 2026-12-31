@@ -6,7 +6,7 @@
 //! urn:iki:ledger:{ledger}:items          Source              the list, filtered
 //! urn:iki:ledger:{ledger}:item:{id}      Source Sink Delete  one item, edit it, delete it
 //! urn:iki:ledger:{ledger}:append         Sink                file a new item
-//! urn:iki:ledger:{ledger}:comment        Sink                append a comment
+//! urn:iki:ledger:{ledger}:comment        Source Sink         a page of comments / append one
 //! urn:iki:ledger:{ledger}:note           Sink                a dispatcher's note to the holder
 //! urn:iki:ledger:{ledger}:close          Sink                close with a reason
 //! urn:iki:ledger:{ledger}:reopen         Sink                undo a close
@@ -102,7 +102,7 @@
 //! because they are correct and because the day a read stops going through the store is the
 //! day they become load-bearing, but do not read that list as what keeps the cache honest.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -402,6 +402,7 @@ macro_rules! under_token {
 }
 
 mod across;
+mod checkpoint;
 mod condition;
 mod counts;
 mod evidence;
@@ -452,7 +453,22 @@ pub struct SpaceConfig {
     evidence_kinds: Vec<crate::condition::EvidenceKind>,
     condition_query_bytes: usize,
     ordered_listing: Option<bool>,
+    questions_per_epoch: u64,
+    checkpoints_per_epoch: u64,
 }
+
+/// What a comment that leaves a question waiting says about it (ledger #5261), and how to
+/// answer it (ledger #5262).
+const QUESTION_STILL_WAITING: &str = "the question is still waiting: a comment does not answer \
+                                      it, a note with answers=<question> does, and a release, \
+                                      close or hand-back ends it";
+/// [`QUESTION_STILL_WAITING`] as the plain answer's suffix.
+const QUESTION_STILL_WAITING_PLAIN: &str = "; the question is still waiting: a comment does not \
+                                            answer it, a note with answers=<question> does, and \
+                                            a release, close or hand-back ends it";
+
+/// How many questions a claim may ask at one epoch by default (ledger #5261).
+pub const DEFAULT_QUESTIONS_PER_EPOCH: u64 = 2;
 
 impl Default for SpaceConfig {
     fn default() -> Self {
@@ -467,6 +483,8 @@ impl Default for SpaceConfig {
             evidence_kinds: Vec::new(),
             condition_query_bytes: crate::condition::DEFAULT_QUERY_BYTES,
             ordered_listing: None,
+            questions_per_epoch: DEFAULT_QUESTIONS_PER_EPOCH,
+            checkpoints_per_epoch: checkpoint::DEFAULT_CHECKPOINTS_PER_EPOCH,
         }
     }
 }
@@ -513,6 +531,22 @@ impl SpaceConfig {
     /// the host also raises the store's query budget.
     pub fn condition_query_bytes(mut self, bytes: usize) -> Self {
         self.condition_query_bytes = bytes.min(crate::condition::MOST_QUERY_BYTES);
+        self
+    }
+
+    /// The most questions (`comment asks=true`) a claim may ask at one epoch (ledger #5261):
+    /// [`DEFAULT_QUESTIONS_PER_EPOCH`] (2) by default. Counted inside the asking write, so two
+    /// asks racing cannot both pass it. 0 turns asking off.
+    pub fn questions_per_epoch(mut self, most: u64) -> Self {
+        self.questions_per_epoch = most;
+        self
+    }
+
+    /// The most checkpoints (`…:{ledger}:checkpoint`) a claim may write at one epoch (ledger
+    /// #5456): 10 by default. Counted inside the writing update, so two checkpoints racing
+    /// cannot both pass it.
+    pub fn checkpoints_per_epoch(mut self, most: u64) -> Self {
+        self.checkpoints_per_epoch = most;
         self
     }
 
@@ -786,6 +820,10 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
         )
         .bind(ItemPartGrammar::part("notes"), note::NotesEndpoint)
         .bind(
+            ItemPartGrammar::part("checkpoint"),
+            checkpoint::CheckpointSource,
+        )
+        .bind(
             LedgerGrammar::action("note"),
             note::NoteEndpoint {
                 participants: participants.clone(),
@@ -822,6 +860,15 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
                 shapes: Arc::clone(&shapes),
                 decision: false,
                 tokens: tokens.clone(),
+                questions: config.questions_per_epoch,
+            },
+        )
+        .bind(
+            LedgerGrammar::action("checkpoint"),
+            checkpoint::CheckpointEndpoint {
+                participants: participants.clone(),
+                tokens: tokens.clone(),
+                most: config.checkpoints_per_epoch,
             },
         )
         .bind(
@@ -831,6 +878,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
                 shapes: Arc::clone(&shapes),
                 decision: true,
                 tokens: tokens.clone(),
+                questions: config.questions_per_epoch,
             },
         )
         .bind(
@@ -1126,21 +1174,30 @@ const CROCKFORD: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
 /// two `ledger:onItem` edges — which then died with whichever item was deleted first. A
 /// fixed clock, the kind every replay harness uses, did it with two sequential calls.
 ///
-/// So the suffix is `nonce + sequence`: a process-wide counter that every mint
-/// increments, offset by a per-process random nonce. Within one process two mints cannot
-/// collide at all — the map from sequence to suffix is a bijection on 64 bits. The nonce
-/// is what keeps two *processes* apart (two ledgers merged later, a restart under a fixed
-/// clock), and there it is a 64-bit chance rather than a guarantee, which is the honest
-/// strength of anything that does not consult the store.
+/// So the suffix is `nonce + sequence`: a counter **for each ledger** that every mint in
+/// that ledger increments, offset by a random nonce drawn for that ledger the first time
+/// this process mints in it. Within one ledger of one process two mints cannot collide at
+/// all — the map from sequence to suffix is a bijection on 64 bits. The nonce is what keeps
+/// two *counters* apart (two ledgers of one process merged later, two processes, a restart
+/// under a fixed clock), and there it is a 64-bit chance rather than a guarantee, which is
+/// the honest strength of anything that does not consult the store.
 ///
-/// Ids minted before 0.3 keep the 16-character shape and stay valid: nothing parses an id,
-/// it is only ever compared whole.
+/// # ⚠ Why the counter is per ledger (ledger #5399)
 ///
-/// Fallible only because the nonce is: see [`process_nonce`].
-fn mint_id(now: u64) -> Result<String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-    let suffix = process_nonce()?.wrapping_add(SEQUENCE.fetch_add(1, Ordering::Relaxed));
+/// Until 0.28.3 one counter and one nonce served every ledger in the process, so the gap
+/// between two ids of your own ledger was the number of ids minted in between by
+/// *everyone*: on a host two teams share, each could read how much, and when, the other
+/// wrote. Now one ledger's ids say nothing of another's. What an id still reveals: the
+/// millisecond it was minted, and — to whoever sees two ids of the same ledger — how many
+/// ids that ledger minted between them on this process. It reveals no content and grants
+/// nothing: nothing parses an id, it is only ever compared whole.
+///
+/// Ids minted before 0.3 keep the 16-character shape and ids minted before the per-ledger
+/// counter keep theirs: all stay valid, and none needs a migration.
+///
+/// Fallible only because the nonce is: see [`entropy`].
+fn mint_id(ledger: &Ledger, now: u64) -> Result<String> {
+    let suffix = next_suffix(ledger)?;
     let mut id = String::with_capacity(23);
     for shift in (0..10).rev() {
         id.push(CROCKFORD[((now >> (shift * 5)) & 31) as usize] as char);
@@ -1153,23 +1210,40 @@ fn mint_id(now: u64) -> Result<String> {
     Ok(id)
 }
 
-/// A random number fixed for the life of the process (or of the wasm instance).
+/// The next suffix for `ledger`: its nonce plus its sequence, which then advances.
 ///
-/// Drawn once, on the first mint. If two first mints race, both draw and one value wins;
-/// every mint after that sees the winner, which is all "fixed for the life of the
-/// process" has to mean.
-fn process_nonce() -> Result<u64> {
-    static NONCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    if let Some(nonce) = NONCE.get() {
-        return Ok(*nonce);
-    }
-    let drawn = entropy()?;
-    Ok(*NONCE.get_or_init(|| drawn))
+/// The nonce is drawn once per ledger per process, on that ledger's first mint, and held
+/// for the life of the process (or of the wasm instance). Nonce and sequence are read and
+/// advanced under one lock, so mints in one ledger are numbered in the order they happen —
+/// the order `model::load_comments` breaks a same-millisecond tie on. A failed draw leaves
+/// nothing behind, so the next mint draws again.
+fn next_suffix(ledger: &Ledger) -> Result<u64> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    /// Ledger name → (nonce, next sequence).
+    static COUNTERS: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+    let counters = COUNTERS.get_or_init(|| Mutex::new(HashMap::new()));
+    // A panic while holding the lock cannot leave a half-advanced counter: the entry is
+    // written whole. So a poisoned lock is still a consistent map.
+    let mut counters = counters.lock().unwrap_or_else(|e| e.into_inner());
+    let (nonce, sequence) = match counters.get_mut(ledger.name()) {
+        Some(counter) => counter,
+        None => {
+            let drawn = entropy()?;
+            counters
+                .entry(ledger.name().to_string())
+                .or_insert((drawn, 0))
+        }
+    };
+    let suffix = nonce.wrapping_add(*sequence);
+    *sequence = sequence.wrapping_add(1);
+    Ok(suffix)
 }
 
 /// Native (and WASI): `RandomState`, the one source of randomness in `std` that needs no
 /// dependency and no filesystem. Its keys are seeded from the operating system once per
-/// thread, so hashing a constant through it yields a per-process nonce.
+/// thread and advanced on every `RandomState::new`, so hashing a constant through a fresh
+/// one yields a fresh nonce for each ledger.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn entropy() -> Result<u64> {
     use std::hash::{BuildHasher, Hasher};
@@ -1324,8 +1398,8 @@ fn batch(operations: &[String]) -> String {
 ///
 /// ⚠ Per item: two items' revisions are unrelated, and no reader compares them.
 ///
-/// A node that records a transition (a claim, a release, a hand-back, a lapse, a close or a
-/// reopen) also takes its place in the ledger's transition feed here, in the same update
+/// A node that records a transition (a claim, a release, a hand-back, a lapse, a close, a
+/// reopen, a question or its answer) also takes its place in the ledger's transition feed here, in the same update
 /// (ledger #4116, [`transition::record`]).
 pub(crate) fn revise(client: &StoreClient<'_, '_>, item: &str, node: &str) -> String {
     let revision = format!(
@@ -1590,7 +1664,7 @@ async fn write_note(
     token: Option<&replay::Token>,
     answer: impl FnOnce(&str) -> Result<Representation>,
 ) -> Result<Representation> {
-    let iri = client.ledger().comment(&mint_id(now)?);
+    let iri = client.ledger().comment(&mint_id(client.ledger(), now)?);
     let answer = answer(&iri)?;
     let record = token.map(|token| token.triples(&answer, now));
     write_keyed_comment(
@@ -1620,8 +1694,17 @@ enum Handback {
     /// `handback=true`: the item now awaits its dispatcher.
     Set,
     /// `rejects=true`, or any comment from a caller holding the close grant: the item no
-    /// longer awaits anyone.
+    /// longer awaits its dispatcher. A question waiting on a person is left standing
+    /// (ledger #5261): only an answer, a hand-back, release, takeover, close or reopen ends it.
     Clear,
+    /// `asks=true` (ledger #5261): the comment is a question from the holder at `epoch`, and
+    /// the item now awaits a person. The claim and its epoch do not change.
+    Ask {
+        /// The claim epoch the question is asked at.
+        epoch: u64,
+        /// The most questions a claim may ask at one epoch.
+        most: u64,
+    },
 }
 
 /// Whether this caller is the ledger's DISPATCHER: holds `close:{ledger}` or
@@ -1645,6 +1728,7 @@ fn handback_update(
     comment: &str,
     handback: Handback,
     guard: &str,
+    lists: Option<&model::WaitLists>,
     now: u64,
 ) -> String {
     // Keep the latest decision even after clearing: legacy evidence before an answer
@@ -1661,8 +1745,33 @@ fn handback_update(
         v::AWAITING_AT
     ));
     let stamp = format!("<{item}> <{}> {}", v::AWAITING_AT, datetime(now));
+    // ★ A question really waiting on a person is not the dispatcher's to clear with a remark
+    // (ledger #5261). A wait with no such question (one an older host left after a release or
+    // a takeover) is cleared as before.
+    // ★ Listed (ledger #5262): the item's questions and hand-backs read before the write, in a
+    // `VALUES` beside each pattern, so the copy is the item's own, and the write holds only while
+    // the lists are whole ([`model::WaitLists`]).
+    let not_a_question = match lists {
+        Some(lists) => client.in_graph(&format!(
+            "FILTER NOT EXISTS {{ {} }} {}",
+            model::question_waiting_in("?waitingQuestion", &format!("<{item}>"), lists),
+            lists.unchanged()
+        )),
+        None => client.in_graph(&format!(
+            "FILTER NOT EXISTS {{ {} }}",
+            model::question_waiting("?waitingQuestion", &format!("<{item}>"))
+        )),
+    };
     match handback {
         Handback::Unchanged => String::new(),
+        Handback::Ask { .. } => format!(
+            "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {guard} }}",
+            client.in_graph(&format!(
+                "<{item}> <{}> <{}> . {stamp}",
+                v::AWAITING,
+                v::iri::AWAITING_PERSON
+            )),
+        ),
         Handback::Set => format!(
             "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {guard} }}",
             client.in_graph(&format!(
@@ -1673,7 +1782,7 @@ fn handback_update(
         ),
         Handback::Clear => batch(&[
             format!(
-                "INSERT {{ {} }} WHERE {{ {} {guard} }}",
+                "INSERT {{ {} }} WHERE {{ {} {not_a_question} {guard} }}",
                 client.in_graph(&format!("<{comment}> <{}> ?handback", v::REJECTS)),
                 client.in_graph(&format!(
                     "<{item}> <{awaiting}> ?awaiting . ?handback <{on}> <{item}> . \
@@ -1687,11 +1796,51 @@ fn handback_update(
                 )),
             ),
             format!(
-                "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {guard} }}",
+                "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {not_a_question} {guard} }}",
                 client.in_graph(&stamp),
             ),
         ]),
     }
+}
+
+/// The update that ends an item's wait on a person once `comment`, an answer just written to
+/// `question` (ledger #5262), leaves no question on it waiting. It runs AFTER the answer's
+/// insert in the same update, and holds only when that insert landed, so a refused answer
+/// clears nothing and the wait clears in exactly one update: the one that answers the last
+/// question still waiting. Empty when `question` is `None`.
+fn answered_update(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    comment: &str,
+    question: Option<&str>,
+    lists: Option<&model::WaitLists>,
+    now: u64,
+) -> String {
+    let (Some(question), Some(lists)) = (question, lists) else {
+        return String::new();
+    };
+    format!(
+        "DELETE {{ {} }} INSERT {{ {} }} WHERE {{ {} }}",
+        client.in_graph(&format!(
+            "<{item}> <{awaiting}> <{person}> . <{item}> <{at}> ?at",
+            awaiting = v::AWAITING,
+            person = v::iri::AWAITING_PERSON,
+            at = v::AWAITING_AT,
+        )),
+        client.in_graph(&format!("<{item}> <{}> {}", v::AWAITING_AT, datetime(now))),
+        client.in_graph(&format!(
+            "<{comment}> <{answers}> <{question}> ; <{on}> <{item}> . \
+             <{item}> <{awaiting}> <{person}> . OPTIONAL {{ <{item}> <{at}> ?at }} \
+             FILTER NOT EXISTS {{ {} }} {}",
+            model::question_waiting_in("?stillWaiting", &format!("<{item}>"), lists),
+            lists.unchanged(),
+            answers = v::ANSWERS,
+            on = v::ON_ITEM,
+            awaiting = v::AWAITING,
+            person = v::iri::AWAITING_PERSON,
+            at = v::AWAITING_AT,
+        )),
+    )
 }
 
 fn comment_triples(comment: &str, item: &str, text: &str, who: &Attribution, now: u64) -> String {
@@ -1714,6 +1863,9 @@ fn comment_triples(comment: &str, item: &str, text: &str, who: &Attribution, now
 #[derive(Default)]
 pub(crate) struct CommentExtra<'a> {
     decision: Option<&'a DecisionInput>,
+    /// What a checkpoint adds to the update (ledger #5456): its triples, its per-epoch limit
+    /// and the lease end and `supersedes` it reads inside the update.
+    checkpoint: Option<&'a checkpoint::Write>,
     /// `(epoch, grant)` when the comment is a dispatch note.
     note: Option<(u64, &'a str)>,
     /// The notes this comment acknowledges, each checked at [`acks_epoch`](Self::acks_epoch).
@@ -1726,6 +1878,8 @@ pub(crate) struct CommentExtra<'a> {
     iri: Option<&'a str>,
     /// A request token's record (ledger #4059), written by the comment's own `INSERT`.
     replay: Option<&'a str>,
+    /// The question a dispatch note answers (`note answers=`, ledger #5262).
+    answers: Option<&'a str>,
 }
 
 /// [`write_comment`] with an optional key (ledger #1178): with one, the comment is written
@@ -1754,8 +1908,15 @@ async fn write_keyed_comment(
 ) -> Result<String> {
     let comment = match extra.iri {
         Some(iri) => iri.to_string(),
-        None => client.ledger().comment(&mint_id(now)?),
+        None => client.ledger().comment(&mint_id(client.ledger(), now)?),
     };
+    // ★ What a clear or an answer tests a waiting question against, listed (ledger #5262).
+    let lists = if handback == Handback::Clear || extra.answers.is_some() {
+        Some(model::WaitLists::read(client, item).await?)
+    } else {
+        None
+    };
+    let lists = lists.as_ref();
     let mut triples = comment_triples(&comment, item, text, who, now);
     // ★ A request token's record rides in the comment's own triples (ledger #4059), so every
     // guard that keeps the comment out keeps the record out too, and neither lands alone.
@@ -1816,7 +1977,7 @@ async fn write_keyed_comment(
             &batch(&[
                 insert_on_live(client, &[item], &triples),
                 touch_dated(client, item, now, who.created, ""),
-                handback_update(client, item, &comment, handback, "", now),
+                handback_update(client, item, &comment, handback, "", lists, now),
                 revise(client, item, &comment),
             ]),
         )
@@ -1826,10 +1987,70 @@ async fn write_keyed_comment(
     // ★ A hand-back lands only on an OPEN item (ledger #1418): the endpoint refuses a closed
     // one before writing, and this clause holds against a close that lands between that read
     // and this write, so the comment and its `awaiting` are both written or neither is.
-    let open = if handback == Handback::Set {
-        client.in_graph(&format!("<{item}> <{}> <{}>", v::STATUS, v::OPEN))
-    } else {
-        String::new()
+    let open = match handback {
+        Handback::Set => client.in_graph(&format!("<{item}> <{}> <{}>", v::STATUS, v::OPEN)),
+        // ★ A question (ledger #5261) lands only on an open item that is not handed back,
+        // and only while the claim has asked fewer than `most` at this epoch: counted HERE,
+        // in the update's own WHERE, so two asks racing cannot both pass the limit. The
+        // fence (the holder at `epoch`) and the asker's principal are clauses beside it.
+        Handback::Ask { epoch, most } => {
+            triples.push_str(&format!(
+                "\n<{comment}> <{}> true ; <{}> {epoch} ; <{}> ?fenceHolder .",
+                v::QUESTION,
+                v::QUESTION_EPOCH,
+                v::QUESTION_HOLDER
+            ));
+            format!(
+                "{} {}",
+                client.in_graph(&format!(
+                    "<{item}> <{status}> <{open}> \
+                     FILTER NOT EXISTS {{ <{item}> <{awaiting}> <{dispatcher}> }} \
+                     {{ SELECT (COUNT(?asked) AS ?questionsAsked) WHERE {{ \
+                     ?asked <{question}> true ; <{on}> <{item}> ; <{qepoch}> {epoch} }} }} \
+                     FILTER(?questionsAsked < {most})",
+                    status = v::STATUS,
+                    open = v::OPEN,
+                    awaiting = v::AWAITING,
+                    dispatcher = v::iri::AWAITING_DISPATCHER,
+                    question = v::QUESTION,
+                    on = v::ON_ITEM,
+                    qepoch = v::QUESTION_EPOCH,
+                )),
+                client.in_graph(&extra.acker.clause(item)?)
+            )
+        }
+        _ => String::new(),
+    };
+    // ★ A checkpoint (ledger #5456) lands only while its claim has written fewer than the limit
+    // at its epoch, counted HERE, in every operation's WHERE.
+    let open = match extra.checkpoint {
+        Some(write) => {
+            triples.push_str(&write.triples);
+            format!("{open} {}", client.in_graph(&write.guard))
+        }
+        None => open,
+    };
+    // ★ An answer (ledger #5262) lands only while its question waits on this item and no note
+    // answers it yet: checked HERE, in the update's own WHERE, so of two answers racing to one
+    // question exactly one is written. The fence beside it holds the claim at the epoch.
+    let open = match extra.answers {
+        Some(question) => {
+            triples.push_str(&format!("\n<{comment}> <{}> <{question}> .", v::ANSWERS));
+            let lists = lists.expect("read for an answer");
+            format!(
+                "{open} {}",
+                client.in_graph(&format!(
+                    "{} {}",
+                    model::question_waiting_in(
+                        &format!("<{question}>"),
+                        &format!("<{item}>"),
+                        lists
+                    ),
+                    lists.unchanged()
+                ))
+            )
+        }
+        None => open,
     };
     let free = match key {
         Some(key) => {
@@ -1851,6 +2072,10 @@ async fn write_keyed_comment(
     } else {
         client.in_graph(fence)
     };
+    // ★ A checkpoint is the holder's (ledger #5456): the acknowledgment's principal clause.
+    if extra.checkpoint.is_some() {
+        acks_guard.push_str(&client.in_graph(&extra.acker.clause(item)?));
+    }
     let free = format!(
         "{} {open} {free}{fence}{acks_guard}",
         client.in_graph(&live(item))
@@ -1871,6 +2096,11 @@ async fn write_keyed_comment(
         ))
     } else {
         String::new()
+    };
+    // The lease end and the latest checkpoint, read in the insert's own WHERE (ledger #5456).
+    let holder = match extra.checkpoint {
+        Some(write) => format!("{holder} {}", client.in_graph(&write.binds)),
+        None => holder,
     };
     // The stamp and the hand-back first: once the comment is in, the key is taken and the
     // guard is false, so a replay changes neither.
@@ -1897,11 +2127,12 @@ async fn write_keyed_comment(
                         stamp.filter
                     )),
                 ),
-                handback_update(client, item, &comment, handback, &free, now),
+                handback_update(client, item, &comment, handback, &free, lists, now),
                 format!(
                     "INSERT {{ {} }} WHERE {{ {free} {holder} {note_where} }}",
                     client.in_graph(&triples)
                 ),
+                answered_update(client, item, &comment, extra.answers, lists, now),
                 revise(client, item, &comment),
             ]),
             &[item],
@@ -1926,7 +2157,10 @@ fn written(iri: &str, item: &str, text: &str, who: &Attribution, now: u64) -> mo
         created: who.created_or(now),
         rejects: Vec::new(),
         note: None,
+        question: None,
+        answers: None,
         decision: None,
+        checkpoint: None,
         acks: Vec::new(),
         // The store allocates it in the write, after this answer is rendered.
         revision: None,
@@ -2109,9 +2343,20 @@ mod listing_sort;
 /// that leaves anything out is refused there, naming the face it applies to. The defaults
 /// (`comments=all`, an empty `omit=`) change nothing and are served by every face.
 fn listing_shape(inv: &Invocation<'_>, want: &str) -> Result<json::Shape> {
-    let shape = json::Shape::parse(present_str(inv, "omit")?, present_str(inv, "comments")?)?;
+    face_shape(
+        present_str(inv, "omit")?,
+        present_str(inv, "comments")?,
+        want,
+    )
+}
+
+/// [`listing_shape`] from the arguments themselves: `item:{id}` takes `comments=` and no
+/// `omit=` (ledger #5496), and reads it through here, so its meaning and its refusals are
+/// `items`'.
+fn face_shape(omit: Option<&str>, comments: Option<&str>, want: &str) -> Result<json::Shape> {
+    let shape = json::Shape::parse(omit, comments)?;
     if want != JSON && !shape.is_whole() {
-        let name = if present_str(inv, "omit")?.is_some_and(|o| !o.trim().is_empty()) {
+        let name = if omit.is_some_and(|o| !o.trim().is_empty()) {
             "omit"
         } else {
             "comments"
@@ -2144,19 +2389,22 @@ fn shape_args(description: Description) -> Description {
                 .class(v::ext::XSD_STRING)
                 .optional(),
         )
-        .input(
-            ArgSpec::new("comments")
-                .summary(
-                    "Which comments each JSON row carries: all (default), last (only the \
-                     most recent; the row's `omitted` names comments when it had more) or \
-                     none (the comments are not read at all). JSON face only: the plain and \
-                     Turtle faces refuse last and none.",
-                )
-                .class(v::ext::XSD_STRING)
-                .one_of(json::COMMENTS_VALUES)
-                .default_value(json::COMMENTS_VALUES[0])
-                .optional(),
-        )
+        .input(comments_arg("each JSON row carries", "the row's"))
+}
+
+/// The `comments` ArgSpec: on `items` and `next` for each row, and on `item:{id}` for the item
+/// (ledger #5496), with one meaning.
+fn comments_arg(carries: &str, whose: &str) -> ArgSpec {
+    ArgSpec::new("comments")
+        .summary(format!(
+            "Which comments {carries}: all (default), last (only the most recent; \
+             {whose} `omitted` names comments when it had more) or none (the comments are not \
+             read at all). JSON face only: the plain and Turtle faces refuse last and none."
+        ))
+        .class(v::ext::XSD_STRING)
+        .one_of(json::COMMENTS_VALUES)
+        .default_value(json::COMMENTS_VALUES[0])
+        .optional()
 }
 
 // --------------------------------------------------------------------------- items
@@ -2627,7 +2875,9 @@ impl Endpoint for ItemsEndpoint {
                 .summary(
                     "Every item matching the filter, ordered by sort (default -modified). The \
                          filters are evaluated in the query, which is why the ordering policy \
-                         behind `urn:iki:ledger:next` can stay small.",
+                         behind `urn:iki:ledger:next` can stay small. Each JSON row carries \
+                         `closed_at` and, for an imported date, `closed_at_source`, as \
+                         `item:{id}` does.",
                 )
                 .verb(Verb::Source)
                 .verb(Verb::Meta)
@@ -2881,6 +3131,16 @@ fn filter_inputs(desc: Description) -> Description {
             .optional(),
     )
     .input(
+        ArgSpec::new("awaiting")
+            .summary(
+                "`person` for the items whose holder asked a question that waits for an \
+                 answer, or `dispatcher` for the items handed back and waiting for a check \
+                 (ledger #5263). Absent: no constraint. Any other value is refused.",
+            )
+            .class(v::ext::XSD_STRING)
+            .optional(),
+    )
+    .input(
         ArgSpec::new("deferred")
             .summary(
                 "include (default), exclude, or only; or a review mode over open deferred \
@@ -3004,6 +3264,23 @@ async fn revisit_candidates(
     Ok(out.join(" "))
 }
 
+/// `awaiting=person|dispatcher` (ledger #5263): the IRI the item must wait on. Any other value
+/// is refused in one sentence naming the two it takes, never read as "any".
+fn awaiting_filter(inv: &Invocation<'_>) -> Result<Option<String>> {
+    match inv.optional_str("awaiting")? {
+        None => Ok(None),
+        Some("person") => Ok(Some(v::iri::AWAITING_PERSON.to_string())),
+        Some("dispatcher") => Ok(Some(v::iri::AWAITING_DISPATCHER.to_string())),
+        Some(other) => Err(Error::InvalidArgument {
+            name: "awaiting".to_string(),
+            detail: format!(
+                "`{other}` is not a party an item waits on: awaiting= takes person (a question \
+                 waiting for an answer) or dispatcher (a hand-back waiting for a check)"
+            ),
+        }),
+    }
+}
+
 /// Validate filters even when no selected ledger is readable, without querying it.
 fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
     // Validate even if the selected ledgers contain no readable graph.
@@ -3035,6 +3312,7 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
             Some("none") => Holder::None,
             Some(name) => Holder::Named(name.to_string()),
         },
+        awaiting: awaiting_filter(inv)?,
         deferred: match inv.optional_str("deferred")?.unwrap_or("include") {
             "include" => Deferred::Include,
             "exclude" => Deferred::Exclude,
@@ -3303,6 +3581,8 @@ impl Endpoint for ItemEndpoint {
         match inv.request.verb {
             Verb::Source => {
                 let want = wanted_face(inv, &READ_FACES)?;
+                // `comments=` as `items` reads it (ledger #5496), checked before anything is.
+                let shape = face_shape(None, present_str(inv, "comments")?, want)?;
                 let mut item = require_item(&client, id).await?;
                 across::decorate(inv, &client, &mut item).await?;
                 let ready =
@@ -3329,15 +3609,10 @@ impl Endpoint for ItemEndpoint {
                         },
                         revisit: revisit_json(&client, &item, &self.kinds).await?,
                         ledger: client.ledger().name().to_string(),
-                        item: json::items(
-                            &client,
-                            &[&item],
-                            json::Shape::default(),
-                            &Filter::default(),
-                        )
-                        .await?
-                        .pop()
-                        .expect("one rendered item"),
+                        item: json::items(&client, &[&item], shape, &Filter::default())
+                            .await?
+                            .pop()
+                            .expect("one rendered item"),
                     };
                     return Ok(json_face(json::render(&doc)?));
                 }
@@ -3422,7 +3697,7 @@ impl Endpoint for ItemEndpoint {
                 let epoch = parse_epoch(inv)?;
                 let now = now_ms(inv)?;
                 let item = require_item(&client, id).await?;
-                let event = event_iri(&item.iri, "edit", now)?;
+                let event = event_iri(client.ledger(), &item.iri, "edit", now)?;
                 let marker = format!("{event}:held");
                 let gate = if guard.active() || epoch.is_some() {
                     condition::Gate::Checked
@@ -3610,8 +3885,14 @@ impl Endpoint for ItemEndpoint {
             .action(read_action(
                 ikigai_core::ActionSpec::new(Verb::Source)
                     .input(ledger_arg("item:{id}"))
-                    .summary("The item, its metadata, its links and its comments.")
+                    .summary(
+                        "The item, its metadata, its links and its comments. In JSON, \
+                         `closed_at` is when it closed (the stored ledger:closedAt; null while \
+                         open or when no date is stored), and `closed_at_source` is `import` \
+                         for a date an import principal claimed, absent otherwise.",
+                    )
                     .input(id_input())
+                    .input(comments_arg("the JSON item carries", "the item's"))
                     .input(as_arg(&READ_FACES))
                     .output(PLAIN)
                     .output(TURTLE)
@@ -3905,8 +4186,14 @@ enum Selector {
     Narrow {
         /// The item, as a SPARQL term.
         item: String,
-        /// Each dependent, as a SPARQL term.
+        /// Each dependent, as a SPARQL term: a prefixed name under one of the prefixes
+        /// `prologue` declares, or the whole IRI.
         dependents: Vec<String>,
+        /// Each dependent's IRI, as read.
+        iris: Vec<String>,
+        /// A `PREFIX ledgerdepN: <…>` for each namespace `dependents` are written under
+        /// (ledger #5513). Every text that carries `dependents` starts with it.
+        prologue: String,
     },
     Whole {
         item: String,
@@ -3943,15 +4230,103 @@ impl Selector {
                 ),
             )
             .await?;
-        let mut dependents = Vec::with_capacity(rows.len());
+        let mut iris = Vec::with_capacity(rows.len());
         for row in &rows {
             let Some(s) = row.get("s") else { continue };
             if s.kind != "uri" {
                 return Ok(Selector::Whole { item });
             }
-            dependents.push(sparql::term(&s.term("s")?));
+            s.term("s")?;
+            iris.push(s.value.clone());
         }
-        Ok(Selector::Narrow { item, dependents })
+        let (prologue, dependents) = Self::compact(&iris);
+        Ok(Selector::Narrow {
+            item,
+            dependents,
+            iris,
+            prologue,
+        })
+    }
+
+    /// `iris` as SPARQL terms, each under a `PREFIX` for its namespace (up to its last `:`,
+    /// `/` or `#`) when its rest is a plain local name (letters, digits, `_` and `-`, not
+    /// starting with `-`), and the prologue declaring them (ledger #5513). A comment's IRI is
+    /// about 55 bytes and its local name about 25, so a list of 10,000 dependents is about
+    /// 340 KB rather than 600 KB. An IRI with no such name is written whole.
+    fn compact(iris: &[String]) -> (String, Vec<String>) {
+        let plain = |local: &str| {
+            !local.is_empty()
+                && !local.starts_with('-')
+                && local
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        let mut namespaces: Vec<&str> = Vec::new();
+        let mut prologue = String::new();
+        let terms = iris
+            .iter()
+            .map(|iri| {
+                let split = iri.rfind([':', '/', '#']).map(|at| iri.split_at(at + 1));
+                match split {
+                    Some((namespace, local)) if plain(local) => {
+                        let n = match namespaces.iter().position(|known| *known == namespace) {
+                            Some(n) => n,
+                            None => {
+                                namespaces.push(namespace);
+                                let n = namespaces.len() - 1;
+                                prologue.push_str(&format!(
+                                    "PREFIX {DEPENDENT_PREFIX}{n}: <{namespace}> "
+                                ));
+                                n
+                            }
+                        };
+                        format!("{DEPENDENT_PREFIX}{n}:{local}")
+                    }
+                    _ => sparql::term(&oxrdf::Term::from(oxrdf::NamedNode::new_unchecked(
+                        iri.clone(),
+                    ))),
+                }
+            })
+            .collect();
+        (prologue, terms)
+    }
+
+    /// The `PREFIX` every text carrying this selector's list of dependents starts with, or
+    /// nothing. ⚠ Once, at the start of the whole request: the store's parser refuses a prologue
+    /// after a `;`, so a caller that batches operations puts it before the batch.
+    fn prologue(&self) -> &str {
+        match self {
+            Selector::Narrow { prologue, .. } => prologue,
+            Selector::Whole { .. } => "",
+        }
+    }
+
+    /// A pattern that holds only while the item's dependents are exactly the ones read: the
+    /// same number, and the same digest of their IRIs, sorted (ledger #5513). It is the
+    /// commit's "no dependent it did not read" check without spelling the list a third time.
+    /// As for [`Selector::unchanged`], a digest the store computed in another order matches
+    /// nothing, and the delete refuses. Empty for [`Selector::Whole`], which names none.
+    fn same_dependents(&self) -> String {
+        match self {
+            Selector::Narrow { item, iris, .. } => {
+                let mut sorted: Vec<&str> = iris.iter().map(String::as_str).collect();
+                sorted.sort();
+                sorted.dedup();
+                format!(
+                    "{{ SELECT (COUNT(?x) AS ?deleteDependents) (SHA256(GROUP_CONCAT(?x; \
+                     separator=\" \")) AS ?deleteDependentsDigest) WHERE {{ {{ SELECT ?x WHERE \
+                     {{ {{ SELECT DISTINCT ?y WHERE {{ {} }} }} BIND(STR(?y) AS ?x) }} ORDER BY ?x }} \
+                     }} }} FILTER(?deleteDependents = {} && ?deleteDependentsDigest = {})",
+                    Self::dependent_pattern("?y", item),
+                    integer(sorted.len() as i64),
+                    literal(&format!(
+                        "{:x}",
+                        Sha256::digest(sorted.join(" ").as_bytes())
+                    ))
+                )
+            }
+            Selector::Whole { .. } => String::new(),
+        }
     }
 
     /// The edges pointing at the item that go with it: every one but another item's history
@@ -3972,10 +4347,15 @@ impl Selector {
 
     /// A pattern binding `?s ?p ?o` to each quad of the set, possibly more than once (a
     /// dependent's own `onItem` edge is also an edge pointing at the item): `SELECT DISTINCT`
-    /// over it. ⚠ ONE line, like [`rows_as_values`] and for the same reason (ledger #2819).
+    /// over it. ⚠ ONE line (ledger #2819): the store's scanner reads a `<` inside parentheses
+    /// both as an IRI and as a less-than, and in the less-than reading the `#` of a `ledger:`
+    /// predicate opens a comment that runs to the end of the line, so a pattern spread over many
+    /// lines forks a reading per line until the store refuses it (`MAX_SCAN_BRANCHES`).
     fn pattern(&self) -> String {
         match self {
-            Selector::Narrow { item, dependents } => {
+            Selector::Narrow {
+                item, dependents, ..
+            } => {
                 let mut branches = vec![
                     format!("{{ {item} ?p ?o BIND({item} AS ?s) }}"),
                     format!(
@@ -4013,18 +4393,29 @@ impl Selector {
     /// its edge alone would orphan them where no later read could find them. With
     /// `refuse_unnamed`, the removal instead matches nothing at all while such a dependent exists,
     /// and its caller reads again.
+    ///
+    /// `except` is one quad of the item's own the removal leaves, by its predicate and object: the
+    /// transient marker a guarded commit writes in the same update (see
+    /// `condition::Gate::open_op`), which its last operation removes.
     fn removal(
         &self,
         client: &StoreClient<'_, '_>,
         graph: LedgerGraph,
         guard: &str,
         refuse_unnamed: bool,
+        except: Option<(&str, &str)>,
     ) -> String {
         match self {
-            Selector::Narrow { item, dependents } => {
+            Selector::Narrow {
+                item, dependents, ..
+            } => {
                 let mut template = format!("{item} ?p0 ?o0 . ?s1 ?p1 {item} .");
+                let own = match except {
+                    Some((p, o)) => format!("FILTER(?p0 != <{p}> || ?o0 != <{o}>)"),
+                    None => String::new(),
+                };
                 let mut branches = vec![
-                    format!("{{ {item} ?p0 ?o0 }}"),
+                    format!("{{ {item} ?p0 ?o0 {own} }}"),
                     format!(
                         "{{ ?s1 ?p1 {item} {} }}",
                         Self::inbound_filter(
@@ -4062,12 +4453,47 @@ impl Selector {
                     )
                 )
             }
-            Selector::Whole { .. } => format!(
-                "DELETE {{ {} }} WHERE {{ {} }}",
-                graph.wrap(client, "?s ?p ?o"),
-                graph.wrap(client, &format!("{guard} {}", self.pattern()))
-            ),
+            Selector::Whole { item } => {
+                let except = match except {
+                    Some((p, o)) => {
+                        format!("FILTER(?s != {item} || ?p != <{p}> || ?o != <{o}>)")
+                    }
+                    None => String::new(),
+                };
+                format!(
+                    "DELETE {{ {} }} WHERE {{ {} }}",
+                    graph.wrap(client, "?s ?p ?o"),
+                    graph.wrap(client, &format!("{guard} {} {except}", self.pattern()))
+                )
+            }
         }
+    }
+
+    /// A pattern that holds only while the set in the graph is exactly `rows`: the same number
+    /// of quads, and the same digest of them (ledger #5513). It spells no row, so a commit that
+    /// carries it is a few hundred bytes however large the item is.
+    ///
+    /// The digest is [`rows_digest`], computed again by the store over what the selector
+    /// matches now: each quad's hash ([`ROW_HASH`]), sorted, joined with a space, and hashed.
+    ///
+    /// ★ **It can only refuse wrongly, never remove too much.** SPARQL does not promise that
+    /// `GROUP_CONCAT` sees its rows in the order a sub-select sorted them. If a store ever fed
+    /// them in another order, the digest it computes would differ from the one computed here
+    /// and the pattern would match nothing: the commit removes nothing, and the delete reads
+    /// again and refuses after `DELETE_ATTEMPTS`, the item whole. The same holds for a row whose
+    /// hash the store cannot compute (a blank node has no `STR`): `COUNT(?h)` skips it, so the
+    /// count differs. Equal counts and digests mean the same set of quads, short of a SHA-256
+    /// collision.
+    fn unchanged(&self, rows: &[sparql::Row]) -> String {
+        format!(
+            "{{ SELECT (COUNT(?h) AS ?deleteRows) (SHA256(GROUP_CONCAT(?h; separator=\" \")) AS \
+             ?deleteDigest) WHERE {{ {{ SELECT ?h WHERE {{ {{ SELECT DISTINCT ?s ?p ?o WHERE \
+             {{ {} }} }} BIND({ROW_HASH} AS ?h) }} ORDER BY ?h }} }} }} \
+             FILTER(?deleteRows = {} && ?deleteDigest = {})",
+            self.pattern(),
+            integer(rows.len() as i64),
+            literal(&rows_digest(rows))
+        )
     }
 
     /// A filter that holds only while the item has no dependent this selector did not name: one
@@ -4077,7 +4503,9 @@ impl Selector {
     /// ★ A commit that removes what was read needs it as well as its rows check (ledger #2922):
     /// a dependent written between the read of the dependents and the read of the rows put its
     /// ownership edge, and only that, into the rows, so the rows check passed and the rest of it
-    /// stayed live as an orphan. Found by `comment_delete_race`, 1 round in 300.
+    /// stayed live as an orphan. Found by `comment_delete_race`, 1 round in 300. Since ledger
+    /// #5513 a recoverable delete's commit checks the same with [`Selector::same_dependents`],
+    /// which spells no list; a purge's live removal still uses this one.
     ///
     /// ⚠ A sub-select counted ONCE, not a `FILTER NOT EXISTS`: a group's filter is evaluated
     /// for every solution of the group, and a purge's removal has one per quad of the item, so
@@ -4085,7 +4513,9 @@ impl Selector {
     /// item with 500 dependents took 77 s in a debug build that way, and under 0.3 s this way.
     fn no_unnamed_dependent(&self) -> String {
         match self {
-            Selector::Narrow { item, dependents } => format!(
+            Selector::Narrow {
+                item, dependents, ..
+            } => format!(
                 "{{ SELECT (COUNT(?x) AS ?unnamedDependents) WHERE {{ {} \
                  MINUS {{ VALUES ?x {{ {} }} }} }} }} FILTER(?unnamedDependents = 0)",
                 Self::dependent_pattern("?x", item),
@@ -4105,7 +4535,8 @@ impl Selector {
             .select(
                 client,
                 &format!(
-                    "SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
+                    "{}SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
+                    self.prologue(),
                     graph.wrap(client, &format!("{{ {} }}", self.pattern()))
                 ),
             )
@@ -4142,6 +4573,194 @@ fn content_hash(rows: &[sparql::Row]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
+/// The prefixes a [`Selector`]'s list of dependents is written under, numbered from 0, one per
+/// namespace (ledger #5513).
+const DEPENDENT_PREFIX: &str = "ledgerdep";
+
+/// One quad's hash, as the store computes it inside an update over `?s ?p ?o` (ledger #5513):
+/// the SHA-256 of the subject's, the predicate's and the object's hashes, the object's kind
+/// (`i` for an IRI, `l` for a literal), its datatype and its language tag, each apart by one
+/// space. [`row_hash`] is the same function here.
+///
+/// The variable-length parts are hashed, so their text can hold anything (a space, a quote, a
+/// line break) without making two quads spell the same string; the datatype is an IRI and the
+/// tag a language tag, and neither holds a space. `IF` keeps `DATATYPE` and `LANG` off an IRI,
+/// where each is an error.
+const ROW_HASH: &str = "SHA256(CONCAT(SHA256(STR(?s)), \" \", SHA256(STR(?p)), \" \", \
+    IF(isIRI(?o), \"i\", \"l\"), \" \", SHA256(STR(?o)), \" \", \
+    IF(isLITERAL(?o), STR(DATATYPE(?o)), \"\"), \" \", IF(isLITERAL(?o), LANG(?o), \"\")))";
+
+/// [`ROW_HASH`] of one row read out of the store, or `None` for a row without all three terms.
+///
+/// A literal without a datatype in the results is `xsd:string`, or `rdf:langString` when it
+/// has a tag: what `DATATYPE` answers for it in SPARQL 1.1 over RDF 1.1.
+fn row_hash(row: &sparql::Row) -> Option<String> {
+    let (s, p, o) = (row.get("s")?, row.get("p")?, row.get("o")?);
+    let hex = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let (kind, datatype, lang) = if o.kind == "uri" {
+        ("i", String::new(), String::new())
+    } else {
+        let datatype = o.datatype.clone().unwrap_or_else(|| {
+            if o.lang.is_some() {
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".to_string()
+            } else {
+                "http://www.w3.org/2001/XMLSchema#string".to_string()
+            }
+        });
+        ("l", datatype, o.lang.clone().unwrap_or_default())
+    };
+    Some(hex(&format!(
+        "{} {} {kind} {} {datatype} {lang}",
+        hex(&s.value),
+        hex(&p.value),
+        hex(&o.value)
+    )))
+}
+
+/// The digest [`Selector::unchanged`] compares: each row's [`row_hash`], sorted, joined with a
+/// space, and hashed. Sorted here by byte, which for lowercase hex is the order SPARQL's
+/// `ORDER BY` gives the same strings.
+fn rows_digest(rows: &[sparql::Row]) -> String {
+    let mut hashes: Vec<String> = rows.iter().filter_map(row_hash).collect();
+    hashes.sort();
+    format!("{:x}", Sha256::digest(hashes.join(" ").as_bytes()))
+}
+
+/// The most bytes of data one batch of [`write_data`] carries: the store's bound on a SPARQL
+/// text, less room for the wrapper (`INSERT DATA { GRAPH <…> { … } }`).
+const DATA_BATCH_BYTES: usize = ikigai_store::limits::MAX_SPARQL_BYTES - 4096;
+
+/// Lines of data (one triple a line, as [`rows_as_data`] writes them) in batches of at most
+/// `budget` bytes each, a line never split. A line past `budget` alone is a batch of its own,
+/// which the store then refuses; no single quad this crate wrote can be one, since the update
+/// that wrote it was under the same bound.
+fn data_batches(data: &str, budget: usize) -> Vec<String> {
+    let mut batches = Vec::new();
+    let mut batch = String::new();
+    for line in data.lines() {
+        if !batch.is_empty() && batch.len() + line.len() + 1 > budget {
+            batches.push(std::mem::take(&mut batch));
+        }
+        batch.push_str(line);
+        batch.push('\n');
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+/// The subject of one line of [`rows_as_data`], and whether the line is the edge that makes that
+/// subject a dependent of `item` ([`Selector::dependent_pattern`]). An IRI holds no space, so the
+/// first space ends the subject.
+fn dependent_edge<'d>(line: &'d str, item: &str) -> (&'d str, bool) {
+    let (subject, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let edge = [v::ON_ITEM, v::SESSION_ITEM, v::WAITS_ON]
+        .iter()
+        .any(|p| rest == format!("<{p}> <{item}> ."));
+    (subject, edge)
+}
+
+/// The batches of an `INSERT DATA`: [`data_batches`], but each batch that holds a quad of a
+/// dependent of `item` also holds that dependent's edge to the item, repeated when its quads
+/// are split over two.
+///
+/// ★ A purge finds a dependent in the graveyard by that edge and by nothing else. Without the
+/// repeat, a comment whose text went in one batch and whose `onItem` was to go in the next stayed
+/// in the graveyard for good when the delete stopped between the two and the item was then purged.
+/// Repeated rather than only written first, because a purge between two batches takes the
+/// edges it finds away.
+fn insert_batches(item: &str, data: &str, budget: usize) -> Vec<String> {
+    let mut edges: BTreeMap<&str, String> = BTreeMap::new();
+    for line in data.lines() {
+        if let (subject, true) = dependent_edge(line, item) {
+            let of = edges.entry(subject).or_default();
+            of.push_str(line);
+            of.push('\n');
+        }
+    }
+    let mut batches = Vec::new();
+    let mut batch = String::new();
+    // The subject whose edge the batch in hand already holds: the rows are sorted by subject.
+    let mut named = None;
+    for line in data.lines() {
+        let (subject, edge) = dependent_edge(line, item);
+        let all = edges.get(subject).map_or("", String::as_str);
+        let mut lead = if named == Some(subject) { "" } else { all };
+        let own = if edge { 0 } else { line.len() + 1 };
+        if !batch.is_empty() && batch.len() + lead.len() + own > budget {
+            batches.push(std::mem::take(&mut batch));
+            lead = all;
+        }
+        batch.push_str(lead);
+        if !edge {
+            batch.push_str(line);
+            batch.push('\n');
+        }
+        named = Some(subject);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+/// The batches of a `DELETE DATA`: every dependent's edge to `item` last, so a stop between two
+/// leaves no quad that the next clear cannot find (see [`insert_batches`]).
+fn delete_batches(item: &str, data: &str, budget: usize) -> Vec<String> {
+    let (edges, rest): (Vec<&str>, Vec<&str>) =
+        data.lines().partition(|line| dependent_edge(line, item).1);
+    data_batches(&[rest, edges].concat().join("\n"), budget)
+}
+
+/// Which way [`write_data`] writes.
+#[derive(Clone, Copy)]
+enum DataOp {
+    Insert,
+    Delete,
+}
+
+/// Where [`write_data`] writes.
+#[derive(Clone, Copy)]
+enum DataGraph {
+    /// The ledger's graveyard.
+    Deleted,
+    /// The ledger's session graph.
+    Session,
+}
+
+/// `INSERT DATA` or `DELETE DATA` (`op`) of `data`, quads of `item` and its dependents, into
+/// `graph`, as several updates each under the store's bound (ledger #5513). Each batch is a set
+/// operation and re-runnable, so a stop between two leaves a part written that the next run
+/// writes again or takes back, and that a purge finds whole ([`insert_batches`]).
+async fn write_data(
+    client: &StoreClient<'_, '_>,
+    graph: DataGraph,
+    op: DataOp,
+    item: &str,
+    data: &str,
+) -> Result<()> {
+    let (op, batches) = match op {
+        DataOp::Insert => ("INSERT DATA", insert_batches(item, data, DATA_BATCH_BYTES)),
+        DataOp::Delete => ("DELETE DATA", delete_batches(item, data, DATA_BATCH_BYTES)),
+    };
+    for batch in batches {
+        match graph {
+            DataGraph::Deleted => {
+                client
+                    .update_deleted(&format!("{op} {{ {} }}", client.in_deleted_graph(&batch)))
+                    .await?
+            }
+            DataGraph::Session => {
+                client
+                    .update_session(&format!("{op} {{ {} }}", client.in_session_graph(&batch)))
+                    .await?
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rows read out of the store, written back as SPARQL data — through the store's own term
 /// serializer, never a spelling of ours, and refusing a blank node (see
 /// [`sparql::Binding::term`]).
@@ -4161,34 +4780,6 @@ fn rows_as_data(rows: &[sparql::Row]) -> Result<String> {
     Ok(triples)
 }
 
-/// The same rows as a `VALUES (?s ?p ?o)` block's body, one `( s p o )` per row, all on ONE
-/// line.
-///
-/// ⚠ **One line is load-bearing** (ledger #2819). The store's scanner reads a `<` inside
-/// parentheses both as an IRI and as a less-than, and in the less-than reading the `#` of a
-/// `ledger:` predicate opens a comment that runs to the end of the line. With a row per line
-/// every row resumed that reading and forked it again, and past 64 open readings
-/// (`MAX_SCAN_BRANCHES`) the store refused the update: an item with about twenty triples
-/// beyond its own could not be deleted at all, and attribution events put that many on most
-/// items that were ever claimed. On one line the comment runs past every row, so the
-/// readings stay a handful whatever the row count. A literal's newline is escaped by the
-/// store's term serializer, so no term breaks the line.
-fn rows_as_values(rows: &[sparql::Row]) -> Result<String> {
-    let mut values = Vec::new();
-    for row in rows {
-        let (Some(s), Some(p), Some(o)) = (row.get("s"), row.get("p"), row.get("o")) else {
-            continue;
-        };
-        values.push(format!(
-            "( {} {} {} )",
-            sparql::term(&s.term("s")?),
-            sparql::term(&p.term("p")?),
-            sparql::term(&o.term("o")?)
-        ));
-    }
-    Ok(values.join(" "))
-}
-
 /// How many times a recoverable delete reads and commits again when writes keep landing on
 /// its item in between, before it refuses (see `delete_item`).
 const DELETE_ATTEMPTS: usize = 16;
@@ -4200,7 +4791,7 @@ const DELETE_ATTEMPTS: usize = 16;
 /// AT it (a `blocks` from another item would otherwise name something that no longer
 /// resolves). [`Selector`] is that set.
 ///
-/// # ★ Why this is TWO updates, and what a reader sees between them
+/// # ★ Why this is several updates, and what a reader sees between them
 ///
 /// A delete moves quads between the ledger's graph and its graveyard, and **a scoped
 /// update can neither read nor write across graphs** — that is the whole point of the
@@ -4210,21 +4801,24 @@ const DELETE_ATTEMPTS: usize = 16;
 ///
 /// 1. a scoped **read** of the live graph — the quads, which this already did for the
 ///    tombstone's hash;
-/// 2. a scoped **write to the graveyard**, inserting them as data;
-/// 3. a scoped **write to the live graph**, removing **exactly those quads** and writing
-///    the tombstone — which is still one update, so *that* pair is atomic.
+/// 2. scoped **writes to the graveyard**, inserting them as data, in batches each under the
+///    store's 1 MiB bound on a SPARQL text (ledger #5513, [`write_data`]): an item whose text
+///    and comments pass 1 MiB cannot be archived in one;
+/// 3. ONE scoped **write to the live graph**, removing **exactly those quads** and writing
+///    the tombstone — so *that* pair is atomic.
 ///
 /// ⚠ **The graveyard is touched first and the live graph last, deliberately: the live
 /// graph is the commit point.** Every read in this crate looks at the live graph and none
-/// looks at the graveyard, so a crash between the two writes leaves the item *entirely
-/// present and undeleted* — with a copy already archived, which no reader can see. A
-/// reader therefore never observes a half-deleted item: it sees the item, whole, until the
-/// moment it does not. The state is re-runnable rather than merely recoverable, because
-/// step 2 is `INSERT DATA` of quads the graph may already hold, and a store is a set.
-/// The other order — remove first, archive second — would put the window on the side where
-/// a crash destroys data, which is not a trade worth making for one fewer sentence here.
+/// looks at the graveyard, so a crash anywhere before the commit (between two batches
+/// included) leaves the item *entirely present and undeleted* — with all or part of a copy
+/// already archived, which no reader can see. A reader therefore never observes a
+/// half-deleted item: it sees the item, whole, until the moment it does not. The state is
+/// re-runnable rather than merely recoverable, because each batch of step 2 is `INSERT DATA`
+/// of quads the graph may already hold, and a store is a set. The other order — remove
+/// first, archive second — would put the window on the side where a crash destroys data,
+/// which is not a trade worth making for one fewer sentence here.
 ///
-/// # ★ Why step 3 is `DELETE DATA` of the rows read, and not the selector again
+/// # ★ Why step 3 removes the rows read, and how it knows they are the rows read
 ///
 /// Because the selector is re-evaluated at step 3, and the store does not hold still
 /// between step 1 and step 3. In 0.2.1 the removal was `DELETE … WHERE { selector }`, so a
@@ -4242,12 +4836,24 @@ const DELETE_ATTEMPTS: usize = 16;
 /// tombstone, an orphan that no reader shows and that no later purge could reach, since a
 /// purge of a deleted item touches only the graveyard and the tombstone: a pasted secret in a
 /// racing comment could never be destroyed. Now the removal's `WHERE` holds only while the
-/// item is live and nothing matches the selector beyond the rows read, and the tombstone is
+/// item is live and what the selector matches is exactly the rows read, and the tombstone is
 /// written only once the item is no longer live. A write that raced makes the commit match
 /// nothing, and the delete reads, archives and commits again, up to `DELETE_ATTEMPTS` times.
 /// That retry is a guarantee rather than a loop that reopens the window, because every write
 /// on an item carries [`live`] in its own update (ledger #764): a write lands before the
 /// commit, and is then read by the retry, or after it, and then lands nowhere.
+///
+/// ★ **The commit spells no row** (ledger #5513). Through 0.28.6 it named every quad twice:
+/// in a `DELETE DATA`-shaped template, and in a `MINUS { VALUES … }` that proved nothing else
+/// matched. That passed the store's 1 MiB bound with the archive, so an item with five comments
+/// of 900 KB could not be deleted at all. Now the commit's `WHERE` has the store compute a
+/// count and a digest of what the selector matches at that moment ([`Selector::unchanged`]),
+/// and compares them with those of the rows read; its `DELETE` removes what the selector
+/// matches, in the same update, so what is removed is exactly what the digest covered, and so
+/// the rows read. A digest the store computed differently for any reason (an order SPARQL does
+/// not promise, a term it cannot hash) matches nothing, and the delete refuses after its
+/// retries with the item whole: it can refuse wrongly, never remove too much. The commit is a
+/// few hundred bytes plus the list of the item's dependents, whatever their text.
 ///
 /// The same argument runs backwards for `purge`, which must clear both graphs: it empties
 /// the **graveyard** first and the live graph second, so an interrupted purge leaves the
@@ -4337,7 +4943,10 @@ async fn delete_item(
         // belongs in the WHERE clause only. Putting it in both is a parse error at the store,
         // which is at least loud.
         let mut archive = None;
-        let marker = format!("{}:held", event_iri(&item.iri, "delete", now)?);
+        let marker = format!(
+            "{}:held",
+            event_iri(client.ledger(), &item.iri, "delete", now)?
+        );
         let gate = if guarded.is_some() {
             condition::Gate::Checked
         } else {
@@ -4355,7 +4964,7 @@ async fn delete_item(
             // `?o = <item>` would take that delete's tombstone edge with it. And only while
             // it has no dependent this attempt did not read: one written since matches
             // nothing here, and the purge reads again below.
-            selector.removal(client, LedgerGraph::Live, &live(&item.iri), true)
+            selector.removal(client, LedgerGraph::Live, &live(&item.iri), true, None)
         } else if rows.is_empty() {
             String::new()
         } else {
@@ -4372,51 +4981,51 @@ async fn delete_item(
                     .filter(|line| !now_read.contains(line))
                     .map(|line| format!("{line}\n"))
                     .collect();
-                if !stale.is_empty() {
-                    client
-                        .update_deleted(&format!(
-                            "DELETE DATA {{ {} }}",
-                            client.in_deleted_graph(&stale)
-                        ))
-                        .await?;
-                }
-            }
-            client
-                .update_deleted(&format!(
-                    "INSERT DATA {{ {} }}",
-                    client.in_deleted_graph(&data)
-                ))
+                write_data(
+                    client,
+                    DataGraph::Deleted,
+                    DataOp::Delete,
+                    &item.iri,
+                    &stale,
+                )
                 .await?;
-            // ★ The commit decides inside the write (ledger #2780): it removes the quads read,
-            // and only while the item is live and NOTHING else matches the selector. A write
-            // that landed after the read (a comment, an edit) makes this match nothing, the
-            // item stays live, and the delete reads again below.
-            // Check the snapshot before inserting the marker, which itself
-            // would otherwise appear to be a new item property.
+            }
+            // In batches, each under the store's bound (ledger #5513): an item whose text passes
+            // 1 MiB cannot be archived in one update. A stop between two batches leaves part of
+            // an archive no reader sees, and the item whole in the live graph.
+            write_data(client, DataGraph::Deleted, DataOp::Insert, &item.iri, &data).await?;
+            // ★ The commit decides inside the write (ledger #2780): it removes what the selector
+            // matches, and only while the item is live and that is exactly the quads read and
+            // archived, by count and digest (ledger #5513). A write that landed after the read
+            // (a comment, an edit) makes this match nothing, the item stays live, and the delete
+            // reads again below.
             let snapshot = format!(
-                "{} {} {} FILTER NOT EXISTS {{ {{ {} }} MINUS {{ VALUES (?s ?p ?o) {{ {} }} }} }}",
+                "{} {} {} {}",
                 live(&item.iri),
                 across::no_mirrored_links(&item.iri),
-                selector.no_unnamed_dependent(),
-                selector.pattern(),
-                rows_as_values(&rows)?
+                selector.same_dependents(),
+                selector.unchanged(&rows),
             );
-            let when = if let Some(g) = guarded {
+            let removal = if let Some(g) = guarded {
+                // Check the snapshot before inserting the marker, which itself would otherwise
+                // appear to be a new item property; the removal then leaves the marker to the
+                // last operation.
                 first = gate.open_op(
                     client,
                     &item.iri,
                     &marker,
                     &format!("{snapshot} {}", g.clause(&item.iri)),
                 );
-                &held
+                selector.removal(
+                    client,
+                    LedgerGraph::Live,
+                    &held,
+                    false,
+                    Some((v::CONDITION_HELD, &marker)),
+                )
             } else {
-                &snapshot
+                selector.removal(client, LedgerGraph::Live, &snapshot, false, None)
             };
-            let removal = format!(
-                "DELETE {{ {} }} WHERE {{ {} }}",
-                client.in_graph(&data),
-                client.in_graph(when)
-            );
             archive = Some(data);
             removal
         };
@@ -4485,8 +5094,13 @@ async fn delete_item(
         // so an INSERT before the DELETE would write the tombstone and then remove it. SPARQL
         // runs `;`-separated operations in order, which is what makes this safe and also what
         // makes it fragile enough to say out loud.
+        // The selector's `PREFIX`es open the request, once: the store's parser takes a
+        // prologue before the first operation only, not after a `;`.
         client
-            .update(&batch(&[
+            .update(&format!(
+                "{}{}",
+                selector.prologue(),
+                batch(&[
                 first,
                 removal,
                 format!(
@@ -4501,7 +5115,7 @@ async fn delete_item(
                     client.in_graph(&live(&item.iri)),
                 ),
                 gate.close_op(client,&item.iri,&marker),
-            ]), &[&item.iri])
+            ])), &[&item.iri])
             .await?;
         // An item still live after its commit lost the commit to a write, and is read again:
         // for a recoverable delete any write since the read, for a purge a new dependent (the
@@ -4517,12 +5131,7 @@ async fn delete_item(
             let fresh = require_item(client, &item.iri).await?;
             if !g.matches(&fresh) {
                 if let Some(data) = &archive {
-                    client
-                        .update_deleted(&format!(
-                            "DELETE DATA {{ {} }}",
-                            client.in_deleted_graph(data)
-                        ))
-                        .await?;
+                    write_data(client, DataGraph::Deleted, DataOp::Delete, &item.iri, data).await?;
                 }
                 return Err(g.miss(client, &item.iri, "deleted", None, None).await?);
             }
@@ -4562,12 +5171,14 @@ async fn delete_item(
             ))
             .await?;
         if purged {
-            client
-                .update_deleted(&format!(
-                    "DELETE DATA {{ {} }}",
-                    client.in_deleted_graph(&archived_here)
-                ))
-                .await?;
+            write_data(
+                client,
+                DataGraph::Deleted,
+                DataOp::Delete,
+                &item.iri,
+                &archived_here,
+            )
+            .await?;
         }
     }
     if destroy {
@@ -4683,31 +5294,23 @@ async fn purge_archived(
 /// `session::SessionsEndpoint::sink`). The summaries are not in the tombstone's quad count or
 /// hash, which describe the ledger graph.
 async fn move_summaries(client: &StoreClient<'_, '_>, item: &str, destroy: bool) -> Result<String> {
-    let item = sparql::iri(item, "item")?;
+    let term = sparql::iri(item, "item")?;
     let rows = client
         .select_session(&format!(
             "SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
-            client.in_session_graph(&format!("?s <{}> {item} . ?s ?p ?o", v::SESSION_ITEM))
+            client.in_session_graph(&format!("?s <{}> {term} . ?s ?p ?o", v::SESSION_ITEM))
         ))
         .await?;
     if rows.is_empty() {
         return Ok(String::new());
     }
     let data = rows_as_data(&rows)?;
+    // ★ In batches (ledger #5513), and every one archived before any is removed: a stop in
+    // between leaves the summaries in the session graph, or in both graphs, never in neither.
     if !destroy {
-        client
-            .update_deleted(&format!(
-                "INSERT DATA {{ {} }}",
-                client.in_deleted_graph(&data)
-            ))
-            .await?;
+        write_data(client, DataGraph::Deleted, DataOp::Insert, item, &data).await?;
     }
-    client
-        .update_session(&format!(
-            "DELETE DATA {{ {} }}",
-            client.in_session_graph(&data)
-        ))
-        .await?;
+    write_data(client, DataGraph::Session, DataOp::Delete, item, &data).await?;
     Ok(if destroy { String::new() } else { data })
 }
 
@@ -4728,7 +5331,11 @@ async fn clear_archive(client: &StoreClient<'_, '_>, item: &str) -> Result<usize
         LedgerGraph::Graveyard
             .update(
                 client,
-                &selector.removal(client, LedgerGraph::Graveyard, "", false),
+                &format!(
+                    "{}{}",
+                    selector.prologue(),
+                    selector.removal(client, LedgerGraph::Graveyard, "", false, None)
+                ),
             )
             .await?;
     }
@@ -4809,7 +5416,7 @@ impl AppendEndpoint {
             now,
         )
         .await?;
-        let id = mint_id(now)?;
+        let id = mint_id(client.ledger(), now)?;
         let iri = client.ledger().item(&id);
 
         let mut triples = format!(
@@ -5068,8 +5675,8 @@ impl AppendEndpoint {
                             "When the claim AROSE, `YYYY-MM-DD` — the review or audit it came \
                              from — when that is not when it is filed: a migration or an \
                              import. Stored as `ledger:raised` (an `xsd:date`) beside \
-                             `dcterms:created`; \"oldest first\" orders by \
-                             `COALESCE(STR(?raised), STR(?created))`. Absent means raised when filed.",
+                             `dcterms:created`. Absent means raised when filed. Compare filing \
+                             timestamps as dateTime values, not as strings.",
                         )
                         .class(v::ext::XSD_DATE)
                         .optional(),
@@ -5409,11 +6016,18 @@ struct CommentEndpoint {
     decision: bool,
     /// The request tokens' window and in-flight set (ledger #4059).
     tokens: replay::Tokens,
+    /// The most questions a claim may ask at one epoch (ledger #5261).
+    questions: u64,
 }
 
 #[async_trait]
 impl Endpoint for CommentEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
+        // ★ A page of an item's comments (ledger #5496) is `comment`'s own, never `decision`'s.
+        if inv.request.verb == Verb::Source && !self.decision {
+            let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
+            return comment_page(inv, &client).await;
+        }
         if inv.request.verb != Verb::Sink {
             return Err(unsupported(self.name(), inv.request.verb));
         }
@@ -5472,8 +6086,26 @@ impl CommentEndpoint {
                     .to_string(),
             });
         }
+        let asks = !self.decision && parse_flag(inv, "asks")?;
+        if asks && (handback || rejects) {
+            return Err(Error::InvalidArgument {
+                name: "asks".to_string(),
+                detail: "`asks=true` asks a person a question and keeps the claim working; \
+                         `handback=true` and `rejects=true` end or answer a hand-back. A \
+                         comment is one or the other"
+                    .to_string(),
+            });
+        }
         let key = inv.optional_str("key")?.map(model::parse_key).transpose()?;
         let epoch = parse_epoch(inv)?;
+        if asks && epoch.is_none() {
+            return Err(Error::InvalidArgument {
+                name: "epoch".to_string(),
+                detail: "a question is asked by the claim's holder at its epoch: send \
+                         `epoch=<n>` with `asks=true`, and nothing was written"
+                    .to_string(),
+            });
+        }
         let acks = if self.decision {
             Vec::new()
         } else {
@@ -5536,6 +6168,10 @@ impl CommentEndpoint {
         }
         // A fenced comment or hand-back (ledger #3205) lands only under the claim it names.
         check_fence(&item, epoch)?;
+        // ★ A question (ledger #5261) is the holder's, on a working claim, within the limit.
+        if let (true, Some(epoch)) = (asks, epoch) {
+            check_ask(inv, client, &item, epoch, self.questions).await?;
+        }
         // The configured write shapes (ledger #3724), on the would-be comment.
         let kinds: &[crate::shapes::WriteKind] = if handback {
             &[
@@ -5578,7 +6214,12 @@ impl CommentEndpoint {
         // ★ The dispatcher (the close grant) speaking on a handed-back item is the answer to
         // it, whatever the words: any comment of theirs clears it. A worker clears it only by
         // saying so (`rejects=true`); its ordinary comment leaves the hand-back standing.
-        let change = if handback {
+        let change = if let (true, Some(epoch)) = (asks, epoch) {
+            Handback::Ask {
+                epoch,
+                most: self.questions,
+            }
+        } else if handback {
             Handback::Set
         } else if rejects || is_dispatcher(inv, client.ledger()) {
             Handback::Clear
@@ -5589,7 +6230,21 @@ impl CommentEndpoint {
         // so a request token's record of it rides in the comment's own update. Only the
         // hand-backs a clearing comment rejected are known after it, and only the store can say
         // them; the record is settled with them once they are read.
-        let comment = client.ledger().comment(&mint_id(now)?);
+        let comment = client.ledger().comment(&mint_id(client.ledger(), now)?);
+        // What a clearing comment ends: a hand-back, never a question really waiting on a
+        // person. A wait on a person with no such question (an older host's leftover) clears.
+        let question_waits = change == Handback::Clear
+            && item.awaiting.as_deref() == Some(v::iri::AWAITING_PERSON)
+            && client
+                .ask(&format!(
+                    "ASK {{ {} }}",
+                    client.in_graph(&model::question_waiting(
+                        "?waitingQuestion",
+                        &format!("<{}>", item.iri)
+                    ))
+                ))
+                .await?;
+        let clears = item.awaiting.is_some() && !question_waits;
         let render = |comment: &str, rejects: Vec<String>| -> Result<Representation> {
             if want == JSON {
                 let ledger = client.ledger();
@@ -5604,11 +6259,23 @@ impl CommentEndpoint {
                     decided_at: Some(input.time.clone()),
                 });
                 said.rejects = rejects;
+                if let Handback::Ask { epoch, .. } = change {
+                    said.question = Some(model::Question {
+                        epoch,
+                        holder: item.claimed_by.clone(),
+                        state: model::QuestionState::Waiting,
+                        answer: None,
+                    });
+                }
                 answer.comment = Some(json::comment(&said));
                 answer.key = key.clone();
+                // ★ Missing on every other comment's answer (ledger #5261).
+                if question_waits {
+                    answer.question = Some(QUESTION_STILL_WAITING.to_string());
+                }
                 answer.handback = match change {
                     Handback::Set => Some("set".to_string()),
-                    Handback::Clear if item.awaiting.is_some() => Some("cleared".to_string()),
+                    Handback::Clear if clears => Some("cleared".to_string()),
                     _ => None,
                 };
                 return Ok(json_repr(json::render(&answer)?));
@@ -5617,11 +6284,17 @@ impl CommentEndpoint {
             // matching `commented on #N (<iri>)` still matches.
             let suffix = match change {
                 Handback::Set => " awaiting-dispatcher",
-                Handback::Clear if item.awaiting.is_some() => " cleared-awaiting",
+                Handback::Clear if clears => " cleared-awaiting",
+                // ★ The dispatcher's remark does not end a question (ledger #5261), and the
+                // answer says so, and how to answer it.
+                Handback::Clear if question_waits => QUESTION_STILL_WAITING_PLAIN,
+                Handback::Ask { .. } => " awaiting-person",
                 _ => "",
             };
             let action = if self.decision {
                 "recorded decision"
+            } else if asks {
+                "asked a question"
             } else {
                 "commented"
             };
@@ -5645,12 +6318,14 @@ impl CommentEndpoint {
             &fence_clause(&item.iri, epoch),
             &CommentExtra {
                 decision: decision.as_ref(),
+                checkpoint: None,
                 note: None,
                 acks: &acks,
                 acks_epoch: epoch.unwrap_or_default(),
                 acker: note::Acker::of(inv),
                 iri: Some(&comment),
                 replay: record.as_deref(),
+                answers: None,
             },
         )
         .await?;
@@ -5670,6 +6345,18 @@ impl CommentEndpoint {
                 // The claim changed principals under the same epoch: not the caller's to
                 // acknowledge.
                 note::check_acker(inv, &now, &acks)?;
+                // A question the update's guard refused: say which of its rules failed.
+                if let Handback::Ask { epoch, most } = change {
+                    if now.open {
+                        check_fence(&now, Some(epoch))?;
+                        check_ask(inv, client, &now, epoch, most).await?;
+                        return Err(Error::Conflict(format!(
+                            "{} changed while the question was being written, so nothing was \
+                             written; read the item and ask again if the claim is still working",
+                            now.short()
+                        )));
+                    }
+                }
                 if let Some(epoch) = epoch {
                     if now.open || change != Handback::Set {
                         return Err(fence_refusal(&now, epoch));
@@ -5698,7 +6385,7 @@ impl CommentEndpoint {
             }
         }
         // What it rejected is what the update found, so only the store can say.
-        let rejects = if want == JSON && change == Handback::Clear && item.awaiting.is_some() {
+        let rejects = if want == JSON && change == Handback::Clear && clears {
             model::load_rejects(client, &comment).await?
         } else {
             Vec::new()
@@ -5761,7 +6448,57 @@ impl CommentEndpoint {
                 ));
         }
         Description::new(self.name())
-            .title("Comment on a ledger item")
+            .title("Comment on a ledger item, or read its comments a page at a time")
+            .action(read_action(
+                ikigai_core::ActionSpec::new(Verb::Source)
+                    .input(ledger_arg("comment"))
+                    .summary(
+                        "A page of one item's comments, newest first (since 0.28.6, ledger \
+                         #5496): the reverse of the order the item's own document lists them \
+                         in, ties included. Read the first page without `before`, then each \
+                         next with the `next` the page before gave; a comment written \
+                         meanwhile is newer than every page and moves none. JSON: `schema`, \
+                         `ledger`, `item` (its IRI), `total` (every comment on the item), \
+                         `comments` (each as the item's document writes it) and `next` (the \
+                         `before` of the next page, or null at the end). Needs what reading \
+                         the item needs.",
+                    )
+                    .input(item_arg("The item whose comments to read."))
+                    .input(
+                        ArgSpec::new("limit")
+                            .summary("At most this many comments on the page: 1 to 250, default 50.")
+                            .class(v::ext::XSD_INTEGER)
+                            .default_value("50")
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("before")
+                            .summary(
+                                "A comment's IRI, the `next` of the page before: only comments \
+                                 older than it. A comment of another item, or no comment at \
+                                 all, is refused.",
+                            )
+                            .class(v::ext::XSD_STRING)
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("max-bytes")
+                            .summary(
+                                "At most this many bytes of comments on the page (default \
+                                 1048576, at most 16777216), each comment counted as the JSON \
+                                 writes it, all its \
+                                 fields included: the page ends before the comment that would \
+                                 pass it, and always holds at least one comment, whole.",
+                            )
+                            .class(v::ext::XSD_INTEGER)
+                            .default_value("1048576")
+                            .optional(),
+                    )
+                    .input(as_arg(&READ_FACES))
+                    .output(PLAIN)
+                    .output(TURTLE)
+                    .output(JSON),
+            ))
             .summary(
                 "Append a comment. Comments are append-only — there is no edit and no \
                  delete short of deleting the item, because a record that can be quietly \
@@ -5838,6 +6575,28 @@ impl CommentEndpoint {
                             .optional(),
                     )
                     .input(
+                        ArgSpec::new("asks")
+                            .summary(
+                                "`true` to ask a person a question with this comment, keeping \
+                                 the claim (since 0.28.2, ledger #5261). Needs `epoch=`: only \
+                                 the claim's holder at its current epoch asks. In one store \
+                                 update the comment is marked `ledger:question` with its epoch \
+                                 and holder, and the item `ledger:awaiting \
+                                 <urn:iki:ledger:awaiting:person>`; the claim, its epoch and \
+                                 its lease are left as they are. Refused (Conflict) on a closed \
+                                 or handed-back item and past the host's limit of questions \
+                                 per claim epoch (2 by default), counted inside the write. \
+                                 `note answers=<question>` answers it; an ordinary comment, \
+                                 even a dispatcher's, leaves it waiting; a hand-back, release, \
+                                 takeover, close or reopen ends it. The answer ends ` awaiting-person`. Not with \
+                                 `handback=true` or `rejects=true`.",
+                            )
+                            .class(v::ext::XSD_BOOLEAN)
+                            .one_of(["true", "false"])
+                            .default_value("false")
+                            .optional(),
+                    )
+                    .input(
                         ArgSpec::new("rejects")
                             .summary(
                                 "`true` when this comment says a hand-back's evidence did not \
@@ -5879,6 +6638,172 @@ impl CommentEndpoint {
                 CAP_ANY,
             ))
     }
+}
+
+/// The most comments one page holds, and how many it holds by default (ledger #5496).
+const COMMENT_PAGE_MOST: usize = 250;
+const COMMENT_PAGE_DEFAULT: usize = 50;
+/// How many bytes one page's comments take by default (ledger #5496): each comment counted as
+/// the JSON writes it, all its fields included, so the JSON answer is at most this and a
+/// small envelope unless one comment alone is larger.
+const COMMENT_PAGE_BYTES: u64 = 1_048_576;
+/// The most `max-bytes` takes: the store's own default answer bound (16 MiB). A page joins
+/// several store reads, so without a bound of its own it could pass the one each read has.
+const COMMENT_PAGE_MOST_BYTES: u64 = 16 * 1024 * 1024;
+
+/// `comment`'s Source (ledger #5496): one page of an item's comments, newest first.
+///
+/// ★ Every argument is checked before the item is read, and the page is chosen before any
+/// comment's text is: [`model::comment_page`].
+async fn comment_page(
+    inv: &Invocation<'_>,
+    client: &StoreClient<'_, '_>,
+) -> Result<Representation> {
+    comment_page_answer(inv, client)
+        .await
+        .map_err(nothing_was_read)
+}
+
+/// A page's refusal says that nothing was read (ledger #5496), whichever check made it: in
+/// its own sentence, so it never reads as the last entry of a list the refusal ends with.
+fn nothing_was_read(error: Error) -> Error {
+    let said = |detail: &str| detail.to_lowercase().contains("nothing was read");
+    let add = |detail: String| {
+        let detail = detail
+            .trim_end()
+            .trim_end_matches(['.', ',', ';', ':'])
+            .to_string();
+        format!("{detail}. Nothing was read")
+    };
+    match error {
+        Error::InvalidArgument { name, detail } if !said(&detail) => Error::InvalidArgument {
+            name,
+            detail: add(detail),
+        },
+        Error::NotFound(detail) if !said(&detail) => Error::NotFound(add(detail)),
+        other => other,
+    }
+}
+
+async fn comment_page_answer(
+    inv: &Invocation<'_>,
+    client: &StoreClient<'_, '_>,
+) -> Result<Representation> {
+    let want = wanted_face(inv, &READ_FACES)?;
+    let limit = match inv.optional_str("limit")? {
+        None => COMMENT_PAGE_DEFAULT,
+        Some(text) => text.trim().parse::<usize>().unwrap_or(0),
+    };
+    if !(1..=COMMENT_PAGE_MOST).contains(&limit) {
+        let text = inv.optional_str("limit")?.unwrap_or_default();
+        return Err(Error::InvalidArgument {
+            name: "limit".to_string(),
+            detail: format!(
+                "`{text}` is not a number of comments for a page: a page holds 1 to \
+                 {COMMENT_PAGE_MOST} comments (default {COMMENT_PAGE_DEFAULT})"
+            ),
+        });
+    }
+    let max_bytes = match inv.optional_str("max-bytes")? {
+        None => COMMENT_PAGE_BYTES,
+        Some(text) => match text.trim().parse::<u64>() {
+            Ok(n) if (1..=COMMENT_PAGE_MOST_BYTES).contains(&n) => n,
+            _ => {
+                return Err(Error::InvalidArgument {
+                    name: "max-bytes".to_string(),
+                    detail: format!(
+                        "`{text}` is not a number of bytes for a page: max-bytes takes a whole \
+                         number from 1 to {COMMENT_PAGE_MOST_BYTES} (default \
+                         {COMMENT_PAGE_BYTES})"
+                    ),
+                })
+            }
+        },
+    };
+    // An empty `before=` is a cursor lost on the way, never the first page.
+    let before = match inv.optional_str("before")?.map(str::trim) {
+        Some("") => {
+            return Err(Error::InvalidArgument {
+                name: "before".to_string(),
+                detail: "`before` is empty: it takes the IRI of one of the item's comments, \
+                         the `next` of the page before; leave it out for the newest page"
+                    .to_string(),
+            })
+        }
+        other => other,
+    };
+    let item = require_item(client, inv.inline_str("item")?).await?;
+    // ★ What a comment costs against `max-bytes` (ledger #5496): the bytes the face writes for
+    // it, every field included, and the comma between two. The JSON answer is then at most
+    // `max-bytes` and its small envelope, unless one comment alone is larger. The plain face
+    // counts its own lines; Turtle counts the JSON's, a guide there and not a limit.
+    let plain_face = want == PLAIN;
+    let size = |comment: &model::Comment| -> u64 {
+        if plain_face {
+            return comment.render().len() as u64;
+        }
+        serde_json::to_vec(&json::page_comment(comment)).map_or(u64::MAX, |b| b.len() as u64 + 1)
+    };
+    let page = model::comment_page(client, &item.iri, before, limit, max_bytes, size).await?;
+    if want == JSON {
+        let doc = json::CommentPage {
+            schema: json::SCHEMA,
+            ledger: client.ledger().name().to_string(),
+            item: item.iri.clone(),
+            total: page.total,
+            comments: page.comments.iter().map(json::page_comment).collect(),
+            next: page.next.clone(),
+        };
+        return Ok(cached_in(
+            json_repr(json::render(&doc)?),
+            &client.ledger().graph(),
+        ));
+    }
+    if want == TURTLE {
+        let mut graph = Graph::new();
+        for comment in &page.comments {
+            comment.triples(&mut graph);
+        }
+        return Ok(cached_in(
+            uncached_face(String::new(), Some(graph), want)?,
+            &client.ledger().graph(),
+        ));
+    }
+    // ★ Words first, then the comments, then where the next page is (ACCESSIBILITY.md): the
+    // count and the order are said, never implied by layout.
+    let total = page.total;
+    let noun = |n: u64| if n == 1 { "comment" } else { "comments" };
+    let older = before
+        .map(|b| format!(" older than {b}"))
+        .unwrap_or_default();
+    let mut text = if page.comments.is_empty() {
+        format!(
+            "{}: no comments{older} ({total} {} in all)\n",
+            item.short(),
+            noun(total)
+        )
+    } else {
+        format!(
+            "{}: {} of {total} {}{older}, newest first:\n",
+            item.short(),
+            page.comments.len(),
+            noun(total)
+        )
+    };
+    for comment in &page.comments {
+        text.push_str(&comment.render());
+    }
+    match &page.next {
+        Some(next) => text.push_str(&format!(
+            "\nolder comments remain: read the next page with before={next}\n"
+        )),
+        None if !page.comments.is_empty() => text.push_str("\nno older comments\n"),
+        None => {}
+    }
+    Ok(cached_in(
+        uncached_face(text, None, PLAIN)?,
+        &client.ledger().graph(),
+    ))
 }
 
 /// A keyed comment's "nothing was written": the comment the key already names, and the
@@ -6087,7 +7012,7 @@ impl CloseEndpoint {
             // stragglers are swept once the item is closed, below.
             let places = wait::place_iris(client, &item.iri).await?;
             let mut events = counts::StatusEvents::read(client, &item.iri).await?;
-            let edit_event_iri = event_iri(&item.iri, "edit", now)?;
+            let edit_event_iri = event_iri(client.ledger(), &item.iri, "edit", now)?;
             // Read afresh on each attempt, and only to keep a first close's update small (its
             // condition check is near the store's bound): the update still decides.
             let found_closed = client
@@ -6140,7 +7065,7 @@ impl CloseEndpoint {
                 &who,
                 claimed,
             );
-            let record = client.ledger().comment(&mint_id(now)?);
+            let record = client.ledger().comment(&mint_id(client.ledger(), now)?);
             let mut ops = vec![
                 // The close condition, checked once, first (ledger #4825).
                 marker_gate.open_op(client, &item.iri, &marker, &first),
@@ -6427,6 +7352,7 @@ impl CloseEndpoint {
                 )
                 .input(ledger_arg("close"))
                     .input(guard::argument())
+                    .input(guard::claim_argument())
                     .summary(
                         "Set the status to closed, record why, and release any claim. Needs \
                          `urn:cap:ledger:close:{ledger}` or `urn:cap:ledger:write:{ledger}`.",
@@ -6576,7 +7502,7 @@ impl ReopenEndpoint {
         // Its only possible write, the note, must itself require the marker.
         let open_note = if guard.active() && item.open {
             if let Some(text) = note {
-                let iri = client.ledger().comment(&mint_id(now)?);
+                let iri = client.ledger().comment(&mint_id(client.ledger(), now)?);
                 let mut triples = comment_triples(&iri, &item.iri, text, &who, now);
                 if let Some(token) = token {
                     let answer = guard.answer(
@@ -6833,7 +7759,25 @@ fn release_update(client: &StoreClient<'_, '_>, item: &str, guard: &str, now: u6
         .enumerate()
         .map(|(n, p)| format!("OPTIONAL {{ <{item}> <{p}> ?o{n} }}\n"))
         .collect();
-    format!(
+    // ★ A release ends a question its claim asked (ledger #5261): the answer is a note at
+    // the claim's epoch, and with no claim there is nothing to address. First, while the
+    // guard still finds the claim.
+    let question = format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> .",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON
+        )),
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> ; <{}> <{}> .\n{guard}",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON,
+            v::ext::TYPE,
+            v::ITEM_CLASS
+        )),
+    );
+    let release = format!(
         "DELETE {{ {} }}\nINSERT {{ {} }}\nWHERE {{ {} }}",
         client.in_graph(&delete),
         client.in_graph(&format!(
@@ -6846,7 +7790,8 @@ fn release_update(client: &StoreClient<'_, '_>, item: &str, guard: &str, now: u6
             v::ext::TYPE,
             v::ITEM_CLASS
         )),
-    )
+    );
+    batch(&[question, release])
 }
 
 /// Every field a claim writes on its item — what a release retracts, and what a close
@@ -6941,8 +7886,8 @@ fn event_triples(event: &str, class: &str, item: &str, who: &Attribution, now: u
 }
 
 /// A fresh event IRI beneath `item`: `{item}:{segment}:{id}`, skolemized like a status event.
-fn event_iri(item: &str, segment: &str, now: u64) -> Result<String> {
-    Ok(format!("{item}:{segment}:{}", mint_id(now)?))
+fn event_iri(ledger: &Ledger, item: &str, segment: &str, now: u64) -> Result<String> {
+    Ok(format!("{item}:{segment}:{}", mint_id(ledger, now)?))
 }
 
 /// Why a claim ended: the value of `ledger:releaseReason`.
@@ -6978,7 +7923,7 @@ fn release_event(
     who: &Attribution,
     now: u64,
 ) -> Result<String> {
-    let event = event_iri(item, "release", now)?;
+    let event = event_iri(client.ledger(), item, "release", now)?;
     Ok(release_event_at(
         client, &event, item, reason, guard, who, now,
     ))
@@ -7108,7 +8053,7 @@ fn edit_event_naming(
     now: u64,
     objects: &[EditObject],
 ) -> Result<String> {
-    let event = event_iri(item, "edit", now)?;
+    let event = event_iri(client.ledger(), item, "edit", now)?;
     let guard: String = ends.iter().map(|end| live(end)).collect();
     Ok(edit_operations(
         client,
@@ -7253,6 +8198,78 @@ fn epoch_arg(what: &str) -> ArgSpec {
         ))
         .class(v::ext::XSD_INTEGER)
         .optional()
+}
+
+/// Refuse a question (`comment asks=true`, ledger #5261) that its write would not land: on a
+/// closed or handed-back item, from a caller that is not the claim's holder, or past the
+/// limit of questions per claim epoch. The write's own guard holds the same rules against a
+/// change between this read and it.
+async fn check_ask(
+    inv: &Invocation<'_>,
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+    epoch: u64,
+    most: u64,
+) -> Result<()> {
+    let short = item.short();
+    if !item.open {
+        return Err(closed_refusal(
+            item,
+            client.ledger(),
+            "a question asks a person about work that is still open; nothing was written",
+        ));
+    }
+    if item.awaiting.as_deref() == Some(v::iri::AWAITING_DISPATCHER) {
+        return Err(Error::Conflict(format!(
+            "{short} is handed back, awaiting the dispatcher; a question needs a claim that is \
+             still working, so nothing was written. Wait for the dispatcher to answer the \
+             hand-back, then ask if the claim is still working"
+        )));
+    }
+    if let Some(principal) = item.claim_principal.as_deref() {
+        if !inv.capability.acts_as(principal) {
+            return Err(Error::Denied(
+                format!(
+                    "{short} is held by {} as {principal}, and this capability does not act as \
+                     that principal: a question is asked by the claim's holder, so nothing was \
+                     written. Write an ordinary comment instead, or claim the item once it is \
+                     free and ask then",
+                    item.claimed_by.as_deref().unwrap_or("nobody"),
+                )
+                .into(),
+            ));
+        }
+    }
+    let asked = client
+        .select(&format!(
+            "SELECT (COUNT(?asked) AS ?n) WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "?asked <{}> true ; <{}> <{}> ; <{}> {epoch} .",
+                v::QUESTION,
+                v::ON_ITEM,
+                item.iri,
+                v::QUESTION_EPOCH
+            ))
+        ))
+        .await?
+        .first()
+        .and_then(|row| row.get("n"))
+        .and_then(|n| n.value.parse::<u64>().ok())
+        .unwrap_or(0);
+    if most == 0 {
+        return Err(Error::Conflict(format!(
+            "this host does not take questions, so nothing was written on {short}; hand the \
+             item back instead"
+        )));
+    }
+    if asked >= most {
+        let questions = if asked == 1 { "question" } else { "questions" };
+        return Err(Error::Conflict(format!(
+            "{short} has already asked {asked} {questions} at epoch {epoch}, the most a claim \
+             may ask ({most}); hand the item back instead, so nothing was written"
+        )));
+    }
+    Ok(())
 }
 
 /// The clause that holds only while `item` is claimed at `epoch`, for the `WHERE` of every
@@ -7487,6 +8504,32 @@ fn claim_update(
         v::CLAIM_EPOCH
     );
     let mut ops = Vec::new();
+    // ★ A takeover ends a question the old claim asked (ledger #5261): it was asked at the
+    // old epoch, and the answer would be a note to a claim that no longer exists. A first
+    // claim of a free item clears a wait on a person an older host left behind (a release or
+    // takeover at 0.28.1 keeps it), so the new claim does not start out waiting. A renewal
+    // finds the item claimed and keeps a question waiting.
+    let first = if takeover {
+        String::new()
+    } else {
+        format!(
+            "FILTER NOT EXISTS {{ <{item}> <{}> ?anyHolder }}",
+            v::CLAIMED_BY
+        )
+    };
+    ops.push(format!(
+        "DELETE {{ {} }} WHERE {{ {} }}",
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> .",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON
+        )),
+        client.in_graph(&format!(
+            "<{item}> <{}> <{}> .\n{open}\n{first}",
+            v::AWAITING,
+            v::iri::AWAITING_PERSON
+        )),
+    ));
     if takeover {
         ops.push(release_event(
             client,
@@ -7498,7 +8541,7 @@ fn claim_update(
         )?);
     }
     let claim_event = if records_a_claim {
-        Some(event_iri(item, "claim", now)?)
+        Some(event_iri(client.ledger(), item, "claim", now)?)
     } else {
         None
     };
@@ -7830,7 +8873,11 @@ impl Endpoint for ClaimEndpoint {
                     }
                 }
                 let previous = item.claimed_by.clone();
-                let marker = format!("{}:claim-ready:{}", item.iri, mint_id(now)?);
+                let marker = format!(
+                    "{}:claim-ready:{}",
+                    item.iri,
+                    mint_id(client.ledger(), now)?
+                );
                 let gate = condition::Gate::Checked;
                 let (ready_open, ready_guard, ready_close) = if check_ready {
                     let check = if ready_report.is_some() {
@@ -8144,7 +9191,7 @@ impl ClaimEndpoint {
                 let queue = wait::read(client, &item, now).await?;
                 // The release event first, under the same guard, while the claim is there to
                 // read (ledger #2819).
-                let event = event_iri(&item.iri, "release", now)?;
+                let event = event_iri(client.ledger(), &item.iri, "release", now)?;
                 client
                     .update(
                         &batch(&[
@@ -8581,7 +9628,7 @@ impl DeferEndpoint {
                         // across the one update request, so of two racing writers at most one
                         // matches, and a mismatch writes nothing, not even an event.
                         let guard = revisit_guard(&item.iri, expect)?;
-                        let event = event_iri(&item.iri, "edit", now)?;
+                        let event = event_iri(client.ledger(), &item.iri, "edit", now)?;
                         let mut ops = Vec::new();
                         if *expect == Expect::None {
                             // A date on an item that is not deferred is ignored, as
@@ -9354,7 +10401,7 @@ impl Endpoint for LabelEndpoint {
         if inv.request.verb == Verb::Delete {
             // The label and its event change together under the store's write lock.
             // Reading the label first would let two removals both report success.
-            let event = event_iri(&item.iri, "edit", now)?;
+            let event = event_iri(client.ledger(), &item.iri, "edit", now)?;
             let recorded = format!("<{event}> <{}> <{}> .", v::ON_ITEM, item.iri);
             let triples = format!(
                 "{} <{event}> <{}> {} .",
@@ -9837,6 +10884,73 @@ async fn dispatch_ready(
         now,
     );
     Ok((set, offer_ends))
+}
+
+/// How many items an unfiltered `next` with no waiter would find ready, and when an offer
+/// changes that: `dispatch_ready(.., &Filter::default(), now, false, None, ..)`'s count and
+/// instant, from small reads (ledger #5467): the open subjects less those held back (ledger
+/// #5503, [`select::ready_exceptions`]), less the ready ones offered. When those cannot decide,
+/// the whole read answers, with its refusals.
+async fn ready_count(
+    client: &StoreClient<'_, '_>,
+    now: u64,
+    kinds: &[crate::condition::EvidenceKind],
+) -> Result<(usize, Option<u64>)> {
+    let small = match select::ready_exceptions(client, kinds).await? {
+        Some(count) => {
+            let offers = wait::standing_offers_uncut(client, now).await?;
+            // An offered item leaves the count when it is ready: open and not held back.
+            let offered: Vec<&str> = offers
+                .iter()
+                .map(|o| o.item.as_str())
+                .filter(|item| !count.held.contains(*item))
+                .collect();
+            let mut ready = if offered.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                select::open_among(client, offered).await?
+            };
+            let before = ready.len();
+            let offer_ends = wait::remove_offered(&mut ready, &offers, now);
+            Some((count.ready - (before - ready.len()), offer_ends))
+        }
+        None => None,
+    };
+    #[cfg(feature = "test-hooks")]
+    {
+        use select::test_hooks as hooks;
+        use std::sync::atomic::Ordering;
+        if hooks::COMPARE_READY.load(Ordering::SeqCst) {
+            let whole = dispatch_ready(client, &Filter::default(), now, false, None, kinds)
+                .await
+                .map(|(set, ends)| (set.ready.len(), ends));
+            hooks::READY_COMPARED.fetch_add(1, Ordering::SeqCst);
+            if let Some(small) = small {
+                hooks::READY_SMALL.fetch_add(1, Ordering::SeqCst);
+                if small.1.is_some() {
+                    hooks::READY_WITH_DEADLINE.fetch_add(1, Ordering::SeqCst);
+                }
+                let agrees = matches!(&whole, Ok(whole) if *whole == small);
+                if !agrees {
+                    hooks::READY_MISMATCHES
+                        .lock()
+                        .expect("mismatch lock")
+                        .push(format!(
+                            "{} at {now}: small reads {small:?}, whole read {whole:?}",
+                            client.ledger().name()
+                        ));
+                }
+            }
+        }
+    }
+    match small {
+        Some(small) => Ok(small),
+        None => {
+            let (set, offer_ends) =
+                dispatch_ready(client, &Filter::default(), now, false, None, kinds).await?;
+            Ok((set.ready.len(), offer_ends))
+        }
+    }
 }
 
 #[async_trait]
@@ -10364,21 +11478,13 @@ impl Endpoint for LedgersEndpoint {
             );
             let rows = client.select(&query).await?;
             if let Some(row) = rows.iter().find(|row| row.contains_key("g")) {
-                let (set, offer_ends) = dispatch_ready(
-                    &client,
-                    &Filter::default(),
-                    clock.now,
-                    false,
-                    None,
-                    &self.kinds,
-                )
-                .await?;
+                let (ready, offer_ends) = ready_count(&client, clock.now, &self.kinds).await?;
                 deadline = deadline.into_iter().chain(offer_ends).min();
                 found.push((
                     ledger,
                     count(row, "items"),
                     count(row, "open"),
-                    set.ready.len(),
+                    ready,
                     condition::stuck_open(&rows, &self.kinds).len(),
                 ));
             }
@@ -10536,17 +11642,31 @@ fn named(iri: &str) -> oxrdf::NamedNode {
 mod tests {
     use super::*;
 
+    /// A ledger of its own for one test, so tests running in parallel cannot shift its counter.
+    fn test_ledger(name: &str) -> Ledger {
+        Ledger::parse(name).unwrap()
+    }
+
+    /// The sequence half of an id, as a number: the low 64 bits of its 13 suffix characters.
+    fn sequence_of(id: &str) -> u64 {
+        id[10..].bytes().fold(0u64, |acc, b| {
+            let digit = CROCKFORD.iter().position(|&c| c == b).unwrap() as u64;
+            (acc << 5) | digit
+        })
+    }
+
     #[test]
     fn an_id_is_time_ordered_and_unique_per_millisecond() {
-        let earlier = mint_id(1_757_700_000_000).unwrap();
-        let later = mint_id(1_757_700_000_001).unwrap();
+        let ledger = test_ledger("mint-unique");
+        let earlier = mint_id(&ledger, 1_757_700_000_000).unwrap();
+        let later = mint_id(&ledger, 1_757_700_000_001).unwrap();
         assert!(earlier < later, "{earlier} should sort before {later}");
         assert_eq!(earlier.len(), 23);
         // ★ The same millisecond, minted twice: distinct by construction, with no content
         // to tell them apart. Until 0.2.1 the second half was a digest of the content, so
         // two identical filings in one millisecond were one item.
         let ids: std::collections::BTreeSet<String> = (0..10_000)
-            .map(|_| mint_id(1_757_700_000_000).unwrap())
+            .map(|_| mint_id(&ledger, 1_757_700_000_000).unwrap())
             .collect();
         assert_eq!(ids.len(), 10_000);
         // Every character is Crockford, so an id is safe in an IRI segment as it stands.
@@ -10555,15 +11675,67 @@ mod tests {
 
     /// ★ The property `model::load_comments` breaks a same-millisecond tie on (ledger #813):
     /// ids minted by this process in one millisecond sort in the order they were minted,
-    /// because the suffix is the mint sequence offset by a fixed nonce.
+    /// because the suffix is the ledger's mint sequence offset by its fixed nonce.
     #[test]
     fn ids_minted_in_one_millisecond_sort_in_mint_order() {
+        let ledger = test_ledger("mint-order");
         let minted: Vec<String> = (0..1_000)
-            .map(|_| mint_id(1_757_700_000_000).unwrap())
+            .map(|_| mint_id(&ledger, 1_757_700_000_000).unwrap())
             .collect();
         let mut sorted = minted.clone();
         sorted.sort();
         assert_eq!(sorted, minted);
+    }
+
+    /// ★ Ledger #5399: one ledger's ids say nothing of how much another writes. Until the
+    /// counter was per ledger, the gap between two ids here grew by every id minted in
+    /// another ledger in between: 1 with no write there, 8 after seven.
+    #[test]
+    fn writes_to_one_ledger_do_not_change_the_gap_between_ids_of_another() {
+        let ours = test_ledger("mint-gap-ours");
+        let theirs = test_ledger("mint-gap-theirs");
+        let now = 1_757_700_000_000;
+        let first = sequence_of(&mint_id(&ours, now).unwrap());
+        let quiet = sequence_of(&mint_id(&ours, now).unwrap());
+        for _ in 0..7 {
+            mint_id(&theirs, now).unwrap();
+        }
+        let busy = sequence_of(&mint_id(&ours, now).unwrap());
+        assert_eq!(quiet.wrapping_sub(first), 1);
+        assert_eq!(
+            busy.wrapping_sub(quiet),
+            1,
+            "seven writes to another ledger moved the gap between two of ours"
+        );
+    }
+
+    /// ★ Ledger #5399: two ledgers of one process never mint the same id, even under one
+    /// clock reading, so merging them later is as safe as merging two processes always was.
+    #[test]
+    fn two_ledgers_never_mint_the_same_id() {
+        let a = test_ledger("mint-merge-a");
+        let b = test_ledger("mint-merge-b");
+        let now = 1_757_700_000_000;
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..20_000 {
+            assert!(ids.insert(mint_id(&a, now).unwrap()));
+            assert!(ids.insert(mint_id(&b, now).unwrap()));
+        }
+        assert_eq!(ids.len(), 40_000);
+    }
+
+    /// The time of minting stays readable in the id: its first ten characters are the
+    /// millisecond, whichever ledger minted it.
+    #[test]
+    fn an_id_still_says_when_it_was_minted() {
+        let now: u64 = 1_757_700_000_000;
+        for name in ["mint-time-a", "mint-time-b"] {
+            let id = mint_id(&test_ledger(name), now).unwrap();
+            let millis = id[..10].bytes().fold(0u64, |acc, b| {
+                (acc << 5) | CROCKFORD.iter().position(|&c| c == b).unwrap() as u64
+            });
+            assert_eq!(millis, now, "{id}");
+        }
     }
 
     #[test]

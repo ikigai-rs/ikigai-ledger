@@ -2360,7 +2360,7 @@ fn the_doctor_names_each_condition_problem_with_its_remedy() {
         "  condition-stuck #2's close condition cannot be met as things stand. Requirement \"each child is done\" has too few parties.\n"
     ), "{doctor}");
     assert!(
-        doctor.contains("checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale, condition-closed-unmet, condition-unknown-kind, condition-empty, condition-stuck at "),
+        doctor.contains("checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale, question-stale, priority-duplicate, condition-closed-unmet, condition-unknown-kind, condition-empty, condition-stuck at "),
         "{doctor}"
     );
 }
@@ -2440,7 +2440,7 @@ fn a_store_written_by_an_older_release_reads_unchanged() {
     }
     let doctor = source(&with, "urn:iki:ledger:doctor", &[]);
     assert!(
-        doctor.contains("checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale at "),
+        doctor.contains("checked: orphaned, abandoned, lease-expired, unknown-state, two-states, awaiting-closed, awaiting-stale, question-stale, priority-duplicate at "),
         "{doctor}"
     );
     assert_eq!(
@@ -3097,8 +3097,8 @@ fn the_inventory_counts_the_same_open_stuck_items_as_the_doctor_in_constant_quer
     let events = trace.0.lock().unwrap();
     assert_eq!(
         events.len(),
-        9,
-        "inventory, one totals and stuck query, and seven readiness reads: {events:?}"
+        10,
+        "inventory, one totals and stuck query, and eight readiness reads (ledger #5503): {events:?}"
     );
     assert!(events
         .iter()

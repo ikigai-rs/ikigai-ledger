@@ -44,14 +44,20 @@
 
 <https://ikigai-rs.dev/ns/ledger> a owl:Ontology ;
     rdfs:label "ikigai-ledger" ;
-    rdfs:comment "The work ledger's terms: items, comments, labels, links, claims, and the events that say who claimed, released, handed back and edited each item. 0.15.0 adds ledger:ClaimEvent, ledger:ReleaseEvent, ledger:EditEvent, ledger:takeoverFrom, ledger:releaseReason, ledger:handedBackBy and ledger:editKind, drops rdfs:domain from ledger:claimedBy, ledger:claimedAt, ledger:claimKind and ledger:claimPrincipal (an event carries them too), and lets ledger:closedAtSource say import (ledger #2819). It also adds ledger:AliasScheme, ledger:Alias, ledger:schemeName, ledger:schemeOwner, ledger:aliasScheme, ledger:aliasValue and ledger:aliasOf: an item resolvable by an external id, in a scheme one principal owns (ledger #2828). And 0.17.0 adds ledger:Link, ledger:Mirror, ledger:linkType, ledger:linkTarget, ledger:mirrorOf, ledger:subjectOpen, ledger:linkPresent and ledger:mirrorVersion: typed links across ledgers (ledger #2829). And 0.18.0 adds ledger:stateFrom, ledger:stateTo, ledger:editLabel, ledger:editTarget, ledger:editLinkType and ledger:editField: an edit event names what it changed (ledger #2841); ledger:evidence: what closed an item, on that close's StatusEvent, beside its ledger:closedReason, which therefore drops its rdfs:domain (ledger #2842); ledger:eventKey: an imported event's id at its source, on claim, release, edit and status events an import principal records with claimed dates, which change nothing on the item (ledger #2843); ledger:movesTo: the moves a lifecycle allows from each state, which the state Sink enforces when any are declared (ledger #2863); ledger:lifecycleVersion: the version of the lifecycle a state event was checked against, read from the document (ledger #2864); ledger:claimedModified: the dcterms:modified an import principal last claimed, which the claim holds while dcterms:modified equals (ledger #2932). And 0.20.0 adds ledger:claimEpoch: a claim's fencing epoch, raised by every grant and takeover and never lowered, which a holder's write may name to be refused once its claim is no longer current (ledger #3205). And 0.22.0 adds ledger:SessionSummary, ledger:SessionSummaryShape and the summary's properties (ledger:sessionId, ledger:sessionItem, ledger:handBackEvent, ledger:machineName, ledger:harness, ledger:model, ledger:exitStatus, ledger:wallClockMs, ledger:turns, ledger:toolCalls, ledger:inputTokens, ledger:cachedInputTokens, ledger:cacheCreationTokens, ledger:outputTokens): the raw, content-free facts of an agent run, recorded on its hand-back (ledger #3022). And ledger:sessionItemNumber: a summary's item number, written by the ledger, since summaries live in a graph of their own that holds no item (ledger #3661). And 0.23.0 adds ledger:LapseEvent, ledger:lapsedAt and ledger:lapsedEpoch: a lease that ran out on an item still in progress, recorded once in its history (ledger #3709); and ledger:DispatchNote, ledger:noteTo, ledger:noteHolder, ledger:noteEpoch, ledger:noteGrant and ledger:acks: a note from the dispatcher to a claim's holder at its epoch, and the holder's acknowledgment (ledger #3718). And 0.26.4 adds ledger:WaitPlace, ledger:waitsOn, ledger:waiter, ledger:waiterPrincipal, ledger:askedAt, ledger:waitSeq, ledger:waitExpires, ledger:waitPoll, ledger:offeredTo, ledger:offerExpires and ledger:offerAfterEpoch: a fair claim queue, whose head is offered a released item, and ledger:overrodeOffer: the place whose offer a dispatcher's claim passed (ledger #4455). And 0.27.6 adds a declared close condition (ledger #4825): ledger:Condition, ledger:closeWhen, ledger:readyWhen (reserved, not written yet), ledger:Requirement, ledger:requires, ledger:partyLink, ledger:partyLabel, ledger:partyPrincipal, ledger:evidenceKind, ledger:minParties, ledger:overridable, ledger:Acknowledgment, ledger:acknowledges, ledger:withdraws, ledger:EvidenceKind, ledger:iriPattern, ledger:overrodeCondition, ledger:overrideReason, ledger:overrodeMissing, ledger:Missing, ledger:requirement, ledger:party, ledger:why, ledger:conditionHeld (transient, never stored), ledger:ConditionShape, ledger:RequirementShape, ledger:PartyLinkShape, ledger:PartyLabelShape and ledger:MinPartiesShape; ledger:editKind gains condition and uncondition, and ledger:evidence may hang on an acknowledgment. And 0.27.7 adds ledger:revisitBy (ledger #4916): the calendar date a deferred item is due for review; and ledger:revisitWhen (ledger #4935): a deferred item's revisit condition. And 0.27.8 adds ledger:conditionState, ledger:missingClass and ledger:conditionStuckCount for computed close-condition reads (ledger #4830). It also activates ledger:readyWhen and adds ledger:readyCount and ledger:claimedEarly (ledger #4826). And 0.27.9 adds ledger:mirrorFormat, ledger:subjectClosedReason and ledger:subjectEvidence: a mirror carries its subject's standing close reason and evidence IRIs, which a close or ready condition reads for a party in another ledger (ledger #5136). And 0.28.0 adds ledger:digest: the digest of an item’s title, body, priority, filed-against revision, status and close verdict, computed on read for guarded writes (ledger #5187). And 0.28.2 declares ledger:orderChild, ledger:orderMember, ledger:orderValid, ledger:orderAt and ledger:orderGuard (transient, never outlives an update): the ordered projection behind a switch that is off by default (ledger #4995)." ;
-    owl:versionInfo "0.28.2" .
+    rdfs:comment "The work ledger's terms: items, comments, labels, links, claims, and the events that say who claimed, released, handed back and edited each item. 0.15.0 adds ledger:ClaimEvent, ledger:ReleaseEvent, ledger:EditEvent, ledger:takeoverFrom, ledger:releaseReason, ledger:handedBackBy and ledger:editKind, drops rdfs:domain from ledger:claimedBy, ledger:claimedAt, ledger:claimKind and ledger:claimPrincipal (an event carries them too), and lets ledger:closedAtSource say import (ledger #2819). It also adds ledger:AliasScheme, ledger:Alias, ledger:schemeName, ledger:schemeOwner, ledger:aliasScheme, ledger:aliasValue and ledger:aliasOf: an item resolvable by an external id, in a scheme one principal owns (ledger #2828). And 0.17.0 adds ledger:Link, ledger:Mirror, ledger:linkType, ledger:linkTarget, ledger:mirrorOf, ledger:subjectOpen, ledger:linkPresent and ledger:mirrorVersion: typed links across ledgers (ledger #2829). And 0.18.0 adds ledger:stateFrom, ledger:stateTo, ledger:editLabel, ledger:editTarget, ledger:editLinkType and ledger:editField: an edit event names what it changed (ledger #2841); ledger:evidence: what closed an item, on that close's StatusEvent, beside its ledger:closedReason, which therefore drops its rdfs:domain (ledger #2842); ledger:eventKey: an imported event's id at its source, on claim, release, edit and status events an import principal records with claimed dates, which change nothing on the item (ledger #2843); ledger:movesTo: the moves a lifecycle allows from each state, which the state Sink enforces when any are declared (ledger #2863); ledger:lifecycleVersion: the version of the lifecycle a state event was checked against, read from the document (ledger #2864); ledger:claimedModified: the dcterms:modified an import principal last claimed, which the claim holds while dcterms:modified equals (ledger #2932). And 0.20.0 adds ledger:claimEpoch: a claim's fencing epoch, raised by every grant and takeover and never lowered, which a holder's write may name to be refused once its claim is no longer current (ledger #3205). And 0.22.0 adds ledger:SessionSummary, ledger:SessionSummaryShape and the summary's properties (ledger:sessionId, ledger:sessionItem, ledger:handBackEvent, ledger:machineName, ledger:harness, ledger:model, ledger:exitStatus, ledger:wallClockMs, ledger:turns, ledger:toolCalls, ledger:inputTokens, ledger:cachedInputTokens, ledger:cacheCreationTokens, ledger:outputTokens): the raw, content-free facts of an agent run, recorded on its hand-back (ledger #3022). And ledger:sessionItemNumber: a summary's item number, written by the ledger, since summaries live in a graph of their own that holds no item (ledger #3661). And 0.23.0 adds ledger:LapseEvent, ledger:lapsedAt and ledger:lapsedEpoch: a lease that ran out on an item still in progress, recorded once in its history (ledger #3709); and ledger:DispatchNote, ledger:noteTo, ledger:noteHolder, ledger:noteEpoch, ledger:noteGrant and ledger:acks: a note from the dispatcher to a claim's holder at its epoch, and the holder's acknowledgment (ledger #3718). And 0.26.4 adds ledger:WaitPlace, ledger:waitsOn, ledger:waiter, ledger:waiterPrincipal, ledger:askedAt, ledger:waitSeq, ledger:waitExpires, ledger:waitPoll, ledger:offeredTo, ledger:offerExpires and ledger:offerAfterEpoch: a fair claim queue, whose head is offered a released item, and ledger:overrodeOffer: the place whose offer a dispatcher's claim passed (ledger #4455). And 0.27.6 adds a declared close condition (ledger #4825): ledger:Condition, ledger:closeWhen, ledger:readyWhen (reserved, not written yet), ledger:Requirement, ledger:requires, ledger:partyLink, ledger:partyLabel, ledger:partyPrincipal, ledger:evidenceKind, ledger:minParties, ledger:overridable, ledger:Acknowledgment, ledger:acknowledges, ledger:withdraws, ledger:EvidenceKind, ledger:iriPattern, ledger:overrodeCondition, ledger:overrideReason, ledger:overrodeMissing, ledger:Missing, ledger:requirement, ledger:party, ledger:why, ledger:conditionHeld (transient, never stored), ledger:ConditionShape, ledger:RequirementShape, ledger:PartyLinkShape, ledger:PartyLabelShape and ledger:MinPartiesShape; ledger:editKind gains condition and uncondition, and ledger:evidence may hang on an acknowledgment. And 0.27.7 adds ledger:revisitBy (ledger #4916): the calendar date a deferred item is due for review; and ledger:revisitWhen (ledger #4935): a deferred item's revisit condition. And 0.27.8 adds ledger:conditionState, ledger:missingClass and ledger:conditionStuckCount for computed close-condition reads (ledger #4830). It also activates ledger:readyWhen and adds ledger:readyCount and ledger:claimedEarly (ledger #4826). And 0.27.9 adds ledger:mirrorFormat, ledger:subjectClosedReason and ledger:subjectEvidence: a mirror carries its subject's standing close reason and evidence IRIs, which a close or ready condition reads for a party in another ledger (ledger #5136). And 0.28.0 adds ledger:digest: the digest of an item’s title, body, priority, filed-against revision, status and close verdict, computed on read for guarded writes (ledger #5187). And ledger:claimDigest: the digest of who holds an item and what it awaits, computed on read for a guarded close (ledger #5487). And, unreleased at 0.28.6, ledger:orderChild, ledger:orderMember, ledger:orderValid, ledger:orderAt and ledger:orderGuard (transient, never outlives an update): the ordered projection behind a switch that is off by default (ledger #4995)." ;
+    owl:versionInfo "0.28.6" .
 
 ledger:digest a rdf:Property ;
     rdfs:label "item digest" ;
     rdfs:domain ledger:Item ;
     rdfs:range xsd:string ;
     rdfs:comment "Derived on read only. The tagged SHA-256 of ledger-digest/1 over title, body, priority, revision, status and close reason, for if_digest on an item write." .
+
+ledger:claimDigest a rdf:Property ;
+    rdfs:label "item claim digest" ;
+    rdfs:domain ledger:Item ;
+    rdfs:range xsd:string ;
+    rdfs:comment "Derived on read only. The tagged SHA-256 of ledger-claim-digest/1 over holder, principal, claim epoch and awaiting, never the lease's end, for if_claim_digest on close (ledger #5487)." .
 
 # ═══════════════════════════════════════════════════════════════════════════
 # The spine
@@ -105,7 +111,7 @@ ledger:DecisionShape a sh:NodeShape ;
 ledger:DispatchNote a rdfs:Class ;
     rdfs:subClassOf ledger:Comment ;
     rdfs:label "Dispatch note" ;
-    rdfs:comment "A comment from the ledger's dispatcher (a caller holding the close or write grant, with a verified principal) to the holder of an item's current claim, written through `urn:iki:ledger:{ledger}:note item= epoch=` (ledger #3718). The ledger records who it is for (ledger:noteTo, ledger:noteHolder), which claim (ledger:noteEpoch) and the grant that admitted it (ledger:noteGrant), all read by the write itself, never from the caller's text: the recipient is the claim at that epoch, and a note to an epoch that is not current is refused and nothing is written. A note carries no capability and changes no claim, lease, label, state or grant. Append-only like every comment." .
+    rdfs:comment "A comment from the ledger's dispatcher (a caller holding the close or write grant, with a verified principal) to the holder of an item's current claim, written through `urn:iki:ledger:{ledger}:note item= epoch=` (ledger #3718). The ledger records who it is for (ledger:noteTo, ledger:noteHolder), which claim (ledger:noteEpoch) and the grant that admitted it (ledger:noteGrant), all read by the write itself, never from the caller's text: the recipient is the claim at that epoch, and a note to an epoch that is not current is refused and nothing is written. A note carries no capability and changes no claim, lease, label, state or grant, except that a note with answers=<question> (since 0.28.2) ends the item's wait on a person once no other question on it waits. Append-only like every comment." .
 
 ledger:Replay a rdfs:Class ;
     rdfs:label "Replay" ;
@@ -249,7 +255,7 @@ ledger:raised a rdf:Property ;
     rdfs:domain ledger:Item ;
     rdfs:range xsd:date ;
     rdfs:label "raised" ;
-    rdfs:comment "When the claim an item records AROSE: the review, the audit, the day it was first noticed. Distinct from dcterms:created, which is when the item was FILED, and the two differ most exactly where the question \"what is oldest\" matters: a migration files hundreds of items in minutes, so ordering by dcterms:created sorts by migration order. OPTIONAL and set at append (`append raised=YYYY-MM-DD`); an item without it was raised when it was filed, so the honest ordering is ORDER BY COALESCE(?raised, ?created). A DATE and not a dateTime because that is the precision the sources carry (\"from the 2026-07-21 review\"). ⚠ ikigai-store (oxigraph) compares the two as points in time; SPARQL 1.1's operator table does not define comparing an xsd:date with an xsd:dateTime, so the portable spelling is COALESCE(STR(?raised), STR(?created)), whose lexical forms sort correctly as strings. Chosen over routing ledger:about to a source resource with its own date because the items that need it most came from markdown bullets, which are not resolvable resources with dates (ledger #240)." .
+    rdfs:comment "When the claim an item records AROSE: the review, the audit, the day it was first noticed. Distinct from dcterms:created, which is when the item was FILED, and the two differ most exactly where the question \"what is oldest\" matters: a migration files hundreds of items in minutes, so ordering by dcterms:created sorts by migration order. OPTIONAL and set at append (`append raised=YYYY-MM-DD`); an item without it was raised when it was filed, so the honest ordering is ORDER BY COALESCE(?raised, ?created). A DATE and not a dateTime because that is the precision the sources carry (\"from the 2026-07-21 review\"). ⚠ SPARQL 1.1 does not define comparing an xsd:date with an xsd:dateTime. A dateTime read from the store may have a variable-length fraction, so comparing its lexical form as a string does not reliably order instants. Chosen over routing ledger:about to a source resource with its own date because the items that need it most came from markdown bullets, which are not resolvable resources with dates (ledger #240)." .
 
 ledger:key a rdf:Property ;
     rdfs:range xsd:string ;
@@ -698,17 +704,21 @@ ledger:awaiting a rdf:Property ;
     rdfs:domain ledger:Item ;
     rdfs:range rdfs:Resource ;
     rdfs:label "awaiting" ;
-    rdfs:comment "Who an open item waits on: <urn:iki:ledger:awaiting:dispatcher> after a worker hands it back (`comment handback=true`, under the comment grant, in the same update as the comment). `next` does not offer an awaiting item. Cleared by close, by reopen, by a later comment with `rejects=true`, and by any comment from a caller holding the ledger's close grant. A state rather than a comment-text convention, because a worker cannot label (that needs the write grant) and `next` cannot read prose." .
+    rdfs:comment "Who an open item waits on: <urn:iki:ledger:awaiting:dispatcher> after a worker hands it back (`comment handback=true`, under the comment grant, in the same update as the comment), or <urn:iki:ledger:awaiting:person> after its holder asks a question (`comment asks=true epoch=`, since 0.28.2). `next` does not offer an awaiting item. The dispatcher value is cleared by close, by reopen, by a later comment with `rejects=true`, and by any comment from a caller holding the ledger's close grant. The person value is cleared by the answer to the last question still waiting (note answers=<question>, since 0.28.2, ledger #5262), by a hand-back (which replaces it), a release, a takeover, a close and a reopen; a comment, even a dispatcher's or one with `rejects=true`, leaves it standing while a question at the current claim epoch waits, and clears it otherwise. A state rather than a comment-text convention, because a worker cannot label (that needs the write grant) and `next` cannot read prose." .
 
 <urn:iki:ledger:awaiting:dispatcher>
     rdfs:label "dispatcher" ;
     rdfs:comment "The value of ledger:awaiting for an item handed back to whoever dispatched it, to check the evidence and close it, or reject it." .
 
+<urn:iki:ledger:awaiting:person>
+    rdfs:label "person" ;
+    rdfs:comment "The value of ledger:awaiting for an item whose holder asked a question (comment asks=true epoch=) and waits, still holding its claim and epoch, for a person to answer it. Written in the same update as the question. An answer (note answers=<question>) clears it in its own update once no other question waits; an ordinary comment, even a dispatcher's, leaves it standing; a hand-back, release, takeover, close or reopen ends it (since 0.28.2)." .
+
 ledger:awaitingAt a rdf:Property ;
     rdfs:domain ledger:Item ;
     rdfs:range xsd:dateTime ;
     rdfs:label "awaiting decision at" ;
-    rdfs:comment "The kernel time of the latest hand-back decision (since 0.13.1). Written atomically with handback=true, rejects=true, a dispatcher comment, close or reopen. While awaiting the dispatcher, this is when the hand-back set that state; ordinary worker comments do not reset it. Retained when cleared so the doctor does not mistake older legacy Evidence: comments for unanswered hand-backs." .
+    rdfs:comment "The kernel time of the latest hand-back decision or question (since 0.13.1). Written atomically with handback=true, rejects=true, a dispatcher comment, close or reopen, and with a question (asks=true, since 0.28.2), when it is the time the question set the item awaiting a person, and with the answer that ends that wait (note answers=, since 0.28.2). While awaiting the dispatcher, this is when the hand-back set that state; ordinary worker comments do not reset it. Retained when cleared so the doctor does not mistake older legacy Evidence: comments for unanswered hand-backs." .
 
 ledger:closedAt a rdf:Property ;
     rdfs:range xsd:dateTime ;
@@ -779,6 +789,35 @@ ledger:handBack a rdf:Property ;
     rdfs:range xsd:boolean ;
     rdfs:label "hand-back" ;
     rdfs:comment "True on a hand-back comment (comment handback=true), written in the same update, whether or not anybody held the item. A hand-back written before this term has none; one with a ledger:handedBackBy is a hand-back all the same." .
+
+ledger:question a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "question" ;
+    rdfs:comment "True on a question comment (comment asks=true epoch=), written by the ledger in the same update that sets ledger:awaiting to <urn:iki:ledger:awaiting:person>, never taken from the caller's text (since 0.28.2)." .
+
+ledger:questionEpoch a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:range xsd:integer ;
+    rdfs:label "question epoch" ;
+    rdfs:comment "On a question: the claim epoch it was asked at, read from the claim in the update that writes it. A claim may ask a limited number of questions per epoch (2 unless the host changes it)." .
+
+ledger:questionHolder a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:range xsd:string ;
+    rdfs:label "question holder" ;
+    rdfs:comment "On a question: the holder label of the claim that asked it, read from the claim in the update that writes it." .
+
+ledger:questionChoice a rdf:Property ;
+    rdfs:domain ledger:Comment ;
+    rdfs:label "question choice" ;
+    rdfs:comment "Reserved: an ordered list of short answers a person may pick from. Not written by this version." .
+
+ledger:answers a rdf:Property ;
+    rdfs:domain ledger:DispatchNote ;
+    rdfs:range ledger:Comment ;
+    rdfs:label "answers" ;
+    rdfs:comment "On a dispatch note (note answers=<question>), the question it answers, written by the ledger in the same update as the note, and only while that question waits and has no answer: the first answer wins. The same update ends the item's wait on a person once no other question waits (since 0.28.2, ledger #5262)." .
 
 ledger:rejects a rdf:Property ;
     rdfs:domain ledger:Comment ;
@@ -935,7 +974,7 @@ ledger:itemRevision a rdf:Property ;
 # ---- the transition feed (ledger #4116) ------------------------------------------
 ledger:Transition a rdfs:Class ;
     rdfs:label "transition" ;
-    rdfs:comment "One entry of a ledger's transition feed, the ledger's outbox: urn:iki:ledger:{ledger}:transition:seq:{n}. Written in the SAME store update as the state change it records (a filing, a claim, a release, a hand-back, a lapse, a close or a reopen), so a state change and its entry land together or not at all. Immutable once written. The feed is read as urn:iki:ledger:{ledger}:transition after={n}." .
+    rdfs:comment "One entry of a ledger's transition feed, the ledger's outbox: urn:iki:ledger:{ledger}:transition:seq:{n}. Written in the SAME store update as the state change it records (a filing, a claim, a release, a hand-back, a lapse, a close, a reopen, a question or its answer), so a state change and its entry land together or not at all. Immutable once written. The feed is read as urn:iki:ledger:{ledger}:transition after={n}." .
 
 ledger:transitionSeq a rdf:Property ;
     rdfs:range xsd:integer ;
@@ -949,7 +988,7 @@ ledger:transitionHead a rdf:Property ;
 
 ledger:transitionKind a rdf:Property ;
     rdfs:label "transition kind" ;
-    rdfs:comment "What an entry records, as a literal: filed, claimed, released, handed back, lapsed, closed or reopened." .
+    rdfs:comment "What an entry records, as a literal: filed, claimed, released, handed back, lapsed, closed, reopened, asked (a question, since 0.28.2) or answered (a question's answer, since 0.28.2)." .
 
 ledger:transitionItem a rdf:Property ;
     rdfs:label "transition item" ;
@@ -1330,6 +1369,176 @@ ledger:claimedEarly a rdf:Property ;
     rdfs:range xsd:boolean ;
     rdfs:label "claimed early" ;
     rdfs:comment "True when this claim bypassed an unmet ready condition." .
+
+# ---- checkpoints (ledger #5456, docs/design/checkpoints.md) -----------------------
+ledger:Checkpoint a rdfs:Class ;
+    rdfs:subClassOf ledger:Comment ;
+    rdfs:label "Checkpoint" ;
+    rdfs:comment "What the holder of an item's claim knew at a point in its work: the status, the next action, where the code is, and what it found, each finding marked as verified or not by the WRITER. Written by the holder at its current claim epoch through `…:{ledger}:checkpoint`. It is data from another agent: it grants nothing, and an approval quoted in it is a record, not an authorization. It never changes ledger:awaiting. New records carry both ledger:Comment and ledger:Checkpoint, so an older host shows its status (ledger:body) as an ordinary comment." .
+
+ledger:CheckpointFinding a rdfs:Class ;
+    rdfs:label "Checkpoint finding" ;
+    rdfs:comment "One fact a checkpoint's writer established, with whether the WRITER says it checked it. Not an item, and not the review class ledger:Finding. Skolemized as {checkpoint}:finding:{n}, and carries ledger:onItem so a delete, a purge and the graveyard move it with its item." .
+
+ledger:checkpointEpoch a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:integer ;
+    rdfs:label "checkpoint epoch" ;
+    rdfs:comment "The claim epoch the checkpoint was written at, written by the ledger from the fence, never from the writer's text." .
+
+ledger:checkpointHolder a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint holder" ;
+    rdfs:comment "The holder label of the claim the checkpoint was written under, read by the ledger." .
+
+ledger:checkpointLeaseUntil a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:dateTime ;
+    rdfs:label "checkpoint lease until" ;
+    rdfs:comment "The claim's lease end when the checkpoint was written, read inside the writing update, so a reader can tell a checkpoint written after the lease ran out even when a later takeover replaced the lease. Absent when the claim had no lease." .
+
+ledger:supersedes a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range ledger:Checkpoint ;
+    rdfs:label "supersedes" ;
+    rdfs:comment "The item's latest checkpoint before this one, read inside the writing update, so the chain of an item's checkpoints is a line. Absent on an item's first checkpoint." .
+
+ledger:checkpointBy a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:label "checkpoint by" ;
+    rdfs:comment "Who wrote the content, as the poster claims: \"agent\" or \"loop\". The ledger cannot check it." .
+
+ledger:checkpointNext a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint next" ;
+    rdfs:comment "The next action, as the writer says it. The status is the comment's ledger:body." .
+
+ledger:checkpointWork a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:label "checkpoint work" ;
+    rdfs:comment "Where the code is, as the writer says it: \"pushed\", \"committed\", \"uncommitted\" or \"none\"." .
+
+ledger:checkpointBranch a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint branch" ;
+    rdfs:comment "The branch the writer says holds the work. Not checked by the ledger." .
+
+ledger:checkpointCommit a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint commit" ;
+    rdfs:comment "The commit the writer says holds the work, 40 or 64 lowercase hex characters. Not checked by the ledger." .
+
+ledger:checkpointDone a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint done" ;
+    rdfs:comment "One thing the writer says is finished. An unordered set." .
+
+ledger:checkpointFinding a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range ledger:CheckpointFinding ;
+    rdfs:label "checkpoint finding" ;
+    rdfs:comment "One of the checkpoint's findings." .
+
+ledger:checkpointChoice a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint choice" ;
+    rdfs:comment "A choice the working agent made, and why. Not a ledger:Decision, which records a decision someone with authority asserts." .
+
+ledger:checkpointBlocker a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint blocker" ;
+    rdfs:comment "What the writer says stops the work." .
+
+ledger:checkpointOpen a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:range xsd:string ;
+    rdfs:label "checkpoint open question" ;
+    rdfs:comment "A question the writer could not answer. It only records the question: asking a person is still comment asks=true." .
+
+ledger:checkpointArtifact a rdf:Property ;
+    rdfs:domain ledger:Checkpoint ;
+    rdfs:label "checkpoint artifact" ;
+    rdfs:comment "An IRI the writer names: a pull request, a CI run, a log. Not checked by the ledger." .
+
+ledger:findingOf a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:range ledger:Checkpoint ;
+    rdfs:label "finding of" ;
+    rdfs:comment "The checkpoint a finding belongs to." .
+
+ledger:findingOrder a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:range xsd:integer ;
+    rdfs:label "finding order" ;
+    rdfs:comment "A finding's position in its checkpoint, from 1, as the writer listed it." .
+
+ledger:findingText a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:range xsd:string ;
+    rdfs:label "finding text" ;
+    rdfs:comment "The fact, in the writer's words." .
+
+ledger:findingVerified a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:range xsd:boolean ;
+    rdfs:label "finding verified" ;
+    rdfs:comment "Whether the WRITER says it checked the finding. The writer's claim, never the ledger's check." .
+
+ledger:findingEvidence a rdf:Property ;
+    rdfs:domain ledger:CheckpointFinding ;
+    rdfs:label "finding evidence" ;
+    rdfs:comment "An IRI the writer gives as evidence for the finding." .
+
+ledger:CheckpointShape a sh:NodeShape ;
+    rdfs:label "Checkpoint shape" ;
+    rdfs:comment "The closed shape every checkpoint is checked against before it is written. ledger:itemRevision, ledger:supersedes and ledger:checkpointLeaseUntil are allocated or read inside the writing update, so they have no sh:minCount here." ;
+    sh:targetClass ledger:Checkpoint ;
+    sh:closed true ;
+    sh:property [ sh:path rdf:type ; sh:minCount 2 ; sh:maxCount 2 ; sh:in ( ledger:Comment ledger:Checkpoint ) ] ;
+    sh:property [ sh:path ledger:onItem ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path ledger:checkpointEpoch ; sh:datatype xsd:integer ; sh:minCount 1 ; sh:maxCount 1 ; sh:minInclusive 1 ] ;
+    sh:property [ sh:path ledger:checkpointHolder ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ; sh:maxLength 256 ] ;
+    sh:property [ sh:path dcterms:created ; sh:datatype xsd:dateTime ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:committedAt ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:committer ; sh:nodeKind sh:IRI ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:author ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:authorSource ; sh:datatype xsd:string ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:commentKey ; sh:datatype xsd:string ; sh:maxCount 1 ; sh:maxLength 256 ; sh:pattern "^[A-Za-z0-9._~:-]+$" ] ;
+    sh:property [ sh:path ledger:checkpointLeaseUntil ; sh:datatype xsd:dateTime ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:supersedes ; sh:nodeKind sh:IRI ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:itemRevision ; sh:datatype xsd:integer ; sh:maxCount 1 ; sh:minInclusive 1 ] ;
+    sh:property [ sh:path ledger:checkpointBy ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "agent" "loop" ) ] ;
+    sh:property [ sh:path ledger:body ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ; sh:maxLength 500 ] ;
+    sh:property [ sh:path ledger:checkpointNext ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ; sh:maxLength 500 ] ;
+    sh:property [ sh:path ledger:checkpointWork ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( "pushed" "committed" "uncommitted" "none" ) ] ;
+    sh:property [ sh:path ledger:checkpointBranch ; sh:datatype xsd:string ; sh:maxCount 1 ; sh:maxLength 200 ; sh:pattern "^[A-Za-z0-9._/-]+$" ] ;
+    sh:property [ sh:path ledger:checkpointCommit ; sh:datatype xsd:string ; sh:maxCount 1 ; sh:pattern "^([0-9a-f]{40}|[0-9a-f]{64})$" ] ;
+    sh:property [ sh:path ledger:checkpointDone ; sh:datatype xsd:string ; sh:maxCount 10 ; sh:maxLength 200 ] ;
+    sh:property [ sh:path ledger:checkpointFinding ; sh:nodeKind sh:IRI ; sh:maxCount 10 ] ;
+    sh:property [ sh:path ledger:checkpointChoice ; sh:datatype xsd:string ; sh:maxCount 5 ; sh:maxLength 300 ] ;
+    sh:property [ sh:path ledger:checkpointBlocker ; sh:datatype xsd:string ; sh:maxCount 5 ; sh:maxLength 300 ] ;
+    sh:property [ sh:path ledger:checkpointOpen ; sh:datatype xsd:string ; sh:maxCount 5 ; sh:maxLength 300 ] ;
+    sh:property [ sh:path ledger:checkpointArtifact ; sh:nodeKind sh:IRI ; sh:maxCount 5 ; sh:maxLength 2048 ] .
+
+ledger:CheckpointFindingShape a sh:NodeShape ;
+    rdfs:label "Checkpoint finding shape" ;
+    rdfs:comment "The closed shape every checkpoint finding is checked against before it is written." ;
+    sh:targetClass ledger:CheckpointFinding ;
+    sh:closed true ;
+    sh:property [ sh:path rdf:type ; sh:minCount 1 ; sh:maxCount 1 ; sh:in ( ledger:CheckpointFinding ) ] ;
+    sh:property [ sh:path ledger:onItem ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path ledger:findingOf ; sh:minCount 1 ; sh:maxCount 1 ; sh:nodeKind sh:IRI ] ;
+    sh:property [ sh:path ledger:findingOrder ; sh:datatype xsd:integer ; sh:minCount 1 ; sh:maxCount 1 ; sh:minInclusive 1 ] ;
+    sh:property [ sh:path ledger:findingText ; sh:datatype xsd:string ; sh:minCount 1 ; sh:maxCount 1 ; sh:minLength 1 ; sh:maxLength 300 ] ;
+    sh:property [ sh:path ledger:findingVerified ; sh:datatype xsd:boolean ; sh:minCount 1 ; sh:maxCount 1 ] ;
+    sh:property [ sh:path ledger:findingEvidence ; sh:nodeKind sh:IRI ; sh:maxCount 1 ; sh:maxLength 2048 ] .
 
 ledger:orderChild a rdf:Property ;
     rdfs:label "order child" ;

@@ -1,9 +1,11 @@
-# Not a check: the earliest lease still running at $NOW, which is when the doctor's
-# answer stops being true even if nothing is written.
+# Not a check: the earliest lease, or grace after an answer (ledger #5301), still running at
+# $NOW, which is when the doctor's answer stops being true even if nothing is written.
+# $GRACE_ENDS is model::answer_grace over ?item, binding ?expires to when a grace ends.
 PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
 SELECT (MIN(?expires) AS ?next) WHERE {
   GRAPH $GRAPH {
-    ?item ledger:claimedBy ?holder ; ledger:leaseExpires ?expires .
+    { ?item ledger:claimedBy ?holder ; ledger:leaseExpires ?expires . }
+    UNION { $GRACE_ENDS }
     FILTER(?expires > $NOW)
   }
 }

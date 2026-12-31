@@ -225,6 +225,9 @@ rows at 50,000 open items, half of them on closed items, in 0.69 s. It grows wit
 label the ledger has ever held. `about` and `blocks` are sparse here and cost almost
 nothing.
 
+Ledger #5113 reads the labels from the open items: see "Labels read from the open items
+(ledger #5113)" below.
+
 ### The standing-offers SELECT
 
 `next` asks which free open items have an offer or a live waiter:
@@ -386,11 +389,161 @@ Two more changes were measured and dropped:
   the scans below, and then failed in five runs in a row; why it passed that once was not
   determined. Making this change safe needs a rule for which value an item with several
   values ranks by that does not depend on the store's row order. That is a hub decision.
+  Ledger #5112 made that rule and then took the change: see "The readiness read from the
+  open items (ledger #5112)" below.
 - **Joining the `label`, `about` and `blocks` scans to `status open`.** It saved 0.45 s on
   `label` with four closed items per open one, and 0.05 s with one. But the store then
   starts from the open items and probes each predicate once per item, so a sparse
   predicate got slower: `about` went from 0.3 ms to 298 ms, and `blocks` from 16 ms to
   316 ms. Whether it pays depends on how dense a predicate is, so it is not a narrow fix.
+
+## The readiness read from the open items (ledger #5112)
+
+### In plain words
+
+`next`'s readiness read now starts from the open items instead of testing every item in
+the ledger for `status open`. An item holding two values of one field is read by a fixed
+rule (`chosen_row` in `src/model.rs`), so the row order no longer decides anything.
+
+On a ledger with a long closed history this saves a real share of the call: a cold `next`
+with no filter takes about 13% less at 20,000 open items with four closed for each, and
+26% less on the operator's queue (537 open, 12,888 closed). The list of ledgers, which
+runs the same read for each ledger, saves 11% and 20%. With one closed item for each open
+one it saves about 3%. A `next` narrowed by `kind=` was already cheap (ledger #5111) and
+does not change.
+
+The rule for keeping the change was: keep it if it saves at least a tenth of the whole call
+on the no-filter `next` or the list of ledgers. It does on both, at the long-history shapes.
+
+### The medians
+
+Cold calls only: each follows a write to the ledger's graph. Milliseconds, the median of 9
+calls on each side (3 runs of 3 calls, main and this branch in turns).
+
+| shape | request | main (f4661b7) ms | this branch ms | saved |
+|---|---|---:|---:|---:|
+| 20,000 open × 1 closed | `next` | 852.9 | 825.0 | 3% |
+| 20,000 open × 1 closed | `ledgers` | 925.6 | 895.4 | 3% |
+| 20,000 open × 4 closed | `next` | 1,454.0 | 1,258.2 | 13% |
+| 20,000 open × 4 closed | `ledgers` | 1,737.1 | 1,544.3 | 11% |
+| operator: 537 open, 12,888 closed | `next` | 90.2 | 66.6 | 26% |
+| operator: 537 open, 12,888 closed | `next kind=Rare limit=0` | 3.7 | 3.6 | 3% |
+| operator: 537 open, 12,888 closed | `ledgers` | 112.4 | 90.4 | 20% |
+
+The operator's shape has 24 closed items for each open one (12,888), close to the
+operator's 12,700. The fixture is `Shape::queue` from `tests/next_profile.rs` (see "The
+fixture" above), with one item of a rare kind for the operator's shape.
+
+### How it was measured
+
+- **Machine:** Apple M5 Pro (18 cores), 64 GiB of memory, macOS 27.3.1, Rust 1.100.1,
+  release profile, ikigai-core 0.5.19, ikigai-store 0.7.3, oxigraph 0.5.14, spareval 0.2.10.
+  Both builds resolved the same `Cargo.lock`. Nothing else ran on the machine while the
+  samples were taken.
+- **Main** is `f4661b7`, extracted with `git archive` into its own directory, with this
+  branch's `tests/next_profile.rs` copied in and nothing else, and built into its own target
+  directory. ⚠ The two copies build to the same crate hash, so sharing one target directory
+  can run one copy's code under the other's name; check the binary before trusting a number.
+- **The test** is `next_open_lead` in `tests/next_profile.rs`. It fills each store once under
+  `NEXT_PROFILE_DIR` and keeps it, so both builds time the same files. Each run makes one
+  untimed call of each request, then times `NEXT_PROFILE_RUNS` cold calls of each.
+- **Order:** main then this branch, three rounds, so each side has 9 samples per request.
+- Only the plain face was timed, and no warm calls: the change is in the read a cold call
+  makes, and a warm call is answered from the cache before that read.
+
+```sh
+# in each copy, with its own CARGO_TARGET_DIR, alternating main and this branch three times:
+NEXT_PROFILE_DIR=/abs/path/stores NEXT_PROFILE_RUNS=3 \
+  cargo test --release --test next_profile next_open_lead -- --ignored --nocapture --test-threads=1
+```
+
+### Not done
+
+- 50,000 open items, the JSON faces and warm calls, which the item also lists, were not timed
+  in this round's 45 minutes. The commands above time them with a larger `Shape` and
+  `("as", "application/json")` added to the requests.
+
+## Labels read from the open items (ledger #5113)
+
+### In plain words
+
+A cold `next` with no filter, or with a filter that admits more than 500 items, now reads the
+labels of the open items only (`fill_open_labels` in `src/model.rs`). It used to read every
+`label` in the graph and keep the open items' rows, so every label a closed item ever held was
+read again on every cold call. `about` and `blocks` are still read by a scan of the whole graph:
+they are sparse, and joined to `status open` they cost a probe per open item (step 4 above).
+
+Four forms were timed in one build, in turns. The join from the open items is the fastest with
+a long closed history, and within 5% of the scan with none, so it is the one kept:
+
+- 20,000 open items with 4 closed for each (80,000 closed): 1,009 ms, was 1,239 ms (19% less).
+- The operator's queue (537 open, 12,888 closed): 27 ms, was 97 ms (72% less).
+- 20,000 open with 1 closed for each: 879 ms, was 895 ms (2% less).
+- 20,000 open with no closed items: 680 ms, was 662 ms (3% more, inside the 5% allowed).
+
+The answer does not change: every form gave the same bytes in the profile, and
+`tests/next_open_lead_oracle.rs` asks every question through the whole read with each form.
+A narrowed `next` (500 items or fewer, `fill_readiness_by_values`) does not change. The JSON
+face of an unfiltered `next` reads full records of every open item instead
+(`select::ready_full_at`, `load_open_items`), whose scans were not changed here.
+
+### The medians
+
+Cold calls of `urn:iki:ledger:next` with no arguments, plain face. Milliseconds, the median of 9
+calls per form; "label read" is the label SELECT's time at the store door within the same call.
+
+| shape | form | `next` ms | label read ms | against the scan |
+|---|---|---:|---:|---:|
+| 20,000 open, 0 closed | scan (0.28.6) | 661.6 | 106.1 | |
+| 20,000 open, 0 closed | **join from `status open`** | 680.3 | 124.9 | +2.8% |
+| 20,000 open, 0 closed | `FILTER EXISTS` on the scan | 757.5 | 201.6 | +14.5% |
+| 20,000 open, 0 closed | `VALUES` lists (5 SELECTs) | 723.1 | 166.3 | +9.3% |
+| 20,000 open, 20,000 closed | scan (0.28.6) | 895.4 | 137.1 | |
+| 20,000 open, 20,000 closed | **join from `status open`** | 879.4 | 137.6 | −1.8% |
+| 20,000 open, 20,000 closed | `FILTER EXISTS` on the scan | 1,097.6 | 355.1 | +22.6% |
+| 20,000 open, 20,000 closed | `VALUES` lists (5 SELECTs) | 927.1 | 183.0 | +3.5% |
+| 20,000 open, 80,000 closed | scan (0.28.6) | 1,238.6 | 337.6 | |
+| 20,000 open, 80,000 closed | **join from `status open`** | 1,008.9 | 164.5 | −18.5% |
+| 20,000 open, 80,000 closed | `FILTER EXISTS` on the scan | 1,565.2 | 721.4 | +26.4% |
+| 20,000 open, 80,000 closed | `VALUES` lists (5 SELECTs) | 1,060.3 | 214.0 | −14.4% |
+| operator: 537 open, 12,888 closed | scan (0.28.6) | 97.2 | 66.2 | |
+| operator: 537 open, 12,888 closed | **join from `status open`** | 27.4 | 3.6 | −71.8% |
+| operator: 537 open, 12,888 closed | `FILTER EXISTS` on the scan | 75.0 | 52.3 | −22.8% |
+| operator: 537 open, 12,888 closed | `VALUES` lists (1 SELECT) | 27.3 | 4.3 | −71.9% |
+
+The rule for keeping a form was: it saves at least 5% of the whole call at 20,000 open and
+80,000 closed, and is not more than 5% slower with no closed items. The join saves 18.5% and
+costs 2.8%; `VALUES` saves 14.4% and costs 9.3%; `FILTER EXISTS` is slower at every shape but
+the operator's, because the store still reads every label and then probes each subject's status.
+
+### How it was measured
+
+- **Machine:** Apple M5 Pro (18 cores), 64 GiB of memory, macOS 27.3.1, Rust 1.100.1, release
+  profile, ikigai-core 0.5.19, ikigai-store 0.7.3, oxigraph 0.5.14, spareval 0.2.10. Nothing else
+  ran on the machine while the samples were taken.
+- **One build, not two.** The four forms are one function (`LabelRead` in `src/model.rs`); the
+  shipped form is a constant, and under the non-default `test-hooks` feature a test can choose
+  another (`set_label_read_for_tests`). So the "before" (the scan, as 0.28.6 sends it) and the
+  "after" ran in the same binary, against the same store files, and the warning above about two
+  builds sharing a target directory does not apply.
+- **The test** is `next_label_read` in `tests/next_profile.rs`. It fills each store once under
+  `NEXT_PROFILE_DIR` (the fixture is `Shape::queue`, "The fixture" above, two labels on every
+  item, open or closed) and keeps it. It first makes one untimed call per form and asserts every
+  form gives the same answer. Then each of `NEXT_PROFILE_RUNS` rounds writes to the graph and
+  makes one cold call per form, in the order scan, join, `FILTER EXISTS`, `VALUES`, so the forms
+  take turns.
+
+```sh
+NEXT_PROFILE_DIR=/abs/path/stores NEXT_PROFILE_RUNS=9 \
+  cargo test --release --test next_profile next_label_read -- --ignored --nocapture --test-threads=1
+```
+
+### Not done
+
+- The JSON face and `omit=` on an unfiltered `next` read full records through
+  `load_open_items`, which still scans every label, `about`, `blocks`, `parent`, `related` and
+  `causedBy` in the graph. Narrowing that read is a separate change with its own measurements.
+- 50,000 open items were not timed in this round.
 
 ## Narrowed `next` (ledger #5111)
 
@@ -760,3 +913,175 @@ Each line is a shape (open items × closed per open), filter, face and read that
 - 50,000 x 4, 33%, plain, A
 - 50,000 x 4, 33%, json, B
 - 50,000 x 4, 33%, json, A
+
+## The list of ledgers (ledger #5467)
+
+An operator with about 26,300 items reported that reading the list of ledgers
+(`urn:iki:ledger:ledgers`) cost about 13 times more after moving to 0.28 than in 0.27.6.
+
+### In plain words
+
+- **The cause.** 0.27.8 added `ready` and `condition_stuck` to each row. For `ready` the list
+  runs the whole readiness read behind `next` (`dispatch_ready`, with no filter) for every
+  ledger the caller may read. The list is one cached answer, hung from every one of those
+  ledgers' graphs, so a write to any of them dropped all of it, and the next read computed every
+  ledger again.
+- **Where the time goes.** Timed inside the list with every ledger written before the read
+  (the benchmark's first case below, `measure_inventory`, quiet machine, three runs): readiness
+  is about four fifths of the list, 0.70 s for the 20,000-item ledger and 0.18 s for each
+  5,000-item one. The close conditions cost about 0.15 s, all in the one ledger that has
+  conditions. The totals cost about 0.12 s for all five, and the standing-offers query under
+  0.5 ms per ledger.
+- **The fix.** Each row's `ready` is counted from small reads (`select::ready_iris`): the IRIs
+  of the open items, the items that are claimed, awaiting or deferred, the `blocks` edges, the
+  blockers in other ledgers, the ready conditions and the standing offers, subtracted in Rust.
+  None of them loads an item's fields. A `blocks` cycle among open items, a ready condition
+  with an open party, or an item with more than one `deferred` value takes the whole read as
+  before, so its refusals are word for word. Not one `COUNT` with a `NOT EXISTS` for each
+  reason: tried in review, that took 13.7 s.
+- **Cached for unwritten ledgers.** Every small read is a kernel sub-request that names no
+  instant. The standing-offers query named it (`FILTER(?live > now)`), so it was a new query
+  at every instant and never a cache hit; the list now uses a form that compares a place's end in Rust
+  (`wait::standing_offers_uncut`); `next` keeps its query word for word. A ledger nobody wrote to answers every read of its row from the kernel's cache.
+- **No kept state.** The first round kept each ledger's count with a tape of the reads it came
+  from (`Tape`, `ReadyMemo`). With small reads, an unwritten ledger's row costs about 2.1 ms
+  (5,000 items, every read a cache hit), four of them about 8.5 ms of a 310 ms read: the most
+  a kept count could save. Both are removed.
+- **Unchanged:** the fields and numbers of every face, for every caller, and when an offer
+  that runs out changes `ready`. `tests/ledgers_ready_oracle.rs` makes 400 random writes
+  (claim, release, close, reopen, defer, links inside and across ledgers, wait and offer,
+  hand-back, parent links and ready conditions, comments, time passing, and one `blocks`
+  cycle) in two ledgers, reads the list after each under root and under a worker, and compares
+  every row's count and offer instant with the whole read's: 1,068 rows, 819 from small reads,
+  83 with an offer's instant, no difference.
+
+### Where the time goes now
+
+One read of the list after a claim, timed inside it (release build, quiet, Apple silicon,
+2026-12-30):
+
+| Ledger | Totals and close conditions | `ready` |
+|---|---:|---:|
+| one ledger of 26,000 | 38 ms | 213 ms |
+| `default` of the five (20,000, written to) | 128 ms | 170 ms |
+| each other ledger of the five (5,000, not written to) | 0.01 ms | 2.1 ms |
+
+Of the 213 ms: ready conditions 22 ms, blockers in other ledgers 45 ms, `blocks` edges 19 ms,
+and about 127 ms for the open items' IRIs, the held and deferred items and the offers.
+
+### Running it
+
+```sh
+cargo test --release --test next_benchmark measure_inventory -- --ignored --nocapture --test-threads=1
+```
+
+`measure_inventory`: five ledgers, `default` with 20,000 items (one in 25 with a close
+condition) and four with 5,000 each, read under explicit read grants for all five, in the JSON
+face, three runs each, quiet and with four CPU-bound threads per core:
+
+- **every ledger written:** a triple about nothing is written to all five graphs, then a read.
+- **a claim in the largest ledger:** `claim` of an open item of `default`, then a read.
+- **a comment in the largest ledger:** `comment` on that item, then a read.
+
+`measure_inventory_one_ledger_26000`: one ledger of 26,000 items alone; a claim then a read,
+and a comment then a read, nine of each, medians.
+
+### What it measured
+
+Before is the whole read for every row (main's `dispatch_ready`, with this branch's offers
+query), after is the small reads; same checkout, same machine (Apple silicon, release build),
+one after the other on 2026-12-30.
+
+| Case | Whole read | Small reads |
+|---|---:|---:|
+| one ledger of 26,000: claim, then a read (median of 9) | 573 ms | 260 ms |
+| one ledger of 26,000: comment, then a read (median of 9) | 572 ms | 260 ms |
+| five ledgers, every ledger written (quiet) | 1.01, 1.01 s | 537, 537 ms |
+| five ledgers, claim in the largest (quiet) | 579, 571, 572 ms | 315, 311, 311 ms |
+| five ledgers, comment in the largest (quiet) | 573, 569, 571 ms | 311, 308, 310 ms |
+| five ledgers, every ledger written (loaded) | 4.12, 4.51, 4.66 s | 1.12, 1.69, 1.58 s |
+| five ledgers, claim in the largest (loaded) | 3.08, 2.95, 3.53 s | 1.20, 1.30, 1.36 s |
+| five ledgers, comment in the largest (loaded) | 3.09, 3.33, 3.55 s | 1.43, 1.47, 1.28 s |
+
+- The row of the ledger that changed costs less than half of what it did, and a claim or a
+  comment costs the same: either cuts every read of that ledger. It still costs about four
+  times what 0.27.6's row did (64 ms in the review's measurement), which had no `ready`.
+- The first round's numbers (an x86-64 machine shared with other work) are not comparable with
+  these and are left out; its "one ledger written" case wrote a triple no real write makes.
+
+### `next` is not slower
+
+`next` runs main's code: its queries are unchanged and nothing is hashed. `measure_next`, 20,000 items, quiet, three runs, same machine,
+2026-12-30: main's offers query 478, 473 and 471 ms; this change 473, 471 and 471 ms. At 1,000
+and 5,000 items the runs overlap too (58 to 62 ms, 141 to 148 ms).
+
+## The list's ready count from the items held back (ledger #5503)
+
+Ledger #5467 counted each row's ready items by reading the IRI of every open item and
+subtracting the ones held back. `select::ready_exceptions` counts the open subjects
+(`COUNT(DISTINCT ?item)`) and reads only the exceptions: the open subjects `listed_pattern`
+leaves out (a UNION of three `MINUS`), open and claimed or awaiting, open and `deferred`,
+`blocks` links whose two ends are open, items an open item of another ledger blocks, and the
+ready conditions, which are read only when the graph has a `ledger:readyWhen` (a one-row probe).
+"Open" on each exception is a `FILTER EXISTS`. The ready conditions' query already starts from
+open items, so its subjects need no lookup: a first version looked them up with `VALUES` and the
+case with a condition on 1 item in 10 took 643 ms, slower than before.
+
+Every fallback to the whole read stays: a `blocks` cycle among open items, a ready condition
+with an open party, an open item with two `deferred` values.
+
+**Two statuses.** An open item that also has a closed status (a hand edit) is counted by the
+small reads, and also by the whole read, which prefers `open` among one subject's statuses
+(`model::prefer`, ledger #5112). The gap the item named does not occur on this main, so no
+detection read was added; `tests/ledgers_ready_oracle.rs` pins the agreement.
+
+**Totals.** `items` and `open` are left as they were. `measure_inventory_totals_26000` times
+each query alone through the store at 26,000 items (3 in 4 open), median of 9, cache defeated
+by a write: today's join of every item to its status takes 35 ms. Four counting reads (typed
+Item 3.6 ms; typed Item with no status, a `MINUS`, 8.3 ms; open 2.8 ms; open and not typed Item,
+a `MINUS`, 7.2 ms) take 22 ms together, or about 19 ms when the open count the ready read
+already makes is reused. That saves 13 to 16 ms of a 127 ms row. It is not wired in by this
+change: it needs the totals split out of the query that also reads the close conditions, and a
+totals oracle with a second counter subject, which did not fit in the time.
+
+### What it measured
+
+Apple silicon Mac, release build, 2026-12-30, same checkout one after the other: before is
+main's `src/` (ledger #5467's small reads), after is this change. Medians of 9 for the one-ledger
+cases; the five-ledger rows are three runs each.
+
+```sh
+cargo test --release --test next_benchmark measure_inventory -- --ignored --nocapture --test-threads=1
+cargo test --release --test next_benchmark measure_next -- --exact --ignored --nocapture --test-threads=1
+```
+
+| Case | Before | After |
+|---|---:|---:|
+| one ledger of 26,000 (3 in 4 open): claim, then a read | 262 ms | 127 ms |
+| one ledger of 26,000 (3 in 4 open): comment, then a read | 262 ms | 127 ms |
+| one ledger of 26,000, 1 in 25 open: comment, then a read | 135 ms | 95 ms |
+| one ledger of 26,000, a ready condition on 1 in 10: comment, then a read | 352 ms | 250 ms |
+| five ledgers, every ledger written (quiet) | 556, 550, 553 ms | 330, 324, 329 ms |
+| five ledgers, claim in the largest (quiet) | 319, 315, 315 ms | 199, 198, 204 ms |
+| five ledgers, comment in the largest (quiet) | 315, 314, 313 ms | 193, 192, 202 ms |
+| five ledgers, every ledger written (loaded) | 1.07, 1.35, 1.31 s | 577, 875, 882 ms |
+| five ledgers, claim in the largest (loaded) | 901 ms, 1.02, 0.96 s | 538, 675, 731 ms |
+| five ledgers, comment in the largest (loaded) | 962 ms, 1.19, 1.05 s | 669, 676, 737 ms |
+
+The 1-in-25 case closes items with a status edit after `bulk` (all readiness reads); the
+ready-condition case is `bulk_ready_conditions` over the same 26,000 items. Both are
+`measure_inventory_one_ledger_26000_cases`.
+
+With very few items open it is slower, since the read for subjects with no number, title or
+type looks at every item. One ledger of 20,000 plain items, median of 15: 10 open 38 ms, was
+28; 400 open 38, was 31; 1,000 open 39, was 35; 2,000 open 39, was 42; 5,000 open 45 to 48,
+was 63 to 65. Many small ledgers gain: 40 ledgers of 20 items list in 3.4 ms after one write
+and 56 ms after a write to each, were 5.1 and 86 ms.
+
+`tests/read_cost.rs`: the list of ledgers makes 81 store requests and 70 SELECT rows cold over 8
+items per ledger (was 66 and 105), and 156 and 235 over 32 (was 141 and 405). More requests,
+each smaller.
+
+**`next` does not change**: its code is untouched. `measure_next`, quiet, three runs: 1,000
+items 59, 58, 58 ms before and 61, 57, 57 ms after; 5,000 items 140, 139, 136 ms and 143, 142,
+142 ms; 20,000 items 461, 463, 456 ms and 469, 462, 458 ms.

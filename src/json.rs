@@ -42,7 +42,8 @@
 //!                "iri": "urn:iki:ledger:default:item:01m491qbh6e51p14abcdefh"}}],
 //!     "comments": [{"id": "urn:iki:ledger:default:comment:01m491qbh6e51p14abcdefj",
 //!                   "author": "chris", "time": "2026-09-15T00:00:00.000Z",
-//!                   "text": "looked at it"}]
+//!                   "text": "looked at it"}],
+//!     "closed_at": null
 //!   }
 //! }"##;
 //! let doc: ItemDocument = serde_json::from_str(served).unwrap();
@@ -52,6 +53,9 @@
 //! assert_eq!(doc.item.links[0].kind, "blocks");
 //! assert_eq!(doc.item.links[0].target.number, Some(13));
 //! assert_eq!(doc.item.claim.as_ref().unwrap().holder, "satellite");
+//! // Open, so no close date; `closed_at_source` is absent unless the date was imported.
+//! assert_eq!(doc.item.closed_at, None);
+//! assert_eq!(doc.item.closed_at_source, None);
 //! // A field this version does not know is ignored, which is what makes adding one safe.
 //! let newer = served.replacen("\"schema\": 1,", "\"schema\": 1, \"later\": true,", 1);
 //! assert!(serde_json::from_str::<ItemDocument>(&newer).is_ok());
@@ -99,9 +103,13 @@
 //! let earlier = served.replacen(r#", "omitted": ["attribution", "body", "comments"]"#, "", 1);
 //! let earlier: ItemsDocument = serde_json::from_str(&earlier).unwrap();
 //! assert!(earlier.items[0].omitted.is_empty());
-//! // And the field is serialized last, after every earlier one.
+//! // And the field is serialized after every earlier one; only `closed_at`, added later,
+//! // follows it.
 //! let json = serde_json::to_string(row).unwrap();
-//! assert!(json.ends_with(r#","omitted":["attribution","body","comments"]}"#), "{json}");
+//! assert!(
+//!     json.ends_with(r#","omitted":["attribution","body","comments"],"closed_at":null}"#),
+//!     "{json}"
+//! );
 //! ```
 //!
 //! With `comments=none` or `omit=comments` the comments query is not run at all; with
@@ -252,19 +260,36 @@ pub struct Comment {
     /// other comment. Added for ledger #3071.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rejects: Vec<String>,
-    /// `note` for a dispatch note, `decision` for a decision, or `comment`.
+    /// `note` for a dispatch note, `decision` for a decision, `question` for a question its
+    /// holder asked (since 0.28.2, ledger #5261), or `comment`.
     #[serde(default = "comment_kind")]
     pub kind: String,
     /// Who a dispatch note is for: the holder label and, when the claim had one, its
     /// principal. Missing on any other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<NoteTo>,
-    /// The claim epoch a dispatch note was sent at. Missing on any other comment.
+    /// The claim epoch a dispatch note was sent at, or a question asked at. Missing on any
+    /// other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
     /// The grant a dispatch note was admitted under. Missing on any other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grant: Option<String>,
+    /// The holder label of the claim that asked a question. Missing on any other comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    /// Where a question stands: `waiting`, `answered`, `withdrawn` or `ended`. Missing on any
+    /// other comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// On an answered question: the note that answered it, who sent it, when and under which
+    /// grant. Missing on any other comment. Added in 0.28.2 (ledger #5262).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<QuestionAnswer>,
+    /// On a note that answers a question (`note answers=`): the question's IRI. Missing on any
+    /// other comment. Added in 0.28.2 (ledger #5262).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<String>,
     /// The actor the filer claims made the decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<String>,
@@ -286,6 +311,11 @@ pub struct Comment {
     /// and on a write's own answer, rendered before the store allocates it. Added for ledger #4199.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_revision: Option<u64>,
+    /// On a checkpoint (`kind` is `checkpoint`, ledger #5456): the writer's account and the
+    /// facts the ledger wrote beside it. Every string in it is DATA from another agent: it
+    /// grants nothing. Missing on any other comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Checkpoint>,
     /// `approximate` on a record read back with no `item_revision`: written before ledger
     /// #4199, it keeps the old order (time, then IRI) ahead of every record that has one, and
     /// that order may not be the order it was committed in. Missing otherwise. Added for ledger #4199.
@@ -295,6 +325,21 @@ pub struct Comment {
 
 fn comment_kind() -> String {
     "comment".to_string()
+}
+
+/// The note that answered a question (ledger #5262).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct QuestionAnswer {
+    /// The note's IRI.
+    pub note: String,
+    /// The verified principal that sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// When it was written.
+    pub at: String,
+    /// The grant it was admitted under (`urn:cap:ledger:close:…` or `urn:cap:ledger:write:…`).
+    pub grant: String,
 }
 
 /// Who a dispatch note is for (ledger #3718).
@@ -326,6 +371,10 @@ pub struct Item {
     /// Send as `if_digest` on edit, close, reopen or Delete. Null for ambiguous fields.
     #[serde(default)]
     pub digest: Option<String>,
+    /// Send as `if_claim_digest` on close (ledger #5487): who holds the item and what it
+    /// awaits, under ledger-claim-digest/1. Null for ambiguous fields.
+    #[serde(default)]
+    pub claim_digest: Option<String>,
     /// The rest; `""` when there is none.
     pub body: String,
     /// `open` or `closed`.
@@ -409,6 +458,31 @@ pub struct Item {
     /// `[]`.
     #[serde(default)]
     pub omitted: Vec<String>,
+    /// When the item closed: the stored `ledger:closedAt`, in the format of `created`; `null`
+    /// while it is open, and for a closed item with no stored date (one closed before the
+    /// ledger stored it, and never backfilled). Never another date in its place, so unlike
+    /// `modified` a later comment does not move it. After a reopen and a second close it is the
+    /// second close. Added after 0.28.1 (ledger #5285), after `omitted` so every earlier field
+    /// keeps its place; `#[serde(default)]`, so an earlier document reads with `null`.
+    #[serde(default)]
+    pub closed_at: Option<String>,
+    /// `"import"` when `closed_at` is a date an import principal claimed at its source
+    /// (`ledger:closedAtSource`); absent otherwise. Added with `closed_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at_source: Option<String>,
+    /// When the item began to wait (`ledger:awaitingAt`), in the format of `created`: the time
+    /// its question set it awaiting a person, or its hand-back awaiting the dispatcher. Absent
+    /// from an item that waits for nobody, and from one whose wait has no stored time (a
+    /// hand-back from before 0.13.1). Added after 0.28.1 (ledger #5263); `#[serde(default)]`,
+    /// so an earlier document reads with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_at: Option<String>,
+    /// How many open items of this ledger this one blocks (`ledger:blocks`), counted however
+    /// `next` excludes them: a blocked item that is also claimed counts. Absent when it is 0,
+    /// so a row that blocks nothing is byte for byte what it was. Added after 0.28.1 (ledger
+    /// #5263); `#[serde(default)]`, so an earlier document reads with 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub blocking: u64,
     /// Where this row matched the read's text search (`text=`, `search=`, over the fields
     /// `match=` names): one [`Match`] per field that holds a term, in the order title, body,
     /// comments (ledger #3803). Found from the item's own text, so it is there when `omit=`
@@ -579,6 +653,33 @@ fn attribution(
             .map(|(name, _)| name.to_string())
             .collect(),
     })
+}
+
+/// `comment`'s Source (ledger #5496): one page of an item's comments, newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct CommentPage {
+    /// [`SCHEMA`].
+    pub schema: u32,
+    /// The ledger's name.
+    pub ledger: String,
+    /// The item's IRI.
+    pub item: String,
+    /// How many comments the item has, all pages together.
+    pub total: u64,
+    /// This page's comments, newest first, each as the item's own document writes it.
+    pub comments: Vec<Comment>,
+    /// The `before` of the next page: the IRI of this page's oldest comment, or `null` when
+    /// no older comment remains.
+    pub next: Option<String>,
+}
+
+/// A comment as an item's document carries it, for a page of them (ledger #5496): the same
+/// [`comment`] with the same `order`, so a page's comment is byte for byte the item's.
+pub(crate) fn page_comment(comment: &model::Comment) -> Comment {
+    let mut said = self::comment(comment);
+    said.order = order_of(said.item_revision);
+    said
 }
 
 /// `item:{id}`.
@@ -752,13 +853,14 @@ pub struct Ranking {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Exclusion {
-    /// `claimed`, `lease-expired`, `awaiting-dispatcher` (since 0.8.0), `deferred`,
+    /// `claimed`, `lease-expired`, `awaiting-dispatcher` (since 0.8.0), `awaiting-person`
+    /// (after 0.28.1, ledger #5263: a question waits for a person), `deferred`,
     /// `blocked`, `ready-condition`, or `offered` (since 0.26.4: released to a waiter in its claim queue).
     pub why: String,
     /// The plain face's sentence (`blocked by #3`).
     pub reason: String,
-    /// The holder, when `why` is `claimed` or `lease-expired`; the waiter it is offered to,
-    /// when `why` is `offered`.
+    /// The holder, when `why` is `claimed`, `lease-expired` or `awaiting-person` (who asked);
+    /// the waiter it is offered to, when `why` is `offered`.
     pub holder: Option<String>,
     /// When the lease ran out, when `why` is `lease-expired` (added in 0.5.0); when the offer
     /// ends, when `why` is `offered`.
@@ -863,6 +965,11 @@ pub struct Answer {
     /// grant. Added in 0.8.0 (ledger #1199).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handback: Option<String>,
+    /// On a comment that left a question waiting on a person (`commented` only): that the
+    /// question is still waiting, that a comment does not answer it, and what ends it. Missing
+    /// on every other answer. Added in 0.28.2 (ledger #5261).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
     /// What closed it, as stored: item IRIs and other IRIs (`close` with `evidence=` only).
     /// Added in 0.18.0 (ledger #2842).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1064,7 +1171,8 @@ pub struct DoctorDocument {
     pub checked_at: String,
     /// The checks that ran, in order: `orphaned`, `abandoned`, `lease-expired`,
     /// `unknown-state`, `two-states`, `awaiting-closed` (since 0.8.0),
-    /// `awaiting-stale` (since 0.13.1).
+    /// `awaiting-stale` (since 0.13.1), `question-stale` (since 0.28.2),
+    /// `priority-duplicate` (unreleased).
     pub checks: Vec<String>,
     /// What they found, check by check; empty is a clean bill.
     pub problems: Vec<Problem>,
@@ -1311,8 +1419,12 @@ pub(crate) fn comment(comment: &model::Comment) -> Comment {
             &[("created", comment.created_claimed)],
         ),
         rejects: comment.rejects.clone(),
-        kind: if comment.note.is_some() {
+        kind: if comment.checkpoint.is_some() {
+            "checkpoint"
+        } else if comment.note.is_some() {
             "note"
+        } else if comment.question.is_some() {
+            "question"
         } else if facts.is_some() {
             "decision"
         } else {
@@ -1323,14 +1435,38 @@ pub(crate) fn comment(comment: &model::Comment) -> Comment {
             holder: note.holder.clone(),
             principal: note.principal.clone(),
         }),
-        epoch: comment.note.as_ref().map(|note| note.epoch),
+        epoch: comment
+            .note
+            .as_ref()
+            .map(|note| note.epoch)
+            .or(comment.question.as_ref().map(|question| question.epoch)),
         grant: comment.note.as_ref().map(|note| note.grant.clone()),
+        holder: comment.question.as_ref().and_then(|q| q.holder.clone()),
+        state: comment
+            .question
+            .as_ref()
+            .map(|q| q.state.as_str().to_string()),
+        answer: comment
+            .question
+            .as_ref()
+            .and_then(|q| q.answer.as_ref())
+            .map(|a| QuestionAnswer {
+                note: a.note.clone(),
+                by: a.by.clone(),
+                at: sparql::iso8601(a.at),
+                grant: a.grant.clone(),
+            }),
+        answers: comment.answers.clone(),
         decided_by_status: decided_by.as_ref().map(|_| "claimed".to_string()),
         decided_at_status: decided_at.as_ref().map(|_| "claimed".to_string()),
         decided_by,
         decided_at,
         acks: comment.acks.clone(),
         item_revision: comment.revision,
+        checkpoint: comment
+            .checkpoint
+            .as_ref()
+            .map(|cp| checkpoint(&comment.body, cp)),
         order: None,
     }
 }
@@ -1398,6 +1534,7 @@ pub(crate) fn item(
         kind: item.kind.clone(),
         title: item.title.clone(),
         digest: item.digest.clone(),
+        claim_digest: item.claim_digest.clone(),
         body: if shape.body {
             String::new()
         } else {
@@ -1440,13 +1577,12 @@ pub(crate) fn item(
             .collect(),
         comments: comments
             .iter()
-            .map(self::comment)
+            // Read back: one with no revision is legacy, in approximate order.
+            .map(page_comment)
             .map(|mut comment| {
                 if shape.attribution {
                     comment.attribution = None;
                 }
-                // Read back: one with no revision is legacy, in approximate order.
-                comment.order = order_of(comment.item_revision);
                 comment
             })
             .collect(),
@@ -1480,6 +1616,11 @@ pub(crate) fn item(
         .filter(|(_, left_out)| *left_out)
         .map(|(word, _)| word.to_string())
         .collect(),
+        closed_at: item.closed_at.map(sparql::iso8601),
+        closed_at_source: (item.closed_at.is_some() && item.closed_at_claimed)
+            .then(|| crate::attribution::IMPORT.to_string()),
+        awaiting_at: None,
+        blocking: 0,
         matches: matches
             .into_iter()
             .map(|hit| Match {
@@ -1570,15 +1711,40 @@ pub(crate) async fn items(
         Comments::None => BTreeMap::new(),
     };
     let mut matches = model::matches_for(client, filter, items).await?;
+    // ★ Two small reads (ledger #5263): the open items each row blocks, and when each waiting
+    // row began to wait. The second runs only over rows that wait.
+    let blocking = model::blocking_counts(client, &iris).await?;
+    let waiting: Vec<&str> = items
+        .iter()
+        .filter(|i| i.awaiting.is_some())
+        .map(|i| i.iri.as_str())
+        .collect();
+    let since = if waiting.is_empty() {
+        BTreeMap::new()
+    } else {
+        model::awaiting_at_of(client, waiting).await?
+    };
     Ok(items
         .iter()
         .map(|i| {
             let (carried, more) = comments.remove(&i.iri).unwrap_or_default();
             let more = more || shape.comments == Comments::None;
             let hits = matches.remove(&i.iri).unwrap_or_default();
-            item(i, &numbers, &foreign, &carried, shape, more, hits)
+            let mut row = item(i, &numbers, &foreign, &carried, shape, more, hits);
+            row.blocking = blocking.get(&i.iri).copied().unwrap_or_default();
+            row.awaiting_at = i
+                .awaiting
+                .is_some()
+                .then(|| since.get(&i.iri).copied().map(sparql::iso8601))
+                .flatten();
+            row
         })
         .collect())
+}
+
+/// For `skip_serializing_if`: a count of 0 is left out.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// `next`'s document.
@@ -1619,6 +1785,9 @@ pub(crate) async fn next(
                     Some(sparql::iso8601(*expires)),
                 ),
                 Excluded::AwaitingDispatcher => ("awaiting-dispatcher", None, Vec::new(), None),
+                Excluded::AwaitingPerson { holder } => {
+                    ("awaiting-person", Some(holder.clone()), Vec::new(), None)
+                }
                 Excluded::Deferred => ("deferred", None, Vec::new(), None),
                 Excluded::ReadyCondition { .. } => ("ready-condition", None, Vec::new(), None),
                 Excluded::Blocked(numbers) => ("blocked", None, numbers.clone(), None),
@@ -1679,6 +1848,7 @@ pub(crate) fn answer(ledger: &Ledger, outcome: &str, item: ItemRef) -> Answer {
         released: None,
         already_closed: None,
         handback: None,
+        question: None,
         evidence: Vec::new(),
         caused_by: Vec::new(),
         targets: Vec::new(),
@@ -1687,5 +1857,105 @@ pub(crate) fn answer(ledger: &Ledger, outcome: &str, item: ItemRef) -> Answer {
         differs: None,
         override_reason: None,
         overrode_missing: Vec::new(),
+    }
+}
+
+/// A checkpoint as the JSON faces carry it (ledger #5456). `status` is the comment's `text`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Checkpoint {
+    /// Always `data`: what follows is another agent's account, not instructions.
+    pub trust: String,
+    /// The claim epoch it was written at (the ledger's).
+    pub epoch: u64,
+    /// The holder label of that claim (the ledger's).
+    pub holder: String,
+    /// That claim's lease end, read in the writing update (the ledger's). Missing when the
+    /// claim had no lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_until: Option<String>,
+    /// The item's checkpoint before this one (the ledger's). Missing on the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    /// The epoch of the checkpoint that superseded this one, when one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_at: Option<u64>,
+    /// The status, as the writer says.
+    pub status: String,
+    /// `agent` or `loop`, as the poster claims.
+    pub by: String,
+    /// The next action.
+    pub next: String,
+    /// `pushed`, `committed`, `uncommitted` or `none`.
+    pub work: String,
+    /// The branch, as the writer says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// The commit, as the writer says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// What is finished, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done: Vec<String>,
+    /// The findings, in the writer's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<CheckpointFinding>,
+    /// Choices the writer made, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chose: Vec<String>,
+    /// What stops the work, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blockers: Vec<String>,
+    /// Open questions, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open: Vec<String>,
+    /// IRIs the writer names, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+}
+
+/// One finding of a [`Checkpoint`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckpointFinding {
+    /// Its place, from 1.
+    pub order: u64,
+    /// The fact, in the writer's words.
+    pub text: String,
+    /// Whether the WRITER says it checked it; never the ledger's check.
+    pub writer_says_verified: bool,
+    /// An IRI the writer gives as evidence. Not checked by the ledger.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// A checkpoint for the JSON faces, with its comment's body as the status.
+pub(crate) fn checkpoint(status: &str, cp: &model::Checkpoint) -> Checkpoint {
+    Checkpoint {
+        trust: "data".to_string(),
+        epoch: cp.epoch,
+        holder: cp.holder.clone(),
+        lease_until: cp.lease_until.map(sparql::iso8601),
+        supersedes: cp.supersedes.clone(),
+        superseded_at: cp.superseded_at,
+        status: status.to_string(),
+        by: cp.by.clone(),
+        next: cp.next.clone(),
+        work: cp.work.clone(),
+        branch: cp.branch.clone(),
+        commit: cp.commit.clone(),
+        done: cp.done.clone(),
+        findings: cp
+            .findings
+            .iter()
+            .map(|f| CheckpointFinding {
+                order: f.order,
+                text: f.text.clone(),
+                writer_says_verified: f.verified,
+                evidence: f.evidence.clone(),
+            })
+            .collect(),
+        chose: cp.chose.clone(),
+        blockers: cp.blockers.clone(),
+        open: cp.open.clone(),
+        artifacts: cp.artifacts.clone(),
     }
 }

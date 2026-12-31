@@ -412,7 +412,14 @@ fn checked(
 }
 
 /// Hold one event to its closed shape, and make its rows.
-fn validate(item: &Item, source: &str, told: &Told, who: &str, now: u64) -> Result<Event> {
+fn validate(
+    ledger: &Ledger,
+    item: &Item,
+    source: &str,
+    told: &Told,
+    who: &str,
+    now: u64,
+) -> Result<Event> {
     let key = model::parse_key(source).map_err(|e| match e {
         Error::InvalidArgument { detail, .. } => refused(source, detail),
         other => other,
@@ -435,7 +442,7 @@ fn validate(item: &Item, source: &str, told: &Told, who: &str, now: u64) -> Resu
             ));
         }
     }
-    let event = event_iri(&item.iri, segment, now)?;
+    let event = event_iri(ledger, &item.iri, segment, now)?;
     let mut rows: Vec<(&'static str, String)> = vec![
         (v::ext::TYPE, sparql::iri(class, "class")?),
         (v::ON_ITEM, sparql::iri(&item.iri, "item")?),
@@ -563,7 +570,7 @@ impl Endpoint for ImportEndpoint {
         let item = require_item(&client, reference).await?;
         let events = told
             .iter()
-            .map(|(source, told)| validate(&item, source, told, &who, now))
+            .map(|(source, told)| validate(client.ledger(), &item, source, told, &who, now))
             .collect::<Result<Vec<Event>>>()?;
         let keys: Vec<&str> = events.iter().map(|event| event.key.as_str()).collect();
         // A re-send is answered without a write, as a taken key is: even a no-op update cuts every

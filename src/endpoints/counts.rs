@@ -40,6 +40,8 @@ const FACES: [&str; 2] = [CSV, TURTLE];
 /// only come through the broad door). Then the patterns are the 0.20.0 ones, bound included,
 /// and there is no guard, as `Selector::Whole` does for a delete.
 pub(super) struct StatusEvents {
+    /// The ledger the item is in, whose counter mints the events' ids.
+    ledger: Ledger,
     item: String,
     /// The item's status events that count toward its sequence (every one an import did not
     /// write), as read; `None` when one is a blank node.
@@ -84,6 +86,7 @@ impl StatusEvents {
             }
         }
         Ok(StatusEvents {
+            ledger: client.ledger().clone(),
             item: item.to_string(),
             counted,
             seen,
@@ -93,7 +96,7 @@ impl StatusEvents {
 
     /// Mint the IRI of a status event this write records, and list it.
     pub(super) fn mint(&mut self, now: u64) -> Result<String> {
-        let event = event_iri(&self.item, "status", now)?;
+        let event = event_iri(&self.ledger, &self.item, "status", now)?;
         self.minted.push(event.clone());
         Ok(event)
     }
@@ -522,7 +525,10 @@ async fn backfill_all(
     if rows.is_empty() {
         return Ok(plain("backfilled 0 items (unchanged)\n"));
     }
-    let suffix = format!(":status:backfill:{}", mint_id(now_ms(inv)?)?);
+    let suffix = format!(
+        ":status:backfill:{}",
+        mint_id(client.ledger(), now_ms(inv)?)?
+    );
     let mut seen = BTreeSet::new();
     let mut items = Vec::new();
     let mut values = Vec::new();

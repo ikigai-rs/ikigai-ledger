@@ -116,6 +116,9 @@ comments and history, moved with the item on a delete.
   that claim's holder, and no broadcast to every worker.
 - **It cannot be edited or retracted.** Notes are comments, and comments are append-only. A
   dispatcher who changes their mind sends another note.
+- **It ends only a wait on a person.** A note with `answers=<question>` (ledger #5262) answers
+  the question and, once no other question waits, ends the item's wait on a person; no other
+  note changes the item's state.
 - **It does not clear a hand-back by itself.** A note needs a current claim; on a handed-back
   item the dispatcher's ordinary comment is still the answer, as it is today.
 

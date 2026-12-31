@@ -236,7 +236,7 @@ called `default`. The capability column names the grant for **that** ledger.
 | `…:{ledger}:count` | Source | how many items the same filter admits, and nothing else | `read:{ledger}` |
 | `…:{ledger}:item:{id}` | Source · Sink · Delete · Exists | one item, edit it, delete it | `read` / `write` / `delete` of `{ledger}` |
 | `…:{ledger}:append` | Sink | file a new item | `write:{ledger}` |
-| `…:{ledger}:comment` | Sink | append a comment, optionally under your own key | `comment:{ledger}` or `write:{ledger}` |
+| `…:{ledger}:comment` | Source · Sink | a page of one item's comments, newest first / append a comment, optionally under your own key | `read:{ledger}` / `comment:{ledger}` or `write:{ledger}` |
 | `…:{ledger}:decision` | Sink | record a decision as a typed comment | `comment:{ledger}` or `write:{ledger}` |
 | `…:{ledger}:note` | Sink | a dispatch note to the holder of the item's current claim, at exactly the epoch named | `close:{ledger}` or `write:{ledger}`, with a principal |
 | `…:{ledger}:item:{id}:notes` | Source | the dispatch notes to the caller's current claim, oldest first | `read:{ledger}`, acting as the claim's principal |
@@ -591,11 +591,22 @@ takes `policy=`.
 
 An item is `urn:iki:ledger:{ledger}:item:{id}`, where `{id}` is 10 characters of Crockford
 base32 over the millisecond clock — so ids sort in filing order — plus 13 more that make it
-unique by construction: a process-wide sequence every mint increments, offset by a
-per-process random nonce. The clock half makes a raw IRI listing readable; the sequence
-means two ids minted by one process can never collide, and the nonce keeps two processes
-(two ledgers merged later, a restart under a fixed clock) apart with 64 bits of chance.
-Comments are minted the same way. The nonce comes from the operating system through `std`
+unique by construction: a sequence for each ledger that every mint in that ledger
+increments, offset by a random nonce the process draws for that ledger on its first mint
+there. The clock half makes a raw IRI listing readable; the sequence means two ids minted
+by one ledger of one process can never collide, and the nonce keeps two counters (two
+ledgers of one process or of two processes merged later, a restart under a fixed clock)
+apart with 64 bits of chance. Comments are minted the same way.
+
+**What an id reveals.** The millisecond it was minted, to anyone who reads it. And, to
+anyone who sees two ids of the same ledger, how many ids that ledger minted between them on
+one process (items, comments and events alike). It says nothing of any other ledger: until
+ledger #5399 one counter served every ledger of the process, so on a host two teams share
+the gap between two of your ids counted the other team's writes too. An id reveals no
+content and grants nothing — every read and write is checked against a capability, and a
+caller without the capability gets the same refusal for a guessed, a deleted and a real id.
+
+The nonce comes from the operating system through `std`
 natively and under WASI, and from `getrandom` over the JS `crypto` object in the browser
 (`wasm32-unknown-unknown`), where `std` has no entropy source: before 0.6.1 every browser
 load of the same module drew the same nonce, so two loads filing under one clock reading
@@ -643,6 +654,30 @@ needed. These four actions now refuse arguments outside their declared inputs an
 transport names `content-type`, `received`, `client` and `principal`. Item Delete also
 accepts the empty inline `content` argument the command line sends when no text follows
 the target. Even a single space is refused.
+
+### Close only if nobody has claimed it since you looked
+
+`digest` does not cover claims, so a close guarded by it alone still releases a claim made
+after your read. Read the item's JSON `item.claim_digest` or Turtle `ledger:claimDigest` and
+send it as `if_claim_digest=` on close. The close's update checks it in its first operation,
+beside `if_digest`, so a claim or hand-back that lands between your read and the write, or
+the release of a claim you saw, leaves nothing written. It works alone, with `if_digest` and with `epoch=`. To close
+an item you know is claimed, send the claim digest you saw. A close without it behaves as
+before.
+
+The claim digest covers holder, principal, claim epoch and what the item awaits, never the
+lease's end, so a renewal by the same holder leaves it unchanged. It is framed as `digest`
+is: SHA-256 over `ledger-claim-digest/1`, then for each of holder, principal, epoch and
+awaiting the value's length in characters, `:`, and the value, an absent field being empty.
+The epoch counts only while somebody holds the item: a release keeps the epoch in the store
+while the JSON shows `claim: null`, so an unclaimed item has one claim digest whatever its
+past. A close sent with the digest of an unclaimed item is therefore accepted when somebody
+claimed and released it in between: nobody holds it, so nothing is lost. A new claim after a
+release still moves it, because a held claim carries its epoch.
+From the JSON face those are `claim.holder`, `claim.principal`, `claim.epoch` in decimal, and
+`awaiting` as its IRI (`urn:iki:ledger:awaiting:dispatcher` or `…:person`). The JSON
+Conflict payload adds `expected_claim` and `held_claim`. Older hosts refuse the argument by
+name, so look for `if_claim_digest` in the close action's Meta before sending it.
 
 ## Keys: file once, under your own name
 
@@ -906,6 +941,88 @@ commented on #12 (urn:iki:ledger:default:comment:01m4…) cleared-awaiting
   awaiting its dispatcher can still be claimed (the dispatcher may, to review it); `next` simply
   does not offer it.
 
+### Asking a person: a question that keeps the claim
+
+Since 0.28.2 (ledger #5261, step 1 of [`docs/design/question.md`](docs/design/question.md)) the
+holder of a claim can ask a person a question and keep its claim:
+
+```text
+sink urn:iki:ledger:acme:comment item=12 epoch=1 asks=true content="Keep the old column for one release?"
+asked a question on acme#12 (urn:iki:ledger:acme:comment:01m4…) awaiting-person
+```
+
+- **One update.** The comment is marked `ledger:question` with `ledger:questionEpoch` and
+  `ledger:questionHolder`, read from the claim, and the item gets `ledger:awaiting
+  <urn:iki:ledger:awaiting:person>`. The claim, its epoch and its lease are left as they are.
+- **Only the holder, at the current epoch, on a working claim.** A caller that does not act as
+  the claim's principal is refused (`Denied`); an old epoch, a closed item and a handed-back item
+  are refused (`Conflict`), and nothing is written.
+- **At most 2 questions per claim epoch**, counted inside the update, so two racing asks cannot
+  both pass. `SpaceConfig::questions_per_epoch` changes the number; 0 turns asking off.
+- **On every face**: `awaiting: person` in the item's text (`awaiting-person` at the end of its
+  line), `"awaiting": "person"` in JSON; the question's stamp is followed by `question from
+  worker-1 at epoch 1, waiting for an answer` (or `withdrawn, no longer waiting for an answer`),
+  and in JSON it has `"kind": "question"`, `"epoch"`, `"holder"` and `"state"` (`waiting`,
+  `answered`, `withdrawn` or `ended`). `ended` is a wait that stopped with no answer and nothing
+  on the ledger to say why, which is what a host at 0.28.1 or older leaves when a dispatcher's
+  comment clears it (ledger #5263).
+- **What ends it.** An answer (below), a hand-back, a release, a takeover, a close and a reopen.
+  A comment, even a dispatcher's, leaves it waiting, and its answer says so (`; the question is
+  still waiting …` in text, `"question"` in JSON); it still clears a hand-back.
+- **Listed, never called stalled** (since 0.28.2, ledger #5263). `items awaiting=person` lists the
+  items whose holder asked, and `items awaiting=dispatcher` the ones handed back; any other value
+  is refused. `next` leaves a question's item out as `waiting on a person to answer a question
+  from worker-1` (`why: "awaiting-person"`, with `holder`). While the question waits, the item is
+  in neither `stalled` nor the doctor's `lease-expired`, whatever its lease says; the doctor's
+  `question-stale` reports a question that has waited longer than `question-age`.
+- **One claim period to resume after the answer** (since 0.28.3, ledger #5301). Once the answer
+  to the last waiting question clears the wait, the holder has the claim's own lease length
+  (`ledger:lease`), counted from that answer's time, to resume. Until then the item is not
+  stalled: `next` leaves it out as `claimed` with its holder, and it is in neither `stalled`
+  nor the doctor's `lease-expired`, and `lapse` records nothing for it. After that it is stalled
+  as any claim is. The claim runs out at the later of that and `ledger:leaseExpires`, so a
+  lease that ends later is not shortened. Only an answer to a question asked at the claim's
+  current epoch counts, the latest of them if several: an ordinary comment does not extend it,
+  a takeover's new claim gets no grace from the old answer, and a withdrawn question, or one
+  whose wait ended with no answer, gives none. A claim with no lease never runs out, as before.
+  Nothing is stored: no lease is written or extended, the item's JSON still shows the lease's
+  own end, and renewing, taking over, releasing and claiming accept and refuse what they did. A
+  cached `next`, `stalled` or doctor answer expires when the grace ends.
+
+### Answering a question
+
+Since 0.28.2 (ledger #5262, step 2 of the design) a person answers with a dispatch note that
+names the question:
+
+```text
+sink urn:iki:ledger:acme:note item=12 epoch=1 answers=urn:iki:ledger:acme:comment:01m4… content="Keep it for one release."
+note to worker-1 at epoch 1, sent under the dispatcher grant on acme#12 (urn:iki:ledger:acme:comment:01m5…), answering the question urn:iki:ledger:acme:comment:01m4…
+```
+
+- **Who.** Anyone with `close:{ledger}` or `write:{ledger}` and a principal, as for any note.
+- **One update.** The note is written to the holder at its epoch with `ledger:answers
+  <question>`, its `answered` entry is added to the transition feed, and, once no other question
+  on the item waits, `ledger:awaiting` is cleared. Two questions share the one wait: answering
+  one leaves the item awaiting a person, and the answer to the last one still waiting clears it.
+  A withdrawn question counts as settled. The holder reads every answer in `item:{id}:notes`.
+- **The first answer wins.** The update holds only while the question waits and no note answers
+  it, so of two answers racing to one question exactly one is written. A second answer is a
+  `Conflict` naming who answered and when, and saying to send a note without `answers=` to add
+  to it. A withdrawn or ended question is a `Conflict`; a comment that is not a question, or another
+  item's question, is refused (`InvalidArgument`). Nothing is written when refused.
+- **On every face.** The question's line becomes `question from worker-1 at epoch 1, answered by
+  <principal> at <time> under the dispatcher grant` (or `the write grant`); the note has the line
+  `answers question: <iri>` under its stamp. In JSON the question has `"state": "answered"` and
+  `"answer": {"note", "by", "at", "grant"}`, and the note has `"answers"`; in Turtle the note
+  carries `ledger:answers`.
+- **The feed.** A question writes an `asked` entry and an answer an `answered` entry, each in
+  the same update as its change. A question asked on a host at step 1 has no `asked` entry; it
+  can still be answered, which writes only its `answered` entry. Nothing is back-filled.
+- ⚠ **Upgrade every host that serves the ledger first.** A host at 0.28.1 or older shows the raw
+  IRI, reports the item in `next` as handed back, clears the question on any dispatcher comment,
+  and leaves `awaiting person` behind on a release or takeover (this version clears that leftover
+  on the next first claim or comment).
+
 ## Dispatch notes: the dispatcher speaking to the holder, on the record
 
 A worker treats every comment as data, because anyone holding the comment grant can comment. A
@@ -930,7 +1047,8 @@ note to worker-1 at epoch 2, sent under the dispatcher grant on acme#12 (urn:iki
   to an epoch that is not current is refused and nothing is written:
   `Conflict: acme#12 is held by worker-2 at epoch 3, not epoch 2, so the note was not sent`.
 - **Recorded facts.** `ledger:noteEpoch` and `ledger:noteGrant` (the grant IRI that admitted
-  it) beside the committer, the verified principal. In JSON a comment has `"kind": "note"` or
+  it) beside the committer, the verified principal. In JSON a comment has `"kind": "note"`,
+  `"kind": "decision"`, `"kind": "question"` (since 0.28.2, see "Asking a person") or
   `"kind": "comment"`, and a note also has `"to": {"holder", "principal"}`, `"epoch"` and
   `"grant"`; in text a note's stamp is followed by `note to worker-1 at epoch 2, sent under the
   dispatcher grant`.
@@ -950,8 +1068,35 @@ note to worker-1 at epoch 2, sent under the dispatcher grant on acme#12 (urn:iki
 - ⚠ **What a note never does**, each pinned in `tests/dispatch_note_gap.rs`: widen a grant (it
   carries no capability, and no argument on `note` changes a claim, a lease, a label, a state
   or a grant), act on the item (it never claims, releases, renews, closes, reopens or hands
-  back, and it does not clear a hand-back), reach a later epoch (even the same worker's next
+  back, and it does not clear a hand-back; the one exception is that a note with
+  `answers=<question>` ends the item's wait on a person once no other question waits), reach a later epoch (even the same worker's next
   claim), or be edited (comments are append-only). `note` is a reserved ledger name.
+
+## Checkpoints: where the work stands, written by the holder
+
+A checkpoint (ledger #5456, [the design](docs/design/checkpoints.md)) is a short, bounded record
+the agent holding an item leaves, so the next agent continues from facts instead of prose:
+
+```text
+iki sink urn:iki:ledger:acme:checkpoint item=1 epoch=3 \
+  content='{"by":"agent","status":"3 of 5 tests pass","next":"Fix the total line","work":"none"}'
+iki source urn:iki:ledger:acme:item:1:checkpoint
+```
+
+- Only the claim's holder writes one, at its current epoch and as the claim's principal; a
+  stale epoch is a Conflict and writes nothing. At most 10 a claim at one epoch.
+- `content` is one JSON object of at most 8 KiB with a closed shape: `by`, `status`, `next`
+  and `work` are required; `branch`, `commit`, `done`, `findings`, `chose`, `blockers`, `open`
+  and `artifacts` are optional. A value that looks like a well-known secret is refused.
+- The arguments are `item`, `epoch`, `content`, `key` and `as`; any other is refused. A `key`
+  already in use answers the existing checkpoint only when it is the same checkpoint on the
+  same item, and is a Conflict otherwise.
+- The ledger writes beside it the holder, the epoch, the lease end, and the checkpoint it
+  supersedes. A checkpoint never hands back, rejects or asks, and never changes `awaiting`.
+- Its text is another agent's data: it is escaped on the plain faces and grants nothing.
+- A checkpoint is a `ledger:Comment`, but a comment write shape (`WriteKind::Comment`) does
+  not apply to it: it is checked against `ledger:CheckpointShape` instead.
+- `checkpoint` is a reserved ledger name.
 
 ## Agent sessions: a summary on the hand-back
 
@@ -1204,12 +1349,27 @@ object is the same wherever it appears:
   "children":[{"number":14,"display":"#14","iri":"urn:iki:ledger:default:item:01m7…"}],
   "comments":[{"id":"urn:iki:ledger:default:comment:01m6…","author":"chris",
                "time":"2026-09-15T00:00:00.000Z","text":"looked at it"}],
-  "defects":[],"state":"filed","awaiting":null}}
+  "defects":[],"state":"filed","awaiting":null,"raised":null,"omitted":[],"closed_at":null}}
 ```
+
+`closed_at` is when the item closed: the stored `ledger:closedAt`, in the format of `created`.
+It is `null` while the item is open, and for a closed item the ledger holds no date for (one
+closed before it stored one, and never backfilled); no other date ever stands in for it, so
+unlike `modified` a later comment does not move it. A reopen removes the date, so a reopened
+item shows `null`, and an item closed, reopened and closed again shows the second close.
+`closed_at_source` is `"import"` when an import principal dated the close at its source
+(`close closed-at=`), and absent otherwise. Both are on `item:{id}` and on every row of `items`
+and `next` (since 0.28.2, ledger #5285). The plain face of a closed item shows the same date in
+a `closed:` line after `updated:`, marked `(claimed)` when it was imported.
 
 `state` is the item's lifecycle state: `filed` when it holds none, and `null` only when an
 out-of-band write left it holding several (see "Lifecycle state"). `awaiting` is `dispatcher`
-while the item is handed back (see "Handing back"), and a claim also carries `kind`, `expires`,
+while the item is handed back (see "Handing back"), `person` while its holder's question waits
+(since 0.28.2, see "Asking a person"), and `null` otherwise. `awaiting_at` is when that wait began
+(the stored `ledger:awaitingAt`), and is absent when the item waits for nobody or no time was
+stored. `blocking` is how many open items of this ledger the item blocks, a claimed one included,
+and is absent when there are none. Both are on `item:{id}` and on every row of `items` and `next`
+(since 0.28.2, ledger #5263). A claim also carries `kind`, `expires`,
 `lease` and, since 0.8.0, `principal`: the principal it was taken as, or `null`.
 
 `defects` is empty for every item written through a ledger Sink. When an out-of-band write
@@ -1224,7 +1384,7 @@ first".
 | `item:{id}` | `{schema, ledger, item}`, plus `conditions` if declared. An unmet ready condition has `waiting_on` in words. |
 | `items` | `{schema, ledger, count, total, offset, items: [item…], unreadable: [{iri, defects}]}` — `count` is the PAGE (`items`' length), `total` how many items the filter admits, `offset` how many the page skipped; `count < total` says the page is not the set. `unreadable` is the plain face's ⚠ footer, as data: the items NOT in `items`. An item listed with a stand-in timestamp carries its own `defects` instead |
 | `count` | `{schema, ledger, total}` — `items`' `total` for the same filter, without the page and without the corpus check behind `unreadable` |
-| `next` | `{schema, ledger, policy, weighs, generated_at, ready, ranking: [{rank, score, because, item}], excluded: [{why, reason, holder, expires, blocked_by, item}]}` — `why` is `claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, `offered` or `ready-condition`. For `ready-condition`, `missing` carries the first row as `{requirement, label, party, why, kind}`. |
+| `next` | `{schema, ledger, policy, weighs, generated_at, ready, ranking: [{rank, score, because, item}], excluded: [{why, reason, holder, expires, blocked_by, item}]}` — `why` is `claimed`, `lease-expired`, `awaiting-dispatcher`, `awaiting-person`, `deferred`, `blocked`, `offered` or `ready-condition`. For `ready-condition`, `missing` carries the first row as `{requirement, label, party, why, kind}`. |
 | `doctor` | `{schema, ledger, lifecycle, checked_at, checks, problems: [{check, item: {number, display, iri}, detail, remedy, holder, states, expires}]}` |
 | `append`, `comment`, `close`, `link` | `{schema, ledger, outcome, item: {number, display, iri}, …}` — `outcome` is `filed`, `existing`, `commented`, `closed`, `linked` or `unlinked`, and only that outcome's own fields follow: `status` and `key` (append), `comment` (comment, and close with a note), `handback` (`set` or `cleared`, a comment that changed a hand-back), `reason` (close), `type` and `target` (link) |
 
@@ -1424,7 +1584,7 @@ source urn:iki:ledger:next limit=10 omit=body comments=none as=application/json
 The documents stay schema 1: an omitted `body` is `""`, omitted `comments` are `[]` (or the
 one latest comment), and an omitted `attribution` is absent (`null`), on the item and on any
 comment shown. Every item now ends with `omitted`, the sorted list of what that row left out,
-`[]` when nothing was (every row of `item:{id}`, and every row read without these inputs).
+`[]` when nothing was (every row read without these inputs).
 Under `comments=last` it names `comments` only when the item had more than the one shown.
 
 The work left out is not done. `comments=none` (or `omit=comments`) runs no comments query at
@@ -1437,6 +1597,77 @@ These inputs shape the JSON face only. The plain face's rows are item lines with
 comment in them, and the Turtle face is the items' triples, where a missing body would read as
 an item without one; so a shape that leaves anything out is refused on either face
 (InvalidArgument naming `as=application/json`), and the defaults are served unchanged.
+
+## Reading one item's comments a page at a time
+
+An item's comments could only be read all together, and an imported item can carry megabytes of
+them: a client that bounds its reads (the T3 adapter stops at 2 MiB) could not open one at all
+(ledger #5496). Two reads now bound it, since 0.28.6:
+
+- `item:{id}` takes `comments=` with the meaning, default and refusals it has on `items`:
+  `all` (the default; without the argument the answer is byte for byte what it was), `last`
+  (only the most recent, and the item's `omitted` says `comments` when it had more) or `none`
+  (the comments are not read). JSON face only; the plain and Turtle faces refuse `last` and
+  `none`. It takes no `omit=`.
+- `comment` answers Source: a page of one item's comments, newest first, under the grant that
+  reads the item (`read:{ledger}` and the ledger graph's read grant).
+
+```text
+source urn:iki:ledger:comment item=12 as=application/json
+source urn:iki:ledger:comment item=12 before=urn:iki:ledger:default:comment:01m… as=application/json
+```
+
+| argument | meaning |
+| --- | --- |
+| `item` | the item, in every spelling the comment Sink takes (required) |
+| `limit` | at most this many comments, 1 to 250 (default 50) |
+| `before` | a comment's IRI, the `next` of the page before: only comments older than it |
+| `max-bytes` | at most this many bytes of comments, 1 to 16777216 (default 1048576), each counted as the face writes it; the page ends before the comment that would pass it, and always holds at least one |
+
+The JSON face (`schema` 1) is `ledger`, `item` (its IRI), `total` (every comment on the item),
+`comments` (each exactly as the item's own JSON writes it) and `next` (the `before` of the next
+page, or `null` at the end). The plain face starts with the count and the order in words
+(`#12: 50 of 812 comments, newest first:`), lists each comment as the item's detail does, and
+ends `older comments remain: read the next page with before=<iri>` or `no older comments`. The
+Turtle face is the page's comments.
+
+- **One order.** A page lists the comments in exactly the reverse of the order the item's own
+  document lists them (see "Commit order"), ties included, and `before` is a position in that
+  order. A comment written while somebody pages is newer than every page already read, so no
+  older comment repeats or is skipped.
+- **The page is chosen before any text is read.** One query reads the item's comments' keys
+  (revision, time, IRI) in the item's own order, and no text; the page is cut from that list,
+  and a second read takes the lengths of the chosen comments' text, without the text. Only
+  then are the comments' fields read, their checkpoints included, newest first and a little
+  at a time, as many as can fill the page: a comment the lengths already put past `max-bytes`
+  is never loaded. Leaving out megabytes of other comments, or hundreds of checkpoints, costs
+  their keys, not their text, and twenty comments of 900 KB page as well as twenty short ones.
+  `total` is the length of the same list, so it and the pages agree.
+- **The ceiling.** Every page reads the keys of all the item's comments, and the store bounds
+  each answer (16 MiB by default; a grant can lift it). A key costs about 308 bytes, so an
+  item pages up to about 54,000 comments (measured: a 256 KiB bound refused the keys at 850
+  comments; `measure_the_ceiling` in `tests/comment_page.rs`). Past it a page is refused as
+  InvalidArgument `item`, saying the item has too many comments to page here. A single
+  comment larger than the store's bound (a host may set one below a comment's 1 MiB) is
+  refused naming that comment, as too large to read here.
+- **Data written around the Sink.** A comment with two bodies, two times or two revisions (only
+  a write that did not go through this ledger's Sink makes one) is one comment, at the place its
+  first row gives it, on the page and in the item's own document alike. A comment whose time
+  cannot be read is left out of both, and not counted.
+- **What `max-bytes` bounds.** On the JSON face each comment counts the bytes the JSON writes
+  for it, every field included (its author, its checkpoint, the escapes of its text), and a
+  comma: the answer is at most `max-bytes` plus a small fixed envelope (`schema`, `ledger`,
+  `item`, `total`, `next`), except when a single comment is larger than `max-bytes`, which comes
+  whole, alone on its page. On the plain face a comment counts its own lines as that face
+  writes them, and on the Turtle face it counts its JSON: there `max-bytes` is a guide to the
+  page's size, not a limit on the answer.
+- `before` naming a comment of another item, or none, is refused (InvalidArgument `before`), as
+  are an empty `before=`, a `limit` outside 1 to 250 and a `max-bytes` that is not a whole
+  number from 1 to 16777216 (16 MiB, the store's own default bound on one answer). Every refusal says, in its own sentence, that nothing was read. An item
+  deleted while its page is read is not found, never an empty page or one that stops early.
+- `decision` and `note`, which share `comment`'s code, answer no Source.
+- A page is cached on its ledger's graph, like the listings, and recomputed after any write to
+  that ledger, a new comment included.
 
 ## Searching bodies and comments, several words at once
 
@@ -1581,13 +1812,14 @@ The graveyard is **per ledger**, not shared. One graveyard would be a graph that
 ledger's deletes write into — one graph, one write scope, and therefore a path across the
 boundary the rest of this is built to keep closed.
 
-### ★ A delete is two writes, and the window between them has a name
+### ★ A delete is several writes, and the window between them has a name
 
 Moving quads from the live graph to the graveyard **cannot be one update**, because a
 scoped write can neither read nor write across graphs — that is what makes it a boundary
-rather than a filter. So a delete is: read the live quads, write them into the graveyard,
-then remove **exactly those quads** from the live graph and write the tombstone (those last
-two are one update, so *that* pair is atomic). A purge clears the graveyard first, then the
+rather than a filter. So a delete is: read the live quads, write them into the graveyard
+(in batches, each under the store's 1 MiB bound on a SPARQL text, since ledger #5513), then
+remove **exactly those quads** from the live graph and write the tombstone (those last two
+are one update, so *that* pair is atomic). A purge clears the graveyard first, then the
 live graph.
 
 ⚠ **"Exactly those quads" is the fix for a real loss.** Until 0.2.1 the removal re-ran the
@@ -1602,6 +1834,23 @@ graph beside the tombstone instead, an orphan that no later purge could reach. A
 still removes by selector — it is asked to leave nothing of the item — so a write racing a
 purge goes with it, except a new comment, event or session summary, which makes the purge
 read again (below).
+
+★ **The commit spells no quad** (ledger #5513). Through 0.28.6 it named every quad it removed
+twice, once to remove it and once to prove nothing else matched, so an item whose text and
+comments passed about 1 MiB could not be deleted at all (five comments of 900 KB were refused at
+4,505,868 bytes). Now the store computes, inside the commit, the count of what the item's selector
+matches and a SHA-256 over each matched quad's hash, sorted, and the commit removes what the
+selector matches only while both equal those of the quads read and archived. The hash of a quad
+covers its subject, predicate, object, the object's kind, datatype and language tag. SPARQL does
+not promise the order `GROUP_CONCAT` sees, so if a store ever summed them in another order the
+digests would differ and the delete would refuse with the item whole, never remove too much. The
+same handshake with a purge (ledger #2779) holds over batches: the delete looks for a purge's mark
+after its last batch, and takes its whole archive back, batch by batch, if it finds one. Session
+summaries move the same way: every batch is in the graveyard before any is removed from the
+session graph, so a stop leaves them in one graph or both, never in neither. Every batch that holds
+a quad of a comment, an event or a summary also holds the edge that names its item, and a removal in
+batches takes those edges last: a purge finds a dependent by that edge alone, so whatever a stop
+leaves behind, the next purge destroys.
 
 ### What a close and a reopen cost: the item, not the ledger's closed history
 
@@ -1661,17 +1910,20 @@ every commit holds only while the item has no dependent it did not list, a check
 update. A recoverable delete then reads and commits again, as for any racing write, and so does a
 purge. Only a dependent that is a blank node (which has no name to list, and which this crate never
 writes) makes a purge fall back to the 0.17.0 form, which copies the whole graph and works only in a
-graph inside the bound; a recoverable delete refuses one, as it always has. Nothing is batched: each
-removal is still one update, so it is atomic, and the ~340-event limit below did not move (a listed
-dependent costs about 70 bytes of update text where a branch cost about 150, against about 3 KB an
-event of inlined quads, so it moves by a few percent at most).
+graph inside the bound; a recoverable delete refuses one, as it always has. Each removal is still
+one update, so it is atomic. Since ledger #5513 a recoverable delete's archive is written in batches
+under the store's 1 MiB bound, and its commit spells no quad: it lists the dependents twice (to
+check them and to remove them), each under a `PREFIX` for its namespace (about 35 bytes), and checks
+that they are exactly the ones read by a count and a digest of their IRIs rather than a third list.
+So an item deletes with 10,000 dependents, whatever their text (tested in
+`tests/delete_past_limit.rs`); 14,000 were refused.
 
 ⚠ **The graveyard is touched first and the live graph last, deliberately: the live graph is
 the commit point.** Every read here looks at the live graph and none looks at the graveyard,
-so a process that dies between the two writes leaves the item **entirely present and
-undeleted**, with a copy already archived that no reader can see. A reader never observes a
+so a process that dies before the commit, between two archive batches included, leaves the item **entirely present and
+undeleted**, with all or part of a copy already archived that no reader can see. A reader never observes a
 half-deleted item — it sees the item, whole, until the moment it does not. And the state is
-*re-runnable*, not merely recoverable: the archive step is `INSERT DATA` of quads the graph
+*re-runnable*, not merely recoverable: each archive batch is `INSERT DATA` of quads the graph
 may already hold, and a store is a set, so issuing the same delete again converges. The
 other order would have put the window on the side where a crash destroys data.
 
@@ -1743,7 +1995,8 @@ Two things that were designed in rather than discovered later:
 
 The optional `excluded=all|count|none` controls exclusions on both `next` resources.
 `all` is the default and retains the existing answer. `count` groups exclusions by
-`claimed`, `lease-expired`, `awaiting-dispatcher`, `deferred`, `blocked`, `ready-condition`, or `offered`;
+`claimed`, `lease-expired`, `awaiting-dispatcher`, `awaiting-person`, `deferred`, `blocked`,
+`ready-condition`, or `offered`;
 only reasons with a nonzero count appear. Plain text gives a labeled count per reason.
 JSON replaces `excluded` with an `excluded_counts` object. In Turtle, each
 `ledger:exclusionCount` links the selection to a `ledger:ExclusionCount` node named
@@ -2665,11 +2918,13 @@ is refused with a sentence naming its bound:
   for an item with any number of comments and events (500 are tested); 0.18.0's first form fell
   back to copying the whole graph past 250 and was refused there (see "What a delete and a purge
   cost").
-- **An item with more than about 340 events cannot be deleted.** Its delete inlines its quads into
-  one update, about 3 KB an event, and the store takes 1 MiB: 300 events deleted, 350 were refused.
-  The item stays whole and live, and that refused delete leaves a copy in the graveyard. Comments
-  cost a delete the same way. A purge inlines nothing, and took an item of 5,000 events in a graph
-  inside the copy bound.
+- **An item's delete is bounded by reading it, at 16 MiB, and no longer at 1 MiB** (ledger #5513). Through 0.28.6 a
+  delete inlined every quad it moved into one update, about 3 KB an event, and the store takes
+  1 MiB: an item with more than about 340 events, or about 1 MiB of comments, could not be deleted.
+  Now the archive is written in batches and the commit carries a digest instead of the quads, so
+  what bounds a delete is the list of the item's dependents in its commit (10,000 fit, 14,000 were
+  refused), and the store's 16 MiB bound on an answer to any caller but root: an item with 20
+  comments of 900 KB is refused, by a delete and by a purge, and stays whole. A purge inlines no text, and took an item of 5,000 events in a graph inside the copy bound.
 - **An item with somewhere between 5,000 and 7,500 events cannot show its history.** The answer
   passes the store's 16 MiB bound for an ordinary caller. A query with `LIMIT` still reads them. At
   30,000 events on one item, a delete and a purge refuse on the same bound.
@@ -2810,20 +3065,23 @@ doctor: default (lifecycle kata-flight): 2 problem(s)
                  remedy: take it over (`sink urn:iki:ledger:claim item=7 takeover=true from=kata-ship/9fff`), …
 ```
 
-Seven checks, each a **stored SPARQL query** (`src/doctor/*.rq`) over the ledger's graph, with the
+Eight checks, each a **stored SPARQL query** (`src/doctor/*.rq`) over the ledger's graph, with the
 ledger's lifecycle filled in as terms:
 
 | check | what it finds |
 | --- | --- |
 | `orphaned` | a machine's or an agent's claim (or one with no recorded kind) on an item whose state is not in flight; the detail names the kind |
 | `abandoned` | an item in an in-flight state that nobody holds and that is not awaiting its dispatcher (a hand-back is waiting, not abandoned) |
-| `lease-expired` | a claim whose lease ran out, judged on the kernel's clock |
+| `lease-expired` | a claim whose lease ran out, judged on the kernel's clock; not while its holder's question waits for a person (since 0.28.2) |
 | `unknown-state` | a `ledger:state` the ledger's lifecycle does not declare (a hand edit, an import, a ledger whose lifecycle changed) |
 | `two-states` | an item holding more than one state, which only a raw store write can produce |
+| `priority-duplicate` | an item holding more than one priority, which only a raw store write can produce; it ranks by the most urgent, and setting the priority again keeps one |
 | `awaiting-closed` | a closed item still marked `ledger:awaiting` (since 0.8.0): a close clears a hand-back, so only a raw store write leaves one |
 | `awaiting-stale` | an open hand-back waiting strictly longer than `awaiting-age` (default `24h`, since 0.13.1); names its wait and asks the dispatcher to check the evidence, then close or reject |
+| `question-stale` | a question waiting for an answer strictly longer than `question-age` (default `24h`, since 0.28.2), by the question's own age; names the note that answers it |
 
-`source urn:iki:ledger:doctor awaiting-age=3d` changes the wait threshold. It accepts
+`source urn:iki:ledger:doctor awaiting-age=3d` changes the hand-back threshold, and
+`question-age=` the one for questions. Each accepts
 positive durations (`30m`, `24h`, `3d`, `PT24H`) up to 366 days, like `lease=`. The age
 comes from `ledger:awaitingAt`, written with the hand-back; ordinary worker comments,
 claim releases and other item edits do not reset it. A new hand-back does. A keyed replay

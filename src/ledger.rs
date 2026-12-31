@@ -57,10 +57,12 @@ pub const DEFAULT: &str = "default";
 /// has to mean *the default ledger's listing* rather than *a ledger called `items`*, and
 /// only one of those can be true. Reserving is the cheaper half: a ledger can be called
 /// almost anything, and the refusal says which word it must not use.
-pub const RESERVED: [&str; 32] = [
+pub const RESERVED: [&str; 33] = [
     "acknowledgment",
     "append",
     "backfill-closed-at",
+    // The checkpoint Sink, `urn:iki:ledger:{ledger}:checkpoint` (ledger #5456).
+    "checkpoint",
     "claim",
     "close",
     "comment",

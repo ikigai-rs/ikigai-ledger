@@ -98,7 +98,8 @@ pub fn datetime(millis: u64) -> String {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` — the same lexical form `ikigai-log` writes, so a ledger
-/// stamp and a log stamp sort and compare as strings without conversion.
+/// stamp and a log stamp as written sort as strings. A store may return a different lexical
+/// form, so compare stamps read back as dateTime instants.
 pub fn iso8601(millis: u64) -> String {
     let days = (millis / 86_400_000) as i64;
     let rem = millis % 86_400_000;

@@ -360,8 +360,8 @@ fn a_stuck_condition_counts_on_the_inventoried_graphs_thread_only() {
             &[("as", "application/json")],
         )
     };
-    // One totals and stuck-condition query plus the seven unfiltered readiness reads.
-    const COLD_READS: usize = 8;
+    // One totals and stuck-condition query plus the eight unfiltered readiness reads.
+    const COLD_READS: usize = 9;
     let (undeclared, hit, store) = inventory();
     assert!(!hit);
     assert_eq!(store, COLD_READS);
@@ -426,4 +426,63 @@ fn a_stuck_condition_counts_on_the_inventoried_graphs_thread_only() {
     delete(&kernel, condition, &[]);
     assert_eq!(inventory(), (after.clone(), false, COLD_READS));
     assert_eq!(inventory(), (after, true, 0));
+}
+
+/// The reads that say when they were checked, so each recomputation shows in the answer.
+fn dated_reads(ledger: &str) -> Vec<(String, Vec<(&'static str, &'static str)>)> {
+    let json = vec![("as", "application/json")];
+    vec![
+        (format!("urn:iki:ledger:{ledger}:doctor"), vec![]),
+        (format!("urn:iki:ledger:{ledger}:doctor"), json.clone()),
+        (format!("urn:iki:ledger:{ledger}:stalled"), json.clone()),
+        (format!("urn:iki:ledger:{ledger}:wait:item:1"), json),
+    ]
+}
+
+/// ★ Ledger #1552. The doctor, the stalled list and an item's waiting line say when they were
+/// checked. On 0.28.4 a write to any ledger recomputed them, so whoever could read one ledger's
+/// doctor saw its time move when another ledger was written.
+#[test]
+fn a_write_to_another_ledger_does_not_move_the_time_an_answer_was_checked() {
+    let kernel = two_ledgers();
+    let before: Vec<_> = dated_reads("alpha")
+        .iter()
+        .map(|(iri, args)| read(&kernel, iri, args).0)
+        .collect();
+    for (verb, args) in [
+        ("append", vec![("content", "Another item")]),
+        ("comment", vec![("item", "1"), ("content", "elsewhere")]),
+        ("label", vec![("item", "1"), ("content", "elsewhere")]),
+        (
+            "claim",
+            vec![("item", "1"), ("content", "worker-1"), ("lease", "10m")],
+        ),
+    ] {
+        sink(&kernel, &format!("urn:iki:ledger:beta:{verb}"), &args);
+        for ((iri, args), bytes) in dated_reads("alpha").iter().zip(&before) {
+            let (after, _, store) = read(&kernel, iri, args);
+            assert_eq!(
+                String::from_utf8_lossy(&after),
+                String::from_utf8_lossy(bytes),
+                "{iri} {args:?} moved ({store} store sub-requests) after a {verb} in beta"
+            );
+        }
+    }
+}
+
+/// The other half: a write to the ledger itself is seen at once, its own claim included.
+#[test]
+fn a_write_to_the_ledger_itself_is_checked_again() {
+    let kernel = two_ledgers();
+    for (iri, args) in dated_reads("alpha") {
+        let (before, _, _) = read(&kernel, &iri, &args);
+        sink(
+            &kernel,
+            "urn:iki:ledger:alpha:comment",
+            &[("item", "1"), ("content", "here")],
+        );
+        let (after, hit, _) = read(&kernel, &iri, &args);
+        assert!(!hit, "{iri} {args:?} was served from before the write");
+        assert_ne!(after, before, "{iri} {args:?} kept the old time");
+    }
 }

@@ -65,6 +65,8 @@ struct Found {
     epoch: Option<i64>,
     lapsed: u64,
     recorded: bool,
+    /// The item's `ledger:awaitingAt` as read, which the sweep's write holds (ledger #5301).
+    awaiting_at: Option<String>,
 }
 
 impl Found {
@@ -98,8 +100,10 @@ impl Found {
 }
 
 /// The pattern "`item` is open, held on a lease that ran out at or before `now`, and not handed
-/// back", binding `?holder` and `?expires`. Inside a ledger's graph.
-fn stalled_pattern(item: &str, now: u64) -> String {
+/// back", binding `?holder` and `?expires`. Inside a ledger's graph. Not the grace after an
+/// answer: [`stalled`] adds it to the read, and the sweep's write holds the read's result with
+/// [`unasked_since`].
+fn run_out_pattern(item: &str, now: u64) -> String {
     format!(
         "{item} <{type_}> <{class}> ; <{by}> ?holder ; <{expires}> ?expires .\n\
          FILTER(?expires <= {now})\n\
@@ -107,7 +111,9 @@ fn stalled_pattern(item: &str, now: u64) -> String {
          FILTER NOT EXISTS {{ {item} <{awaiting}> ?whom }}\n\
          OPTIONAL {{ {item} <{principal}> ?principal }}\n\
          OPTIONAL {{ {item} <{kind}> ?kind }}\n\
-         OPTIONAL {{ {item} <{epoch}> ?epoch }}\n",
+         OPTIONAL {{ {item} <{epoch}> ?epoch }}\n\
+         OPTIONAL {{ {item} <{asked}> ?awaitingAt }}\n",
+        asked = v::AWAITING_AT,
         type_ = v::ext::TYPE,
         class = v::ITEM_CLASS,
         by = v::CLAIMED_BY,
@@ -134,15 +140,48 @@ fn recorded_pattern(item: &str, event: &str) -> String {
     )
 }
 
+/// The pattern "`?item` is stalled at `now`": held on a run-out lease ([`run_out_pattern`]) and
+/// not inside the grace after an answer (`model::answer_grace`, ledger #5301), so a claim runs
+/// out at the later of the two. `next` and the doctor read the same rule. MINUS, never
+/// `FILTER NOT EXISTS`: the store would search every question of the ledger once for each
+/// run-out claim (4 s for 136 claims over 3,000 questions, against 57 ms).
+fn stalled_pattern(now: u64) -> String {
+    format!(
+        "{}MINUS {{ {} }}\n",
+        run_out_pattern("?item", now),
+        model::in_answer_grace("?item", &datetime(now))
+    )
+}
+
+/// The clause that holds while `item`'s `ledger:awaitingAt` is still `at`, as [`stalled`] read
+/// it (ledger #5301). The sweep's write carries it instead of the grace pattern: that pattern's
+/// answers and their times are not anchored on the item, so in a write the store's narrow door
+/// would copy every `dcterms:created` of the ledger. It is enough: a grace needs an answer, an
+/// answer needs a question waiting, and a stalled item waits on nobody, so a grace that was
+/// not there at the read needs a question asked since, and an ask stamps `awaitingAt`.
+fn unasked_since(item: &str, at: Option<&str>) -> String {
+    match at {
+        Some(at) => format!(
+            "{item} <{p}> ?askedAt . FILTER(STR(?askedAt) = {})",
+            literal(at),
+            p = v::AWAITING_AT
+        ),
+        None => format!(
+            "FILTER NOT EXISTS {{ {item} <{p}> ?askedAt }}",
+            p = v::AWAITING_AT
+        ),
+    }
+}
+
 /// Every stalled item in the ledger, the lease that ran out first leading.
 async fn stalled(client: &StoreClient<'_, '_>, now: u64) -> Result<Vec<Found>> {
     let query = format!(
-        "SELECT ?item ?number ?title ?holder ?principal ?kind ?epoch ?expires ?lapse WHERE {{ {} }} \
-         ORDER BY ?expires ?number",
+        "SELECT ?item ?number ?title ?holder ?principal ?kind ?epoch ?expires ?lapse ?awaitingAt \
+         WHERE {{ {} }} ORDER BY ?expires ?number",
         client.in_graph(&format!(
             "{}?item <{number}> ?number .\nOPTIONAL {{ ?item <{title}> ?title }}\n\
              OPTIONAL {{ {} }}",
-            stalled_pattern("?item", now),
+            stalled_pattern(now),
             recorded_pattern("?item", "?lapse"),
             number = v::NUMBER,
             title = v::ext::TITLE,
@@ -180,20 +219,23 @@ async fn stalled(client: &StoreClient<'_, '_>, now: u64) -> Result<Vec<Found>> {
             epoch: row.get("epoch").and_then(|b| b.as_i64()),
             lapsed,
             recorded,
+            awaiting_at: row.get("awaitingAt").map(|b| b.value.clone()),
         });
     }
     Ok(found)
 }
 
-/// The earliest lease still running at `now`: when the stalled view changes with nothing
-/// written.
+/// The earliest lease, or grace after an answer (ledger #5301), still running at `now`: when
+/// the stalled view changes with nothing written.
 async fn next_lapse(client: &StoreClient<'_, '_>, now: u64) -> Result<Option<u64>> {
     let query = format!(
         "SELECT (MIN(?expires) AS ?next) WHERE {{ {} }}",
         client.in_graph(&format!(
-            "?item <{by}> ?holder ; <{expires}> ?expires .\nFILTER(?expires > {now})",
+            "{{ ?item <{by}> ?holder ; <{expires}> ?expires . }} UNION {{ {grace} }}\n\
+             FILTER(?expires > {now})",
             by = v::CLAIMED_BY,
             expires = v::LEASE_EXPIRES,
+            grace = model::answer_grace("?item", "?expires"),
             now = datetime(now),
         ))
     );
@@ -258,13 +300,14 @@ impl Endpoint for StalledEndpoint {
             ));
             plain(text)
         };
-        // ★ Cached under the store's write threads AND until the earliest running lease ends:
+        // ★ Hung from this ledger's graph alone, as the doctor is: `checked_at` shows each
+        // recomputation. Cached until a write to it AND until the earliest running lease ends:
         // that moment adds a stalled item with nothing written, as it does a doctor problem.
         let repr = clock.until(repr, next_lapse(&client, now).await?);
         Ok(repr
             .depends_on(ikigai_store::UPDATE_THREAD)
             .depends_on(ikigai_store::LOAD_THREAD)
-            .depends_on(ikigai_store::GRAPH_UPDATE_THREAD))
+            .depends_on(ikigai_store::graph_thread(&client.ledger().graph())))
     }
 
     fn name(&self) -> &str {
@@ -326,9 +369,10 @@ fn lapse_update(
         "INSERT {{ {} }} WHERE {{ {} }}",
         client.in_graph(&triples),
         client.in_graph(&format!(
-            "{}FILTER(?expires = {lapsed})\nFILTER NOT EXISTS {{ {} }}",
-            stalled_pattern(&item, now),
+            "{}FILTER(?expires = {lapsed})\nFILTER NOT EXISTS {{ {} }}\n{}",
+            run_out_pattern(&item, now),
             recorded_pattern(&item, "?prior"),
+            unasked_since(&item, found.awaiting_at.as_deref()),
             lapsed = datetime(found.lapsed),
         ))
     )];
@@ -338,7 +382,7 @@ fn lapse_update(
     if let Some(label) = route {
         let landed = format!("<{event}> <{}> {item} .", v::ON_ITEM);
         let label_triple = format!("{item} <{}> {} .", v::LABEL, literal(label));
-        let edit = event_iri(&found.iri, "edit", now)?;
+        let edit = event_iri(client.ledger(), &found.iri, "edit", now)?;
         operations.push(format!(
             "INSERT {{ {} }} WHERE {{ {} }}",
             client.in_graph(&format!(
@@ -385,7 +429,7 @@ impl Endpoint for LapseEndpoint {
                 already += 1;
                 continue;
             }
-            let event = event_iri(&found.iri, "lapse", now)?;
+            let event = event_iri(client.ledger(), &found.iri, "lapse", now)?;
             let (update, label_event) = lapse_update(&client, &found, &event, route, &who, now)?;
             client.update(&update, &[&found.iri]).await?;
             let landed = client

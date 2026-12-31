@@ -33,11 +33,16 @@ pub mod iri {
     /// `urn:iki:ledger:lifecycle:{name}` — host configuration like a policy, and every state
     /// of one is `{that}:{state}`. See [`crate::lifecycle`].
     pub const LIFECYCLE: &str = crate::lifecycle::PREFIX;
-    /// `urn:iki:ledger:awaiting:dispatcher` — the one value `ledger:awaiting` takes: the item
+    /// `urn:iki:ledger:awaiting:dispatcher` — one of the two values `ledger:awaiting` takes
+    /// (the other is [`AWAITING_PERSON`], since 0.28.2): the item
     /// was handed back (`comment handback=true`) and waits for whoever dispatched it to check
     /// the evidence and close it. An IRI rather than a boolean so a later "awaiting whom" is
     /// additive (ledger #1199).
     pub const AWAITING_DISPATCHER: &str = "urn:iki:ledger:awaiting:dispatcher";
+    /// `urn:iki:ledger:awaiting:person` — the item's holder asked a question
+    /// (`comment asks=true`) and waits, still holding its claim, for a person to answer it
+    /// (ledger #5261).
+    pub const AWAITING_PERSON: &str = "urn:iki:ledger:awaiting:person";
 }
 
 /// External terms, reused rather than reinvented.
@@ -113,7 +118,7 @@ term! {
     TRANSITION_SEQ => "transitionSeq";
     /// `ledger:transitionHead` — on the feed, the last sequence number allocated.
     TRANSITION_HEAD => "transitionHead";
-    /// `ledger:transitionKind` — filed, claimed, released, handed back, lapsed, closed or reopened.
+    /// `ledger:transitionKind` — filed, claimed, released, handed back, lapsed, closed, reopened, asked or answered.
     TRANSITION_KIND => "transitionKind";
     /// `ledger:transitionEvent` — the node whose write the entry records.
     TRANSITION_EVENT => "transitionEvent";
@@ -155,6 +160,16 @@ term! {
     HANDED_BACK_BY => "handedBackBy";
     /// `ledger:handBack` — marks a comment as a hand-back (ledger #3071).
     HAND_BACK => "handBack";
+    /// `ledger:question` — marks a comment as a question its holder asked (ledger #5261).
+    QUESTION => "question";
+    /// `ledger:questionEpoch` — on a question, the claim epoch it was asked at.
+    QUESTION_EPOCH => "questionEpoch";
+    /// `ledger:questionHolder` — on a question, the holder label of the claim that asked it.
+    QUESTION_HOLDER => "questionHolder";
+    /// `ledger:questionChoice` — reserved for a question's choices; not written yet.
+    QUESTION_CHOICE => "questionChoice";
+    /// `ledger:answers` — on a dispatch note, the question it answers (ledger #5262).
+    ANSWERS => "answers";
     /// `ledger:rejects` — on a comment that answered a hand-back, the hand-back (ledger #3071).
     REJECTS => "rejects";
     /// `ledger:noteTo` — on a dispatch note, the claim's principal, or its holder label.
@@ -256,6 +271,8 @@ term! {
     ORDER_AT => "orderAt";
     /// `ledger:orderGuard` — transient: raised and removed inside one update (ledger #4995).
     ORDER_GUARD => "orderGuard";
+    /// Derived ledger-claim-digest/1 of an item's claim, emitted only on read (ledger #5487).
+    CLAIM_DIGEST => "claimDigest";
     /// `ledger:status`
     STATUS => "status";
     /// `ledger:closedReason`
@@ -438,6 +455,54 @@ term! {
     SESSION_SUMMARY_CLASS => "SessionSummary";
     /// `ledger:SessionSummaryShape` — the closed SHACL shape every summary is checked against.
     SESSION_SUMMARY_SHAPE => "SessionSummaryShape";
+    /// `ledger:Checkpoint` — a holder's bounded record of where its work stands (ledger #5456).
+    CHECKPOINT_CLASS => "Checkpoint";
+    /// `ledger:CheckpointShape` — the closed SHACL shape every checkpoint is checked against.
+    CHECKPOINT_SHAPE => "CheckpointShape";
+    /// `ledger:CheckpointFinding` — one finding of a checkpoint.
+    CHECKPOINT_FINDING_CLASS => "CheckpointFinding";
+    /// `ledger:CheckpointFindingShape` — the closed SHACL shape every finding is checked against.
+    CHECKPOINT_FINDING_SHAPE => "CheckpointFindingShape";
+    /// `ledger:checkpointEpoch` — the claim epoch a checkpoint was written at.
+    CHECKPOINT_EPOCH => "checkpointEpoch";
+    /// `ledger:checkpointHolder` — the holder label of that claim.
+    CHECKPOINT_HOLDER => "checkpointHolder";
+    /// `ledger:checkpointLeaseUntil` — the claim's lease end, read in the writing update.
+    CHECKPOINT_LEASE_UNTIL => "checkpointLeaseUntil";
+    /// `ledger:supersedes` — the item's latest checkpoint before this one.
+    SUPERSEDES => "supersedes";
+    /// `ledger:checkpointBy` — `agent` or `loop`, as the poster claims.
+    CHECKPOINT_BY => "checkpointBy";
+    /// `ledger:checkpointNext` — the next action.
+    CHECKPOINT_NEXT => "checkpointNext";
+    /// `ledger:checkpointWork` — where the code is.
+    CHECKPOINT_WORK => "checkpointWork";
+    /// `ledger:checkpointBranch`
+    CHECKPOINT_BRANCH => "checkpointBranch";
+    /// `ledger:checkpointCommit`
+    CHECKPOINT_COMMIT => "checkpointCommit";
+    /// `ledger:checkpointDone`
+    CHECKPOINT_DONE => "checkpointDone";
+    /// `ledger:checkpointFinding`
+    CHECKPOINT_FINDING => "checkpointFinding";
+    /// `ledger:checkpointChoice`
+    CHECKPOINT_CHOICE => "checkpointChoice";
+    /// `ledger:checkpointBlocker`
+    CHECKPOINT_BLOCKER => "checkpointBlocker";
+    /// `ledger:checkpointOpen`
+    CHECKPOINT_OPEN => "checkpointOpen";
+    /// `ledger:checkpointArtifact`
+    CHECKPOINT_ARTIFACT => "checkpointArtifact";
+    /// `ledger:findingOf` — the checkpoint a finding belongs to.
+    FINDING_OF => "findingOf";
+    /// `ledger:findingOrder` — a finding's position, from 1.
+    FINDING_ORDER => "findingOrder";
+    /// `ledger:findingText`
+    FINDING_TEXT => "findingText";
+    /// `ledger:findingVerified` — whether the WRITER says it checked the finding.
+    FINDING_VERIFIED => "findingVerified";
+    /// `ledger:findingEvidence`
+    FINDING_EVIDENCE => "findingEvidence";
     /// `ledger:sessionId` — the harness's own session id.
     SESSION_ID => "sessionId";
     /// `ledger:sessionItem` — the item a session summary is about.

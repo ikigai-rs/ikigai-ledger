@@ -489,3 +489,60 @@ fn the_ledger_graphs_store_grant_does_not_read_the_set() {
         other => panic!("expected Denied naming the session graph's grant, got {other:?}"),
     }
 }
+
+#[derive(Clone)]
+struct SetClock(std::sync::Arc<std::sync::atomic::AtomicU64>);
+impl ikigai_core::Clock for SetClock {
+    fn now(&self) -> ikigai_core::Time {
+        ikigai_core::Time::from_millis(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+fn fractional_order(older: u64, newer: u64, resource: &str) {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    let clock = SetClock(Arc::new(AtomicU64::new(older)));
+    let space = ikigai_core::Fallback::new(vec![
+        Arc::new(ikigai_store::space(
+            ikigai_store::DurableStore::in_memory().unwrap(),
+        )) as Arc<dyn ikigai_core::Space>,
+        Arc::new(ikigai_ledger::space()) as Arc<dyn ikigai_core::Space>,
+    ]);
+    let kernel =
+        Kernel::with_meta_renderer(Arc::new(space), Arc::new(ikigai_vocab::TurtleRenderer))
+            .with_clock(Arc::new(clock.clone()));
+    sink(&kernel, &at("append"), &[("content", "One item")]);
+    hand_back_and_record(&kernel, "1", "older", 1);
+    clock.0.store(newer, Ordering::SeqCst);
+    hand_back_and_record(&kernel, "1", "newer", 2);
+    let text = source(&kernel, &at(resource), &[]);
+    assert!(
+        text.find("session newer").unwrap() < text.find("session older").unwrap(),
+        "{text}"
+    );
+    if resource == "sessions" {
+        let first = source(&kernel, &at(resource), &[("limit", "1")]);
+        let second = source(&kernel, &at(resource), &[("limit", "1"), ("offset", "1")]);
+        assert!(first.contains("session newer"), "{first}");
+        assert!(second.contains("session older"), "{second}");
+    }
+}
+
+#[test]
+fn item_sessions_whole_second_before_fraction() {
+    fractional_order(1_798_506_000_000, 1_798_506_000_247, "item:1:sessions");
+}
+#[test]
+fn set_sessions_whole_second_before_fraction() {
+    fractional_order(1_798_506_000_000, 1_798_506_000_247, "sessions");
+}
+#[test]
+fn item_sessions_trailing_zero_before_fraction() {
+    fractional_order(1_798_506_000_600, 1_798_506_000_625, "item:1:sessions");
+}
+#[test]
+fn set_sessions_trailing_zero_before_fraction() {
+    fractional_order(1_798_506_000_600, 1_798_506_000_625, "sessions");
+}

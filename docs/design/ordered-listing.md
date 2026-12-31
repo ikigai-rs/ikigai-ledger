@@ -252,7 +252,7 @@ the maintained one (`a_comment_too_large_to_maintain_lands_once_and_clears_the_m
 byte checks in the import and in a conditioned close measure the writer's own update, before the
 tail is appended; the fallback covers what the maintenance adds, but not an update within the
 clear's own size (about 146 bytes) of the text bound: the clear takes it past the bound, with the
-switch on or off, and the store refuses it unwritten, where 0.28.1 accepted it.
+switch on or off, and the store refuses it unwritten, where 0.28.6 accepted it.
 
 **What a write copies** through the scoped door, per named item: the item's own quads (the
 insert's and the uniqueness check's patterns), its `orderAt` and guard quads, and, for each old

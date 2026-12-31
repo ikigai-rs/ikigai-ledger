@@ -182,6 +182,14 @@ pub enum Excluded {
     /// Handed back by its worker (`comment handback=true`) and waiting for the dispatcher to
     /// check the evidence and close it, or reject it (ledger #1199). Added in 0.8.0.
     AwaitingDispatcher,
+    /// Its holder asked a question (`comment asks=true`) and waits, still holding its claim,
+    /// for a person to answer it (ledger #5263): never "stalled", whatever its lease says.
+    /// `holder` is the claim's holder, who asked. Added after 0.28.1; before, such an item
+    /// was excluded as [`Excluded::AwaitingDispatcher`].
+    AwaitingPerson {
+        /// Who holds the claim and asked.
+        holder: String,
+    },
     /// Deliberately not now.
     Deferred,
     /// One or more open items block it.
@@ -221,6 +229,7 @@ impl Excluded {
             Self::Claimed(_) => "claimed",
             Self::LeaseExpired { .. } => "lease-expired",
             Self::AwaitingDispatcher => "awaiting-dispatcher",
+            Self::AwaitingPerson { .. } => "awaiting-person",
             Self::Deferred => "deferred",
             Self::Blocked(_) | Self::BlockedAcross { .. } => "blocked",
             Self::ReadyCondition { .. } => "ready-condition",
@@ -247,6 +256,9 @@ impl Excluded {
                 sparql::iso8601(*expires)
             ),
             Excluded::AwaitingDispatcher => "handed back, awaiting the dispatcher".to_string(),
+            Excluded::AwaitingPerson { holder } => {
+                format!("waiting on a person to answer a question from {holder}")
+            }
             Excluded::Offered { waiter, ends } => {
                 format!("offered to {waiter} until {}", sparql::iso8601(*ends))
             }
@@ -286,6 +298,10 @@ pub struct ReadySet {
     pub excluded: Vec<(Item, Excluded)>,
     /// Leverage per item IRI: how many open items it transitively unblocks.
     pub leverage: BTreeMap<String, (usize, usize)>,
+    /// For each claimed item whose lease has run out but which is inside the grace after an
+    /// answer (ledger #5301), when that grace ends: it is excluded as
+    /// [`Excluded::Claimed`] until then. Added in 0.28.3.
+    pub grace: BTreeMap<String, u64>,
 }
 
 impl ReadySet {
@@ -302,6 +318,8 @@ impl ReadySet {
         let keep = |item: &Item| current_state(lifecycle, item).is_some_and(&admits);
         self.ready.retain(keep);
         self.excluded.retain(|(item, _)| keep(item));
+        let excluded: BTreeSet<&str> = self.excluded.iter().map(|(i, _)| i.iri.as_str()).collect();
+        self.grace.retain(|iri, _| excluded.contains(iri.as_str()));
         self
     }
 }
@@ -349,14 +367,18 @@ pub async fn ready_full_at(
     ready_inner(client, filter, Some(now), true, &[]).await
 }
 
-/// The earliest lease, among the items `set` excluded as claimed, that is still running at
-/// `now` — the moment a ranking of `set` stops being true even if nothing is written,
-/// because that exclusion's reason turns into `lease-expired`.
+/// The earliest moment, among the items `set` excluded as claimed, that a claim runs out
+/// after `now` — the moment a ranking of `set` stops being true even if nothing is written,
+/// because that exclusion's reason turns into `lease-expired`. A claim runs out at the later
+/// of its lease and the grace after an answer ([`ReadySet::grace`], ledger #5301).
 pub fn next_lease_expiry(set: &ReadySet, now: u64) -> Option<u64> {
     set.excluded
         .iter()
         .filter(|(_, why)| matches!(why, Excluded::Claimed(_)))
-        .filter_map(|(item, _)| item.lease_expires)
+        .filter_map(|(item, _)| {
+            let grace = set.grace.get(&item.iri).copied();
+            item.lease_expires.map(|ends| ends.max(grace.unwrap_or(0)))
+        })
         .filter(|expires| *expires > now)
         .min()
 }
@@ -607,6 +629,34 @@ async fn ready_inner(
     drop(edges);
     drop(open_iris);
 
+    // ★ The grace after an answer (ledger #5301), read only for the claims whose lease has run
+    // out and that wait on nobody, so a ledger with none pays no query. The rule is
+    // `model::answer_grace`, shared with the stalled view, the sweep and the doctor.
+    let grace: BTreeMap<String, u64> = match now {
+        Some(now) => {
+            let run_out: Vec<&str> = open
+                .iter()
+                .filter(|item| {
+                    item.awaiting.is_none()
+                        && item.claimed_by.is_some()
+                        && item.lease_expires.is_some_and(|ends| ends <= now)
+                        && admitted
+                            .as_ref()
+                            .is_none_or(|admitted| admitted.contains(&item.iri))
+                })
+                .map(|item| item.iri.as_str())
+                .collect();
+            if run_out.is_empty() {
+                BTreeMap::new()
+            } else {
+                let mut ends = model::grace_ends(client, run_out).await?;
+                ends.retain(|_, ends| *ends > now);
+                ends
+            }
+        }
+        None => BTreeMap::new(),
+    };
+
     let mut ready = Vec::new();
     let mut excluded = Vec::new();
     for item in open {
@@ -621,13 +671,24 @@ async fn ready_inner(
         // "claimed by" the worker: true, and not what anyone should act on. Awaiting the
         // dispatcher is the state the dispatcher acts on, and it outlasts the claim (a
         // release leaves it), so the reason does not change when the worker lets go.
-        let why = if item.awaiting.is_some() {
-            // ★ Any `ledger:awaiting` value, not only the dispatcher's: an item waiting on
-            // someone is not ready for a worker, whoever the out-of-band write named.
+        let why = if let (Some(crate::vocabulary::iri::AWAITING_PERSON), Some(holder)) =
+            (item.awaiting.as_deref(), item.claimed_by.as_ref())
+        {
+            // A question waits for a person (ledger #5263), whatever the lease says: the
+            // holder ended its run and renews on resume, so it is neither claimed-and-working
+            // nor lease-expired. Without a holder (a wait an older host's release left) it
+            // falls through to the reason below.
+            Some(Excluded::AwaitingPerson {
+                holder: holder.clone(),
+            })
+        } else if item.awaiting.is_some() {
+            // ★ Any other `ledger:awaiting` value: an item waiting on someone is not ready
+            // for a worker, whoever the out-of-band write named.
             Some(Excluded::AwaitingDispatcher)
         } else if let Some(holder) = item.claimed_by.clone() {
             match (now, item.lease_expires) {
-                (Some(now), Some(expires)) if expires <= now => {
+                // Inside the grace after an answer it is still `claimed` (ledger #5301).
+                (Some(now), Some(expires)) if expires <= now && !grace.contains_key(&item.iri) => {
                     Some(Excluded::LeaseExpired { holder, expires })
                 }
                 _ => Some(Excluded::Claimed(holder)),
@@ -661,6 +722,7 @@ async fn ready_inner(
         ready,
         excluded,
         leverage,
+        grace,
     })
 }
 
@@ -894,6 +956,19 @@ pub mod test_hooks {
     pub(super) static NARROWED_READS: AtomicUsize = AtomicUsize::new(0);
     pub(super) static WHOLE_READS: AtomicUsize = AtomicUsize::new(0);
 
+    /// Whether the list of ledgers also runs the whole readiness read for each row and
+    /// compares it with the count from small reads (ledger #5467).
+    pub static COMPARE_READY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    /// How many rows were compared.
+    pub static READY_COMPARED: AtomicUsize = AtomicUsize::new(0);
+    /// How many of the compared rows took the small reads.
+    pub static READY_SMALL: AtomicUsize = AtomicUsize::new(0);
+    /// How many of those had an instant at which an offer changes the count.
+    pub static READY_WITH_DEADLINE: AtomicUsize = AtomicUsize::new(0);
+    /// Every disagreement found, in words.
+    pub static READY_MISMATCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
     /// Whether a filter admitting `admitted` items gets the narrowed reads under `cutoff`.
     pub fn reads_narrowed_under(admitted: usize, cutoff: usize) -> bool {
         super::reads_narrowed_under(admitted, cutoff)
@@ -940,6 +1015,233 @@ async fn remember_numbers(
         numbers.insert(item.iri, item.number);
     }
     Ok(())
+}
+
+/// How many items of this ledger are ready, before offers, and which open items are held back
+/// (ledger #5503): what [`ready_for_host`] with no filter leaves ready, counted as the open
+/// subjects less the open subjects held back, from small reads that load no item's fields.
+///
+/// ★ **Why.** The list of ledgers needs only how many items are ready. Ledger #5467 read one
+/// IRI for every open item only to subtract from that list; these reads count the open
+/// subjects and fetch only the exceptions:
+/// - the open subjects `model::listed_pattern` leaves out (no number, no title, not typed
+///   Item): a UNION of three `MINUS`, each cheap, where one `MINUS` over the joined pattern
+///   cost more than the three together;
+/// - open and claimed or awaiting; open and `deferred` (only `true` holds back);
+/// - `blocks` links whose two ends are open, of which the well-formed pairs feed the cycle
+///   check and hold back their target;
+/// - the items an open item of another ledger blocks, open only;
+/// - the ready conditions, read only when the graph has a `ledger:readyWhen`.
+///
+/// "Open" is a `FILTER EXISTS` on each exception, never a joined pattern: joined, the store
+/// reads every open item again.
+///
+/// `None` when the whole read must decide: a `blocks` cycle among open items or a ready
+/// condition with an open party (the whole read refuses in its own words, or walks the
+/// waits), or an open item with more than one `deferred` value (the whole read takes the one
+/// the store gives first). The caller then calls the whole read.
+///
+/// An item with both an open and a closed status (a hand edit) is open here and open to the
+/// whole read too, which prefers `open` among one subject's statuses (`model::prefer`, ledger
+/// #5112), so it needs no fallback (`tests/ledgers_ready_oracle.rs`).
+///
+/// ⚠ Not one `COUNT` with a `NOT EXISTS` for each reason: tried in review (ledger #5467), it
+/// took 13.7 s.
+pub(crate) async fn ready_exceptions(
+    client: &StoreClient<'_, '_>,
+    kinds: &[EvidenceKind],
+) -> Result<Option<ReadyCount>> {
+    let open_exists = format!("FILTER EXISTS {{ ?item <{}> <{}> }}", v::STATUS, v::OPEN);
+    let items = |rows: Vec<sparql::Row>| -> BTreeSet<String> {
+        rows.into_iter()
+            .filter_map(|mut row| Some(row.remove("item")?.value))
+            .collect()
+    };
+    // Ready conditions only where the graph declares one: most ledgers have none.
+    let declared = client
+        .select(&format!(
+            "SELECT ?item WHERE {{ {} }} LIMIT 1",
+            client.in_graph(&format!("?item <{}> ?condition .", v::READY_WHEN))
+        ))
+        .await?;
+    let holds = if declared.is_empty() {
+        BTreeMap::new()
+    } else {
+        ready_holds(client, kinds).await?
+    };
+    if holds.values().any(|hold| !hold.open_parties.is_empty()) {
+        return Ok(None);
+    }
+    let open = client
+        .select(&format!(
+            "SELECT (COUNT(DISTINCT ?item) AS ?n) WHERE {{ {} }}",
+            client.in_graph(&format!("?item <{}> <{}> .", v::STATUS, v::OPEN))
+        ))
+        .await?
+        .first()
+        .and_then(|row| row.get("n"))
+        .and_then(|n| n.as_i64())
+        .unwrap_or(0)
+        .max(0) as usize;
+    if open == 0 {
+        return Ok(Some(ReadyCount {
+            ready: 0,
+            held: BTreeSet::new(),
+        }));
+    }
+    // The open subjects `listed_pattern` leaves out: the whole read never loads them.
+    let opened = format!("?item <{}> <{}> .", v::STATUS, v::OPEN);
+    let unlisted = items(
+        client
+            .select(&format!(
+                "SELECT DISTINCT ?item WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "{{ {opened} MINUS {{ ?item <{}> ?number }} }} UNION \
+                     {{ {opened} MINUS {{ ?item <{}> ?title }} }} UNION \
+                     {{ {opened} MINUS {{ ?item <{}> <{}> }} }}",
+                    v::NUMBER,
+                    v::ext::TITLE,
+                    v::ext::TYPE,
+                    v::ITEM_CLASS,
+                ))
+            ))
+            .await?,
+    );
+    let edges = client
+        .select(&format!(
+            "SELECT ?item ?o WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "?item <{blocks}> ?o . {open_exists} \
+                 FILTER EXISTS {{ ?o <{status}> <{open}> }}",
+                blocks = v::BLOCKS,
+                status = v::STATUS,
+                open = v::OPEN,
+            ))
+        ))
+        .await?;
+    let mut among: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &edges {
+        if let (Some(from), Some(to)) = (row.get("item"), row.get("o")) {
+            if !unlisted.contains(&from.value) && !unlisted.contains(&to.value) {
+                among
+                    .entry(from.value.clone())
+                    .or_default()
+                    .push(to.value.clone());
+            }
+        }
+    }
+    for targets in among.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    let borrowed: BTreeMap<&str, Vec<&str>> = among
+        .iter()
+        .map(|(from, to)| (from.as_str(), to.iter().map(String::as_str).collect()))
+        .collect();
+    if find_cycle(&borrowed).is_some() {
+        return Ok(None);
+    }
+    let mut deferred: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for mut row in client
+        .select(&format!(
+            "SELECT ?item ?d WHERE {{ {} }}",
+            client.in_graph(&format!("?item <{}> ?d . {open_exists}", v::DEFERRED))
+        ))
+        .await?
+    {
+        let Some(item) = row.remove("item").map(|b| b.value) else {
+            continue;
+        };
+        if deferred
+            .insert(item, row.remove("d").map(|b| b.value))
+            .is_some()
+        {
+            return Ok(None);
+        }
+    }
+    // Claimed (a lease run out or not: both leave the item out) or awaiting anyone.
+    let mut held = items(
+        client
+            .select(&format!(
+                "SELECT DISTINCT ?item WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "{{ ?item <{}> ?c }} UNION {{ ?item <{}> ?a }} {open_exists}",
+                    v::CLAIMED_BY,
+                    v::AWAITING,
+                ))
+            ))
+            .await?,
+    );
+    held.extend(
+        deferred
+            .into_iter()
+            .filter(|(_, d)| d.as_deref() == Some("true"))
+            .map(|(item, _)| item),
+    );
+    held.extend(among.into_values().flatten());
+    // Blocked from another ledger: present mirrors whose subject is open, onto an open item.
+    held.extend(items(
+        client
+            .select(&format!(
+                "SELECT DISTINCT ?item WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "?mirror <{}> <{}> ; <{}> <{}> ; <{}> ?item ; <{}> ?subject ; <{}> true ; \
+                     <{}> true . {open_exists}",
+                    v::ext::TYPE,
+                    v::MIRROR_CLASS,
+                    v::LINK_TYPE,
+                    v::BLOCKS,
+                    v::ON_ITEM,
+                    v::MIRROR_OF,
+                    v::SUBJECT_OPEN,
+                    v::LINK_PRESENT
+                ))
+            ))
+            .await?,
+    ));
+    held.extend(unlisted);
+    // The ready conditions' query starts from `?item ledger:status ledger:open`, so every
+    // subject it holds back is open: no lookup (one cost 290 ms with a condition on 1 in 10).
+    held.extend(holds.into_keys());
+    Ok(Some(ReadyCount {
+        ready: open.saturating_sub(held.len()),
+        held,
+    }))
+}
+
+/// What [`ready_exceptions`] found: how many items are ready, before offers, and the open
+/// subjects held back. A subject is ready when it is open and not in `held`.
+pub(crate) struct ReadyCount {
+    /// How many open subjects are not held back.
+    pub ready: usize,
+    /// The open subjects held back, each open.
+    pub held: BTreeSet<String>,
+}
+
+/// Which of `iris` have an open status in this ledger's graph.
+pub(crate) async fn open_among<S: AsRef<str>>(
+    client: &StoreClient<'_, '_>,
+    iris: impl IntoIterator<Item = S>,
+) -> Result<BTreeSet<String>> {
+    let mut open = BTreeSet::new();
+    for list in model::values_lists(iris)? {
+        for mut row in client
+            .select(&format!(
+                "SELECT DISTINCT ?item WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "VALUES ?item {{ {list} }} ?item <{}> <{}> .",
+                    v::STATUS,
+                    v::OPEN
+                ))
+            ))
+            .await?
+        {
+            if let Some(item) = row.remove("item") {
+                open.insert(item.value);
+            }
+        }
+    }
+    Ok(open)
 }
 
 /// Every item of this ledger an open item of another ledger blocks, with those blockers'

@@ -1,0 +1,10 @@
+# PRIORITY DUPLICATE: an item holding more than one ledger:priority (ledger #5112). Impossible
+# through the ledger, which replaces the value on each write; possible through a raw store
+# write. Readers rank such an item by its most urgent value, whatever order the store returns.
+PREFIX ledger: <https://ikigai-rs.dev/ns/ledger#>
+SELECT ?item ?number ?priority WHERE {
+  GRAPH $GRAPH {
+    ?item a ledger:Item ; ledger:number ?number ; ledger:priority ?priority .
+    FILTER EXISTS { ?item ledger:priority ?other . FILTER(?other != ?priority) }
+  }
+} ORDER BY ?number ?priority
