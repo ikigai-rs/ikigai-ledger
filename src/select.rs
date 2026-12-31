@@ -1185,13 +1185,14 @@ pub(crate) async fn ready_exceptions(
             .select(&format!(
                 "SELECT DISTINCT ?item WHERE {{ {} }}",
                 client.in_graph(&format!(
-                    "?mirror <{}> <{}> ; <{}> <{}> ; <{}> ?item ; <{}> true ; <{}> true . \
-                     {open_exists}",
+                    "?mirror <{}> <{}> ; <{}> <{}> ; <{}> ?item ; <{}> ?subject ; <{}> true ; \
+                     <{}> true . {open_exists}",
                     v::ext::TYPE,
                     v::MIRROR_CLASS,
                     v::LINK_TYPE,
                     v::BLOCKS,
                     v::ON_ITEM,
+                    v::MIRROR_OF,
                     v::SUBJECT_OPEN,
                     v::LINK_PRESENT
                 ))

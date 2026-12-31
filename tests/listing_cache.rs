@@ -360,8 +360,8 @@ fn a_stuck_condition_counts_on_the_inventoried_graphs_thread_only() {
             &[("as", "application/json")],
         )
     };
-    // One totals and stuck-condition query plus the seven unfiltered readiness reads.
-    const COLD_READS: usize = 8;
+    // One totals and stuck-condition query plus the eight unfiltered readiness reads.
+    const COLD_READS: usize = 9;
     let (undeclared, hit, store) = inventory();
     assert!(!hit);
     assert_eq!(store, COLD_READS);

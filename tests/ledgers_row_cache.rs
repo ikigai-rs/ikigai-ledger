@@ -133,8 +133,8 @@ fn a_write_to_one_of_five_ledgers_runs_only_that_ledgers_reads_again() {
             "{target} ran for {read:?} after a write to gamma only"
         );
     }
-    // No more than a cold row of gamma: its totals and its seven readiness reads.
-    assert!(ran.len() <= 8, "{ran:?}");
+    // No more than a cold row of gamma: its totals and its eight readiness reads.
+    assert!(ran.len() <= 9, "{ran:?}");
     // Every other ledger was asked, and answered from the cache.
     for name in NAMES.into_iter().filter(|name| *name != "gamma") {
         let asked: Vec<_> = events

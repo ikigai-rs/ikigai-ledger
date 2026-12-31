@@ -987,6 +987,12 @@ The 1-in-25 case closes items with a status edit after `bulk` (all readiness rea
 ready-condition case is `bulk_ready_conditions` over the same 26,000 items. Both are
 `measure_inventory_one_ledger_26000_cases`.
 
+With very few items open it is slower, since the read for subjects with no number, title or
+type looks at every item. One ledger of 20,000 plain items, median of 15: 10 open 38 ms, was
+28; 400 open 38, was 31; 1,000 open 39, was 35; 2,000 open 39, was 42; 5,000 open 45 to 48,
+was 63 to 65. Many small ledgers gain: 40 ledgers of 20 items list in 3.4 ms after one write
+and 56 ms after a write to each, were 5.1 and 86 ms.
+
 `tests/read_cost.rs`: the list of ledgers makes 81 store requests and 70 SELECT rows cold over 8
 items per ledger (was 66 and 105), and 156 and 235 over 32 (was 141 and 405). More requests,
 each smaller.

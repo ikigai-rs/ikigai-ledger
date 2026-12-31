@@ -1,5 +1,5 @@
 //! Ledger #5467: the list of ledgers counts each row's ready items from small reads
-//! (`select::ready_iris`), not from the whole readiness read behind `next`. The count and the
+//! (`select::ready_exceptions`), not from the whole readiness read behind `next`. The count and the
 //! instant an offer changes it must be the whole read's. This test makes random writes of every
 //! kind that moves an item in or out of the ready set, in two ledgers and across them, reads
 //! the list after each, and has the list compare its count with the whole read's for every row
@@ -458,4 +458,76 @@ fn an_item_with_both_statuses_is_counted_as_the_whole_read_counts_it() {
     assert!(mismatches.is_empty(), "{mismatches:#?}");
     assert_eq!(ready(&before), 3);
     assert_eq!(ready(&after), 3, "{after}");
+}
+
+/// What each exception's own clause keeps, one shape at a time (review of ledger #5503): each
+/// fails when that clause is dropped, which the random runs do not show.
+#[test]
+fn each_clause_of_the_exceptions_counts_as_the_whole_read_does() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    hooks::COMPARE_READY.store(true, Ordering::SeqCst);
+    let mirror = |fields: &str| {
+        format!("INSERT {{ GRAPH <urn:iki:ledger:graph:alpha> {{ <urn:x:m> a <{NS}Mirror> ; <{NS}linkType> <{NS}blocks> ; <{NS}onItem> ?i ; <{NS}subjectOpen> true {fields} }} }} WHERE {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?i <{NS}number> 2 }} }}")
+    };
+    let blocker = |lost: &str| {
+        format!("DELETE {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a {lost} ?t }} }} INSERT {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a <{NS}blocks> ?b }} }} WHERE {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a <{NS}number> 1 ; {lost} ?t . ?b <{NS}number> 2 }} }}")
+    };
+    let cycle = format!("INSERT {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a <{NS}blocks> ?b . ?b <{NS}blocks> ?a }} }} WHERE {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a <{NS}number> 1 . ?b <{NS}number> 2 }} }}");
+    for (what, update, ready) in [
+        (
+            "a removed link's mirror",
+            mirror(&format!(
+                "; <{NS}mirrorOf> <urn:x:b> ; <{NS}linkPresent> false"
+            )),
+            Some(3),
+        ),
+        (
+            "a mirror naming no subject",
+            mirror(&format!("; <{NS}linkPresent> true")),
+            Some(3),
+        ),
+        (
+            "a present mirror",
+            mirror(&format!(
+                "; <{NS}mirrorOf> <urn:x:b> ; <{NS}linkPresent> true"
+            )),
+            Some(2),
+        ),
+        (
+            "a blocker with no title",
+            blocker(&format!("<{TITLE}>")),
+            Some(2),
+        ),
+        ("a cycle and no ready condition", cycle, None),
+    ] {
+        hooks::READY_MISMATCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let kernel = kernel();
+        for i in 0..3 {
+            sink(
+                &kernel,
+                "urn:iki:ledger:alpha:append",
+                &[("content", &format!("Item {i}"))],
+            );
+        }
+        sink(&kernel, "urn:iki:store:update", &[("content", &update)]);
+        let list = try_as(
+            &kernel,
+            &Capability::root(),
+            Verb::Source,
+            "urn:iki:ledger:ledgers",
+            &[("as", "application/json")],
+        );
+        match ready {
+            Some(n) => {
+                let body: serde_json::Value = serde_json::from_str(&list.unwrap()).unwrap();
+                assert_eq!(body["ledgers"][0]["ready"], n, "{what}");
+            }
+            None => assert!(list.unwrap_err().to_string().contains("cycle"), "{what}"),
+        }
+        let mismatches = hooks::READY_MISMATCHES.lock().unwrap().clone();
+        assert!(mismatches.is_empty(), "{what}: {mismatches:#?}");
+    }
 }
