@@ -179,6 +179,7 @@ fn literal(text: &str) -> String {
 
 /// One old entry of an item's place, as read before the write: the leaf node it sits in, its
 /// member string, and the `orderAt` literal that names both.
+#[derive(Clone)]
 struct Place {
     at: String,
     /// The leaf's set node prefix, `urn:iki:ledger:{ledger}:order:set:{set}:node:`.
@@ -263,11 +264,96 @@ impl Place {
 ///    sets are no longer known to be whole.
 /// 5. Lower the flag (`DELETE DATA`).
 pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -> String {
+    maintenance_for(graph, ledger, id, old, false)
+}
+
+/// The created sets' places of an item that a write may leave alone (round 8 point 3): `old`
+/// holds exactly one place in all-modified and one in all-created, and one in open-modified
+/// exactly when it holds one in open-created, all parsed. Answers the kept places (the created
+/// ones), the moved ones (the modified ones), whether the item stood in the open sets, and the
+/// created key's 17 time digits and number, read back from the all-created member. `None` when
+/// the item must be maintained in full: no key yet, or a place that does not fit.
+fn split_created(ledger: &str, places: &[Place]) -> Option<Kept> {
+    let count = |set: Set| {
+        let base = node(ledger, set, "");
+        places.iter().filter(|p| p.base == base).count()
+    };
+    let (am, om, ac, oc) = (
+        count(Set::AllModified),
+        count(Set::OpenModified),
+        count(Set::AllCreated),
+        count(Set::OpenCreated),
+    );
+    if am != 1 || ac != 1 || om > 1 || om != oc || am + om + ac + oc != places.len() {
+        return None;
+    }
+    let created_base = [
+        node(ledger, Set::AllCreated, ""),
+        node(ledger, Set::OpenCreated, ""),
+    ];
+    let all_created = places
+        .iter()
+        .find(|p| p.base == created_base[0])
+        .expect("counted above");
+    let key = format!("{}{}", all_created.digits, all_created.rest);
+    let (time, rest) = (key.get(..17)?, key.get(17..)?);
+    let inverted = rest.get(..18)?;
+    if !time.bytes().all(|b| b.is_ascii_digit()) || !inverted.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let number = 999_999_999_999_999_999u64 - inverted.parse::<u64>().ok()?;
+    let moved = places.iter().filter(|p| !created_base.contains(&p.base));
+    Some(Kept {
+        moved: moved.cloned().collect(),
+        open: oc == 1,
+        time: time.to_string(),
+        number,
+    })
+}
+
+/// What [`split_created`] answers.
+struct Kept {
+    moved: Vec<Place>,
+    open: bool,
+    time: String,
+    number: u64,
+}
+
+/// [`maintenance`], leaving the two created sets alone when `light` and the item's place allows
+/// it (round 8 point 3; see [`split_created`]).
+///
+/// ★ **Why a write may leave them.** An item's key in a created set is its `created`, its
+/// `number` and its IRI, none of which a write changes, and it stands in open-created exactly
+/// while its status is open. So a write that does not change the status leaves both created
+/// members exactly where they are, and maintaining them only copies their minute leaves through
+/// the store's scoped door (the prune lists each old leaf to see whether it empties): a comment
+/// on one item of a bulk import copied the import's whole minute. `update_in` asks for the
+/// light form unless the writer sent through `StoreClient::update_moving`, which every writer
+/// that may change a status does (close, reopen, a state move, delete, import); an item whose
+/// place does not fit (no key yet, a set missing) is maintained in full either way.
+///
+/// ★ **And the safety net, so a writer that changes them anyway can never leave the marker
+/// over a wrong set.** The light form's marker step also clears the marker when, after the
+/// write, the item is not keyed in all-modified (so it lost its key or is gone), or its status's
+/// openness, its `number` or its `created` digits differ from the created places left in place.
+/// A writer that changes the status by a variable predicate (a copy) therefore clears the
+/// marker instead of moving the item: slow, never wrong.
+pub(crate) fn maintenance_for(
+    graph: &str,
+    ledger: &str,
+    id: &str,
+    old: &[String],
+    light: bool,
+) -> String {
     let item = format!("urn:iki:ledger:{ledger}:item:{id}");
     let subject = item_subject(ledger, id);
     let g = |body: &str| format!("GRAPH <{graph}> {{ {body} }}");
     let flag = format!("<{subject}> <{ORDER_GUARD}> true");
     let places: Option<Vec<Place>> = old.iter().map(|at| Place::parse(ledger, at)).collect();
+    let kept = places
+        .as_deref()
+        .filter(|_| light)
+        .and_then(|p| split_created(ledger, p));
     let mut ops = Vec::new();
     // An entry this crate did not write (unparsable) never matches: the flag stays down, and
     // step 4 clears the marker.
@@ -286,7 +372,11 @@ pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -
                 listed.join(", ")
             )
         };
-        let removed: String = places
+        // In the light form only the modified sets' entries move; the created ones stay.
+        let moving: &[Place] = kept
+            .as_ref()
+            .map_or(places.as_slice(), |k| k.moved.as_slice());
+        let removed: String = moving
             .iter()
             .map(|p| {
                 format!(
@@ -308,19 +398,44 @@ pub(crate) fn maintenance(graph: &str, ledger: &str, id: &str, old: &[String]) -
             g(&format!("{present}{extra}"))
         ));
         // 2. The empty edges on the old paths, in one operation.
-        if !places.is_empty() {
-            ops.push(prune(&g, &flag, places));
+        if !moving.is_empty() {
+            ops.push(prune(&g, &flag, moving));
         }
     }
-    ops.push(insert(&g, &flag, ledger, &item, &subject));
+    let sets: &[Set] = if kept.is_some() {
+        &[Set::AllModified, Set::OpenModified]
+    } else {
+        &[
+            Set::AllModified,
+            Set::OpenModified,
+            Set::AllCreated,
+            Set::OpenCreated,
+        ]
+    };
+    ops.push(insert(&g, &flag, ledger, &item, &subject, sets));
     // 4. The marker.
     let marker = marker(ledger);
+    let unkept = match &kept {
+        None => String::new(),
+        // The light form's safety net: keyed in all-modified, and the created places left in
+        // place still say the item's openness, number and created digits.
+        Some(k) => format!(
+            " || NOT EXISTS {{ <{subject}> <{ORDER_AT}> ?am FILTER(STRSTARTS(?am, {am})) }} \
+             || NOT EXISTS {{ <{item}> <{NS}status> ?st ; <{NS}number> ?nn ; <{DCT}created> ?cr \
+               FILTER((?st = <{NS}open>) = {open} && STR(?nn) = \"{number}\" \
+               && SUBSTR(CONCAT(REPLACE(STR(?cr), \"[^0-9]\", \"\"), \"000\"), 1, 17) = \"{time}\") }}",
+            am = literal(&node(ledger, Set::AllModified, "")),
+            open = k.open,
+            number = k.number,
+            time = k.time,
+        ),
+    };
     ops.push(format!(
         "DELETE {{ {} }} WHERE {{ {} }}",
         g(&format!("<{marker}> <{VALID}> ?valid")),
         g(&format!(
             "<{marker}> <{VALID}> ?valid FILTER(NOT EXISTS {{ {flag} }} || \
-             (EXISTS {{ <{item}> a <{NS}Item> }} && NOT EXISTS {{ <{subject}> <{ORDER_AT}> ?anyAt }}))"
+             (EXISTS {{ <{item}> a <{NS}Item> }} && NOT EXISTS {{ <{subject}> <{ORDER_AT}> ?anyAt }}){unkept})"
         ))
     ));
     // 5. Lower the flag: data, so it costs no algebra.
@@ -399,7 +514,19 @@ fn insert(
     ledger: &str,
     item: &str,
     subject: &str,
+    sets: &[Set],
 ) -> String {
+    let rows: String = sets
+        .iter()
+        .map(|set| {
+            format!(
+                "(\"{}\" {} {}) ",
+                set.name(),
+                set.descending(),
+                matches!(set, Set::AllModified | Set::AllCreated)
+            )
+        })
+        .collect();
     let xsd_integer = "<http://www.w3.org/2001/XMLSchema#integer>";
     let pad = |var: &str, width: usize| {
         format!(
@@ -419,9 +546,7 @@ fn insert(
             "{flag} . \
              <{item}> a <{NS}Item> ; <{NS}number> ?number ; <{NS}status> ?status ; \
              <{DCT}created> ?created ; <{DCT}modified> ?modified . \
-             VALUES (?set ?descending ?all) {{ (\"all-modified\" true true) \
-             (\"open-modified\" true false) (\"all-created\" false true) \
-             (\"open-created\" false false) }} \
+             VALUES (?set ?descending ?all) {{ {rows}}} \
              FILTER(?all || ?status = <{NS}open>) \
              FILTER({created_ok} && {modified_ok} && {number_ok}) \
              FILTER NOT EXISTS {{ VALUES ?p {{ <{DCT}created> <{DCT}modified> <{NS}number> <{NS}status> }} \

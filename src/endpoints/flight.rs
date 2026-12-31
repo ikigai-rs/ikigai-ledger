@@ -661,8 +661,9 @@ impl StateEndpoint {
             if let Some(token) = token {
                 event.push_str(&token.triples(&answer, now));
             }
+            // Maintained in full (round 8 point 3): a state move may change the status.
             client
-                .update(
+                .update_moving(
                     &super::batch(&[
                         cas(client, &item.iri, from, to, &receipt, &event, claimed, now),
                         // The move's item revision (ledger #4199), once its event is in.

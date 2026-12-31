@@ -598,7 +598,7 @@ impl Endpoint for ImportEndpoint {
                     ikigai_store::limits::MAX_SPARQL_BYTES
                 )));
             }
-            guarded_update(&client, &[&item.iri], &update).await?;
+            guarded_update_moving(&client, &[&item.iri], &update).await?;
             let count = recorded(&client, &new).await?;
             // A delete between the update and the count removes the events too.
             still_live(&client, &item.iri).await?;

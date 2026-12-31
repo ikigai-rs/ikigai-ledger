@@ -338,6 +338,13 @@ impl<'a, 'i> StoreClient<'a, 'i> {
         update_in(self.inv, &self.ledger.graph(), update, items).await
     }
 
+    /// [`update`](Self::update) for a write that removes or moves its items by variable
+    /// predicates (the delete's live commit, which takes every quad its selector matches): its
+    /// items are maintained in all four ordered sets whatever its text spells (round 8 point 3).
+    pub(crate) async fn update_moving(&self, update: &str, items: &[&str]) -> Result<()> {
+        update_with(self.inv, &self.ledger.graph(), update, items, true).await
+    }
+
     /// Apply a SPARQL UPDATE to this ledger's **graveyard**.
     ///
     /// ★ A second method rather than a graph argument, for the reason [`in_graph`] gives:
@@ -392,6 +399,17 @@ pub(crate) async fn update_in(
     update: &str,
     items: &[&str],
 ) -> Result<()> {
+    update_with(inv, graph, update, items, false).await
+}
+
+/// [`update_in`]; `full` maintains all four ordered sets whatever the update's text spells.
+async fn update_with(
+    inv: &Invocation<'_>,
+    graph: &str,
+    update: &str,
+    items: &[&str],
+    full: bool,
+) -> Result<()> {
     // ★ The one choke point of every ledger write (ledger #4995). With the switch ON, a write
     // whose writer passes its item IRIs maintains their members in the SAME update, after its own
     // operations (`crate::order::maintenance`); a write that names no item, or more than
@@ -439,11 +457,18 @@ pub(crate) async fn update_in(
             let Some(places) = places else {
                 return send_update(inv, graph, &cleared).await;
             };
+            // ★ A write that does not change its items' status leaves the created sets alone
+            // (round 8 point 3, `crate::order::maintenance_for`): their keys never change, and an
+            // item's openness changes only with its status. A writer that may change a status
+            // says so through `StoreClient::update_moving`. The light form carries a safety net
+            // that clears the marker if a status changed anyway, so a writer that should have
+            // said so leaves the listing slow, never wrong.
+            let light = !full;
             let tail = items
                 .iter()
                 .map(|id| {
                     let old = places.get(id).map(Vec::as_slice).unwrap_or(&[]);
-                    crate::order::maintenance(graph, ledger, id, old)
+                    crate::order::maintenance_for(graph, ledger, id, old, light)
                 })
                 .collect::<Vec<_>>()
                 .join(" ;\n");

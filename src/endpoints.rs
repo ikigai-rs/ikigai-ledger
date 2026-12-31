@@ -1478,6 +1478,21 @@ async fn guarded_update(client: &StoreClient<'_, '_>, items: &[&str], update: &s
     Ok(())
 }
 
+/// [`guarded_update`] for a write that may change its items' status (a close, a reopen, an
+/// import's replay): their places are maintained in all four ordered sets, the created ones
+/// included (round 8 point 3, `StoreClient::update_moving`).
+pub(crate) async fn guarded_update_moving(
+    client: &StoreClient<'_, '_>,
+    items: &[&str],
+    update: &str,
+) -> Result<()> {
+    client.update_moving(update, items).await?;
+    for item in items {
+        still_live(client, item).await?;
+    }
+    Ok(())
+}
+
 /// `NotFound` naming the in-flight delete when `item` is not a live item now.
 async fn still_live(client: &StoreClient<'_, '_>, item: &str) -> Result<()> {
     if client
@@ -5096,8 +5111,10 @@ async fn delete_item(
         // makes it fragile enough to say out loud.
         // The selector's `PREFIX`es open the request, once: the store's parser takes a
         // prologue before the first operation only, not after a `;`.
+        // Maintained in full (round 8 point 3): the removal takes the item's quads by the
+        // selector's variable predicates, status included, without spelling it.
         client
-            .update(&format!(
+            .update_moving(&format!(
                 "{}{}",
                 selector.prologue(),
                 batch(&[
@@ -7192,7 +7209,7 @@ impl CloseEndpoint {
                 }
                 .close(&item.short()));
             }
-            match guarded_update(client, &[&item.iri], &update).await {
+            match guarded_update_moving(client, &[&item.iri], &update).await {
                 Err(error) if gate.checked() => {
                     return Err(condition::over_the_bound(&item, error))
                 }
@@ -7572,7 +7589,7 @@ impl ReopenEndpoint {
                 &who,
                 claimed,
             );
-            guarded_update(
+            guarded_update_moving(
                 client,
                 &[&item.iri],
                 &batch(&[
