@@ -1815,7 +1815,10 @@ digests would differ and the delete would refuse with the item whole, never remo
 same handshake with a purge (ledger #2779) holds over batches: the delete looks for a purge's mark
 after its last batch, and takes its whole archive back, batch by batch, if it finds one. Session
 summaries move the same way: every batch is in the graveyard before any is removed from the
-session graph, so a stop leaves them in one graph or both, never in neither.
+session graph, so a stop leaves them in one graph or both, never in neither. Every batch that holds
+a quad of a comment, an event or a summary also holds the edge that names its item, and a removal in
+batches takes those edges last: a purge finds a dependent by that edge alone, so whatever a stop
+leaves behind, the next purge destroys.
 
 ### What a close and a reopen cost: the item, not the ledger's closed history
 
@@ -1880,8 +1883,8 @@ one update, so it is atomic. Since ledger #5513 a recoverable delete's archive i
 under the store's 1 MiB bound, and its commit spells no quad: it lists the dependents twice (to
 check them and to remove them), each under a `PREFIX` for its namespace (about 35 bytes), and checks
 that they are exactly the ones read by a count and a digest of their IRIs rather than a third list.
-So an item deletes up to about 15,000 dependents, whatever their text; 10,000 comments are tested
-(`tests/delete_past_limit.rs`).
+So an item deletes with 10,000 dependents, whatever their text (tested in
+`tests/delete_past_limit.rs`); 14,000 were refused.
 
 ⚠ **The graveyard is touched first and the live graph last, deliberately: the live graph is
 the commit point.** Every read here looks at the live graph and none looks at the graveyard,
@@ -2883,12 +2886,13 @@ is refused with a sentence naming its bound:
   for an item with any number of comments and events (500 are tested); 0.18.0's first form fell
   back to copying the whole graph past 250 and was refused there (see "What a delete and a purge
   cost").
-- **An item's text and comments no longer bound its delete** (ledger #5513). Through 0.28.6 a
+- **An item's delete is bounded by reading it, at 16 MiB, and no longer at 1 MiB** (ledger #5513). Through 0.28.6 a
   delete inlined every quad it moved into one update, about 3 KB an event, and the store takes
   1 MiB: an item with more than about 340 events, or about 1 MiB of comments, could not be deleted.
   Now the archive is written in batches and the commit carries a digest instead of the quads, so
-  what bounds a delete is the list of the item's dependents in its commit, about 15,000. A purge
-  inlines nothing, and took an item of 5,000 events in a graph inside the copy bound.
+  what bounds a delete is the list of the item's dependents in its commit (10,000 fit, 14,000 were
+  refused), and the store's 16 MiB bound on an answer to any caller but root: an item with 20
+  comments of 900 KB is refused, by a delete and by a purge, and stays whole. A purge inlines no text, and took an item of 5,000 events in a graph inside the copy bound.
 - **An item with somewhere between 5,000 and 7,500 events cannot show its history.** The answer
   passes the store's 16 MiB bound for an ordinary caller. A query with `LIMIT` still reads them. At
   30,000 events on one item, a delete and a purge refuse on the same bound.

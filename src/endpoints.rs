@@ -102,7 +102,7 @@
 //! because they are correct and because the day a read stops going through the store is the
 //! day they become load-bearing, but do not read that list as what keeps the cache honest.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -4197,16 +4197,16 @@ impl Selector {
     /// `refuse_unnamed`, the removal instead matches nothing at all while such a dependent exists,
     /// and its caller reads again.
     ///
-    /// `except` names a predicate of the item's own quads the removal leaves: the transient
-    /// marker a guarded commit writes in the same update (see `condition::Gate::open_op`),
-    /// which its last operation removes.
+    /// `except` is one quad of the item's own the removal leaves, by its predicate and object: the
+    /// transient marker a guarded commit writes in the same update (see
+    /// `condition::Gate::open_op`), which its last operation removes.
     fn removal(
         &self,
         client: &StoreClient<'_, '_>,
         graph: LedgerGraph,
         guard: &str,
         refuse_unnamed: bool,
-        except: Option<&str>,
+        except: Option<(&str, &str)>,
     ) -> String {
         match self {
             Selector::Narrow {
@@ -4214,7 +4214,7 @@ impl Selector {
             } => {
                 let mut template = format!("{item} ?p0 ?o0 . ?s1 ?p1 {item} .");
                 let own = match except {
-                    Some(predicate) => format!("FILTER(?p0 != <{predicate}>)"),
+                    Some((p, o)) => format!("FILTER(?p0 != <{p}> || ?o0 != <{o}>)"),
                     None => String::new(),
                 };
                 let mut branches = vec![
@@ -4258,8 +4258,8 @@ impl Selector {
             }
             Selector::Whole { item } => {
                 let except = match except {
-                    Some(predicate) => {
-                        format!("FILTER(?s != {item} || ?p != <{predicate}>)")
+                    Some((p, o)) => {
+                        format!("FILTER(?s != {item} || ?p != <{p}> || ?o != <{o}>)")
                     }
                     None => String::new(),
                 };
@@ -4453,6 +4453,76 @@ fn data_batches(data: &str, budget: usize) -> Vec<String> {
     batches
 }
 
+/// The subject of one line of [`rows_as_data`], and whether the line is the edge that makes that
+/// subject a dependent of `item` ([`Selector::dependent_pattern`]). An IRI holds no space, so the
+/// first space ends the subject.
+fn dependent_edge<'d>(line: &'d str, item: &str) -> (&'d str, bool) {
+    let (subject, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let edge = [v::ON_ITEM, v::SESSION_ITEM, v::WAITS_ON]
+        .iter()
+        .any(|p| rest == format!("<{p}> <{item}> ."));
+    (subject, edge)
+}
+
+/// The batches of an `INSERT DATA`: [`data_batches`], but each batch that holds a quad of a
+/// dependent of `item` also holds that dependent's edge to the item, repeated when its quads
+/// are split over two.
+///
+/// ★ A purge finds a dependent in the graveyard by that edge and by nothing else. Without the
+/// repeat, a comment whose text went in one batch and whose `onItem` was to go in the next stayed
+/// in the graveyard for good when the delete stopped between the two and the item was then purged.
+/// Repeated rather than only written first, because a purge between two batches takes the
+/// edges it finds away.
+fn insert_batches(item: &str, data: &str, budget: usize) -> Vec<String> {
+    let mut edges: BTreeMap<&str, String> = BTreeMap::new();
+    for line in data.lines() {
+        if let (subject, true) = dependent_edge(line, item) {
+            let of = edges.entry(subject).or_default();
+            of.push_str(line);
+            of.push('\n');
+        }
+    }
+    let mut batches = Vec::new();
+    let mut batch = String::new();
+    // The subject whose edge the batch in hand already holds: the rows are sorted by subject.
+    let mut named = None;
+    for line in data.lines() {
+        let (subject, edge) = dependent_edge(line, item);
+        let all = edges.get(subject).map_or("", String::as_str);
+        let mut lead = if named == Some(subject) { "" } else { all };
+        let own = if edge { 0 } else { line.len() + 1 };
+        if !batch.is_empty() && batch.len() + lead.len() + own > budget {
+            batches.push(std::mem::take(&mut batch));
+            lead = all;
+        }
+        batch.push_str(lead);
+        if !edge {
+            batch.push_str(line);
+            batch.push('\n');
+        }
+        named = Some(subject);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+/// The batches of a `DELETE DATA`: every dependent's edge to `item` last, so a stop between two
+/// leaves no quad that the next clear cannot find (see [`insert_batches`]).
+fn delete_batches(item: &str, data: &str, budget: usize) -> Vec<String> {
+    let (edges, rest): (Vec<&str>, Vec<&str>) =
+        data.lines().partition(|line| dependent_edge(line, item).1);
+    data_batches(&[rest, edges].concat().join("\n"), budget)
+}
+
+/// Which way [`write_data`] writes.
+#[derive(Clone, Copy)]
+enum DataOp {
+    Insert,
+    Delete,
+}
+
 /// Where [`write_data`] writes.
 #[derive(Clone, Copy)]
 enum DataGraph {
@@ -4462,16 +4532,22 @@ enum DataGraph {
     Session,
 }
 
-/// `INSERT DATA` or `DELETE DATA` (`op`) of `data` into `graph`, as several updates each under
-/// the store's bound (ledger #5513). Each batch is a set operation and re-runnable, so a stop
-/// between two leaves a part written that the next run writes again or takes back.
+/// `INSERT DATA` or `DELETE DATA` (`op`) of `data`, quads of `item` and its dependents, into
+/// `graph`, as several updates each under the store's bound (ledger #5513). Each batch is a set
+/// operation and re-runnable, so a stop between two leaves a part written that the next run
+/// writes again or takes back, and that a purge finds whole ([`insert_batches`]).
 async fn write_data(
     client: &StoreClient<'_, '_>,
     graph: DataGraph,
-    op: &str,
+    op: DataOp,
+    item: &str,
     data: &str,
 ) -> Result<()> {
-    for batch in data_batches(data, DATA_BATCH_BYTES) {
+    let (op, batches) = match op {
+        DataOp::Insert => ("INSERT DATA", insert_batches(item, data, DATA_BATCH_BYTES)),
+        DataOp::Delete => ("DELETE DATA", delete_batches(item, data, DATA_BATCH_BYTES)),
+    };
+    for batch in batches {
         match graph {
             DataGraph::Deleted => {
                 client
@@ -4708,12 +4784,19 @@ async fn delete_item(
                     .filter(|line| !now_read.contains(line))
                     .map(|line| format!("{line}\n"))
                     .collect();
-                write_data(client, DataGraph::Deleted, "DELETE DATA", &stale).await?;
+                write_data(
+                    client,
+                    DataGraph::Deleted,
+                    DataOp::Delete,
+                    &item.iri,
+                    &stale,
+                )
+                .await?;
             }
             // In batches, each under the store's bound (ledger #5513): an item whose text passes
             // 1 MiB cannot be archived in one update. A stop between two batches leaves part of
             // an archive no reader sees, and the item whole in the live graph.
-            write_data(client, DataGraph::Deleted, "INSERT DATA", &data).await?;
+            write_data(client, DataGraph::Deleted, DataOp::Insert, &item.iri, &data).await?;
             // ★ The commit decides inside the write (ledger #2780): it removes what the selector
             // matches, and only while the item is live and that is exactly the quads read and
             // archived, by count and digest (ledger #5513). A write that landed after the read
@@ -4741,7 +4824,7 @@ async fn delete_item(
                     LedgerGraph::Live,
                     &held,
                     false,
-                    Some(v::CONDITION_HELD),
+                    Some((v::CONDITION_HELD, &marker)),
                 )
             } else {
                 selector.removal(client, LedgerGraph::Live, &snapshot, false, None)
@@ -4851,7 +4934,7 @@ async fn delete_item(
             let fresh = require_item(client, &item.iri).await?;
             if !g.matches(&fresh) {
                 if let Some(data) = &archive {
-                    write_data(client, DataGraph::Deleted, "DELETE DATA", data).await?;
+                    write_data(client, DataGraph::Deleted, DataOp::Delete, &item.iri, data).await?;
                 }
                 return Err(g.miss(client, &item.iri, "deleted", None, None).await?);
             }
@@ -4891,7 +4974,14 @@ async fn delete_item(
             ))
             .await?;
         if purged {
-            write_data(client, DataGraph::Deleted, "DELETE DATA", &archived_here).await?;
+            write_data(
+                client,
+                DataGraph::Deleted,
+                DataOp::Delete,
+                &item.iri,
+                &archived_here,
+            )
+            .await?;
         }
     }
     if destroy {
@@ -5005,11 +5095,11 @@ async fn purge_archived(
 /// `session::SessionsEndpoint::sink`). The summaries are not in the tombstone's quad count or
 /// hash, which describe the ledger graph.
 async fn move_summaries(client: &StoreClient<'_, '_>, item: &str, destroy: bool) -> Result<String> {
-    let item = sparql::iri(item, "item")?;
+    let term = sparql::iri(item, "item")?;
     let rows = client
         .select_session(&format!(
             "SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
-            client.in_session_graph(&format!("?s <{}> {item} . ?s ?p ?o", v::SESSION_ITEM))
+            client.in_session_graph(&format!("?s <{}> {term} . ?s ?p ?o", v::SESSION_ITEM))
         ))
         .await?;
     if rows.is_empty() {
@@ -5019,9 +5109,9 @@ async fn move_summaries(client: &StoreClient<'_, '_>, item: &str, destroy: bool)
     // ★ In batches (ledger #5513), and every one archived before any is removed: a stop in
     // between leaves the summaries in the session graph, or in both graphs, never in neither.
     if !destroy {
-        write_data(client, DataGraph::Deleted, "INSERT DATA", &data).await?;
+        write_data(client, DataGraph::Deleted, DataOp::Insert, item, &data).await?;
     }
-    write_data(client, DataGraph::Session, "DELETE DATA", &data).await?;
+    write_data(client, DataGraph::Session, DataOp::Delete, item, &data).await?;
     Ok(if destroy { String::new() } else { data })
 }
 

@@ -12,7 +12,9 @@
   comments at 1,971,849. Nothing was lost; the item stayed. Now:
   - the archive is written in batches, each under the bound, the graveyard first and the live
     graph last as before, so a stop after any batch leaves the item whole and readable, and a
-    second delete finishes the job;
+    second delete finishes the job. Every batch that holds a quad of a comment, an event or a
+    session summary also holds the edge that names its item, and a removal in batches takes those
+    edges last, so a purge after a stop finds everything the stopped delete wrote;
   - the commit spells no quad. Its `WHERE` has the store compute the count of what the item's
     selector matches and a SHA-256 over each quad's hash (subject, predicate, object with its
     kind, datatype and language tag), sorted, and its `DELETE` removes what the selector matches
@@ -22,13 +24,17 @@
     order would make the digests differ, and the delete would refuse with the item whole, never
     remove too much. "No dependent it did not read" is checked the same way, by a count and a
     digest of the dependents' IRIs, and the list of dependents is written under a `PREFIX` per
-    namespace, so the commit is a few hundred bytes plus about 70 bytes a dependent: about
-    15,000 dependents fit, whatever their text;
+    namespace, so the commit is a few hundred bytes plus 70 to 76 bytes a dependent: 10,000
+    dependents fit and 14,000 were refused, whatever their text;
   - every other place that spelled stored text into one update is batched too: the retry's
     removal of the stale part of an earlier archive, the take-back after a guarded miss, the
     take-back when a purge marked the item, and both halves of moving the item's session
     summaries. Summaries leave the session graph only after all of them are in the graveyard,
     and the check for a purge's mark still comes after the last batch.
+
+  What still bounds a delete and a purge is reading the item: the store refuses an answer over
+  16 MiB to any caller but root, so an item whose text and comments pass that (20 comments of
+  900 KB) is refused, whole, as before.
 
   One path for every size. A recoverable delete, release build, median of 15 each in a fresh
   ledger (`cargo test --release --test delete_past_limit -- --ignored --nocapture measure`): 5

@@ -43,10 +43,12 @@ enum Act {
 }
 
 /// The hook's plan: what to do at the n-th write to the graveyard (1-based), and at the
-/// delete's commit in the live graph. Each fires once.
+/// delete's commit in the live graph. Each fires once. And how many writes to the session graph
+/// pass before every later one is refused.
 #[derive(Default)]
 struct Plan {
     at_graveyard_write: Option<(usize, Act)>,
+    session_writes_left: Option<usize>,
     at_commit: Option<Act>,
 }
 
@@ -97,6 +99,15 @@ impl Endpoint for HookedEndpoint {
                 match &plan.at_graveyard_write {
                     Some((at, _)) if *at == n => plan.at_graveyard_write.take().map(|(_, a)| a),
                     _ => None,
+                }
+            } else if graph == SESSIONS {
+                match &mut self.hooks.plan.lock().unwrap().session_writes_left {
+                    Some(0) => Some(Act::Stop),
+                    Some(left) => {
+                        *left -= 1;
+                        None
+                    }
+                    None => None,
                 }
             } else if graph == LIVE
                 && inv
@@ -420,6 +431,48 @@ fn a_comment_written_before_the_commit_is_archived_not_lost() {
     );
 }
 
+/// ★ The digest alone stands between these writes and a loss: neither gives the item a new
+/// dependent, which the commit checks apart. A link from another item adds one edge, and a title
+/// changed out of band leaves even the count of quads as it was. Each lands just before the commit,
+/// and what it wrote is archived.
+#[test]
+fn a_write_that_adds_no_dependent_before_the_commit_is_archived_not_lost() {
+    let link = request(
+        Verb::Sink,
+        "urn:iki:ledger:link",
+        &[("item", "#2"), ("content", "#1"), ("type", "related")],
+    );
+    let title = "http://purl.org/dc/terms/title";
+    let retitle = |item: &str| {
+        let update = format!(
+            "DELETE {{ GRAPH <{LIVE}> {{ <{item}> <{title}> ?t }} }} \
+             INSERT {{ GRAPH <{LIVE}> {{ <{item}> <{title}> \"raced\" }} }} \
+             WHERE {{ GRAPH <{LIVE}> {{ <{item}> <{title}> ?t }} }}"
+        );
+        request(
+            Verb::Sink,
+            "urn:iki:store:graph-update",
+            &[("graph", LIVE), ("content", &update)],
+        )
+    };
+    for linked in [true, false] {
+        let (cell, hooks) = hooked();
+        let kernel = cell.get().unwrap();
+        let item = append_iri(kernel, "A raced item", &[]);
+        append(kernel, "Another", &[]);
+        let racer = if linked { link.clone() } else { retitle(&item) };
+        hooks.plan.lock().unwrap().at_commit = Some(Act::Before(racer));
+        try_verb(kernel, Verb::Delete, "urn:iki:ledger:item:1", &[]).expect("delete");
+        let archived = quads_of(kernel, GRAVEYARD, &item);
+        let wrote = if linked { "#related\"" } else { "\"raced\"" };
+        assert!(
+            archived.iter().any(|q| q.contains(wrote)),
+            "linked {linked}: {archived:#?}"
+        );
+        assert!(quads_of(kernel, LIVE, &item).is_empty());
+    }
+}
+
 /// ★ A purge that runs between two archive batches leaves nothing of the item in the graveyard
 /// (ledger #2779's handshake, over batches: the delete checks for the purge's mark after its
 /// LAST batch).
@@ -451,6 +504,145 @@ fn a_purge_between_two_archive_batches_leaves_nothing_in_the_graveyard() {
     assert_eq!(graphs_holding(kernel, SECRET).matches("urn:iki").count(), 0);
     let left = quads_of(kernel, LIVE, &item);
     assert!(left.is_empty(), "left live: {left:#?}");
+}
+
+/// How many quads `graph` holds, whatever they hang from: a quad of a comment whose `onItem` is
+/// gone is one that [`quads_of`] cannot see.
+fn size_of(kernel: &Kernel, graph: &str) -> usize {
+    let json: serde_json::Value = serde_json::from_str(&select(
+        kernel,
+        &format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{graph}> {{ ?s ?p ?o }} }}"),
+    ))
+    .expect("the store answers JSON");
+    json["results"]["bindings"].as_array().unwrap().len()
+}
+
+/// ★ A delete that stopped after any archive batch, and then a purge of the item, still live:
+/// nothing at all is left in the graveyard. A purge finds a comment there by its `onItem` alone,
+/// so a batch that held a comment's text and not that edge left the text there for good.
+#[test]
+fn a_purge_after_a_stop_between_two_batches_leaves_nothing_in_the_graveyard() {
+    // Sizes that move the end of the first batch through every quad of a comment.
+    for size in (700..760).step_by(3) {
+        let (cell, hooks) = hooked();
+        let kernel = cell.get().unwrap();
+        let item = append_iri(kernel, "Many comments", &[]);
+        let mut data = String::new();
+        for k in 0..900 {
+            data.push_str(&format!(
+                "<urn:iki:ledger:default:comment:01JZ8Q3V7M2K9X4T6R5B{k:06}> a <{NS}Comment> ; \
+                 <{NS}onItem> <{item}> ; <{NS}body> \"{SECRET} {}\" ; <{NS}itemRevision> {k} .\n",
+                "s".repeat(size)
+            ));
+        }
+        write_store(kernel, LIVE, &data);
+        write_store(
+            kernel,
+            LIVE,
+            &data.replace("comment:01JZ8Q3V", "comment:01KZ8Q3V"),
+        );
+        let at = hooks.graveyard_writes.load(Ordering::SeqCst);
+        hooks.plan.lock().unwrap().at_graveyard_write = Some((at + 2, Act::Stop));
+        try_verb(kernel, Verb::Delete, "urn:iki:ledger:item:1", &[]).expect_err("stopped");
+        assert!(size_of(kernel, GRAVEYARD) > 0, "one batch was archived");
+        delete(kernel, "urn:iki:ledger:purge", &[("content", "1")]);
+        assert_eq!(size_of(kernel, GRAVEYARD), 0, "comments of {size} bytes");
+    }
+}
+
+/// ★ A purge that ran before a later batch took the edges the first one wrote, so every batch
+/// carries its own: a delete that then stopped before taking its archive back leaves only quads
+/// a second purge finds.
+#[test]
+fn a_stop_after_a_purge_between_two_batches_leaves_only_what_a_purge_finds() {
+    let (cell, hooks) = hooked();
+    let kernel = cell.get().unwrap();
+    let item = append_iri(kernel, "One event over two batches", &[]);
+    // `onItem` sorts between them: the first batch ends after it, and the reason goes in the
+    // second.
+    write_store(
+        kernel,
+        LIVE,
+        &format!(
+            "<urn:x:event> <{NS}onItem> <{item}> ; <{NS}body> \"{}\" .",
+            "s".repeat(600_000)
+        ),
+    );
+    write_store(
+        kernel,
+        LIVE,
+        &format!(
+            "<urn:x:event> <{NS}reason> \"{SECRET} {}\" .",
+            "s".repeat(600_000)
+        ),
+    );
+    let at = hooks.graveyard_writes.load(Ordering::SeqCst);
+    hooks.plan.lock().unwrap().at_graveyard_write = Some((
+        at + 2,
+        Act::Before(request(
+            Verb::Delete,
+            "urn:iki:ledger:purge",
+            &[("content", "1")],
+        )),
+    ));
+    hooks.plan.lock().unwrap().at_commit = Some(Act::Stop);
+    try_verb(kernel, Verb::Delete, "urn:iki:ledger:item:1", &[]).expect_err("stopped");
+    assert!(size_of(kernel, GRAVEYARD) > 0, "the second batch landed");
+    delete(kernel, "urn:iki:ledger:purge", &[("content", "1")]);
+    assert_eq!(size_of(kernel, GRAVEYARD), 0);
+}
+
+/// ★ A purge that stopped between two batches of an item's session summaries: a second purge
+/// finds the rest, because a summary's edge to its item goes last.
+#[test]
+fn a_stop_while_summaries_are_removed_leaves_only_what_a_purge_finds() {
+    let (cell, hooks) = hooked();
+    let kernel = cell.get().unwrap();
+    let item = append_iri(kernel, "An item with long sessions", &[]);
+    for k in 0..3 {
+        // A predicate that sorts after `sessionItem`, so a batch may end between the two.
+        write_store(
+            kernel,
+            SESSIONS,
+            &format!(
+                "<urn:iki:ledger:default:session:long{k}> <{NS}sessionItem> <{item}> ; \
+                 <{NS}workerName> \"{}\" .",
+                "y".repeat(500_000)
+            ),
+        );
+    }
+    hooks.plan.lock().unwrap().session_writes_left = Some(1);
+    let purge = [("content", "1")];
+    try_verb(kernel, Verb::Delete, "urn:iki:ledger:purge", &purge).expect_err("stopped");
+    assert!(size_of(kernel, SESSIONS) > 0, "stopped between two batches");
+    hooks.plan.lock().unwrap().session_writes_left = None;
+    delete(kernel, "urn:iki:ledger:purge", &purge);
+    assert_eq!(size_of(kernel, SESSIONS), 0);
+}
+
+/// ★ No summary leaves the session graph before every one is in the graveyard: a delete stopped
+/// between two batches of them leaves each quad in one graph or both.
+#[test]
+fn a_stop_while_summaries_are_archived_loses_none() {
+    let (cell, hooks) = hooked();
+    let kernel = cell.get().unwrap();
+    let item = append_iri(kernel, "An item with long sessions", &[]);
+    for k in 0..3 {
+        write_store(
+            kernel,
+            SESSIONS,
+            &format!(
+                "<urn:iki:ledger:default:session:long{k}> <{NS}sessionItem> <{item}> ; \
+                 <{NS}machineName> \"m{k} {}\" .",
+                "y".repeat(500_000)
+            ),
+        );
+    }
+    let at = hooks.graveyard_writes.load(Ordering::SeqCst);
+    // The item's own archive is one write, and its summaries are the next two.
+    hooks.plan.lock().unwrap().at_graveyard_write = Some((at + 3, Act::Stop));
+    try_verb(kernel, Verb::Delete, "urn:iki:ledger:item:1", &[]).expect_err("stopped");
+    assert_eq!(size_of(kernel, SESSIONS), 6, "none removed yet");
 }
 
 /// ★ Session summaries over 1 MiB for one item move whole: into the graveyard, out of the
