@@ -10354,18 +10354,31 @@ async fn dispatch_ready(
 
 /// How many items an unfiltered `next` with no waiter would find ready, and when an offer
 /// changes that: `dispatch_ready(.., &Filter::default(), now, false, None, ..)`'s count and
-/// instant, from small reads (ledger #5467, [`select::ready_iris`]). When those cannot decide,
+/// instant, from small reads (ledger #5467): the open subjects less those held back (ledger
+/// #5503, [`select::ready_exceptions`]), less the ready ones offered. When those cannot decide,
 /// the whole read answers, with its refusals.
 async fn ready_count(
     client: &StoreClient<'_, '_>,
     now: u64,
     kinds: &[crate::condition::EvidenceKind],
 ) -> Result<(usize, Option<u64>)> {
-    let small = match select::ready_iris(client, kinds).await? {
-        Some(mut ready) => {
+    let small = match select::ready_exceptions(client, kinds).await? {
+        Some(count) => {
             let offers = wait::standing_offers_uncut(client, now).await?;
+            // An offered item leaves the count when it is ready: open and not held back.
+            let offered: Vec<&str> = offers
+                .iter()
+                .map(|o| o.item.as_str())
+                .filter(|item| !count.held.contains(*item))
+                .collect();
+            let mut ready = if offered.is_empty() {
+                std::collections::BTreeSet::new()
+            } else {
+                select::open_among(client, offered).await?
+            };
+            let before = ready.len();
             let offer_ends = wait::remove_offered(&mut ready, &offers, now);
-            Some((ready.len(), offer_ends))
+            Some((count.ready - (before - ready.len()), offer_ends))
         }
         None => None,
     };

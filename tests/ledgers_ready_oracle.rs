@@ -1,5 +1,5 @@
 //! Ledger #5467: the list of ledgers counts each row's ready items from small reads
-//! (`select::ready_iris`), not from the whole readiness read behind `next`. The count and the
+//! (`select::ready_exceptions`), not from the whole readiness read behind `next`. The count and the
 //! instant an offer changes it must be the whole read's. This test makes random writes of every
 //! kind that moves an item in or out of the ready set, in two ledgers and across them, reads
 //! the list after each, and has the list compare its count with the whole read's for every row
@@ -57,8 +57,67 @@ fn worker(ledger: &str, principal: &str) -> Capability {
     .unwrap()
 }
 
-#[test]
-fn the_count_from_small_reads_is_the_whole_reads_after_every_write() {
+/// The hooks are process-wide, so the runs in this file take turns.
+static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const NS: &str = "https://ikigai-rs.dev/ns/ledger#";
+const TITLE: &str = "http://purl.org/dc/terms/title";
+const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+
+/// One hand edit no operation makes (ledger #5503), on item `n` of `name`, written straight to
+/// the store: the list must still count what the whole read counts.
+fn damage(kernel: &Kernel, kind: u64, name: &str, n: &str, step: usize) -> &'static str {
+    let g = format!("<urn:iki:ledger:graph:{name}>");
+    let item = format!("?i <{NS}number> {n}");
+    let (what, update) = match kind {
+        0 => (
+            "lose title",
+            format!("DELETE {{ GRAPH {g} {{ ?i <{TITLE}> ?t }} }} WHERE {{ GRAPH {g} {{ {item} ; <{TITLE}> ?t }} }}"),
+        ),
+        1 => (
+            "lose number",
+            format!("DELETE {{ GRAPH {g} {{ ?i <{NS}number> {n} }} }} WHERE {{ GRAPH {g} {{ {item} }} }}"),
+        ),
+        2 => (
+            "lose type",
+            format!("DELETE {{ GRAPH {g} {{ ?i <{TYPE}> <{NS}Item> }} }} WHERE {{ GRAPH {g} {{ {item} }} }}"),
+        ),
+        3 => (
+            "stray open subject",
+            format!("INSERT DATA {{ GRAPH {g} {{ <urn:example:stray:{step}> <{NS}status> <{NS}open> }} }}"),
+        ),
+        4 => (
+            "two deferred",
+            format!("INSERT {{ GRAPH {g} {{ ?i <{NS}deferred> true , false }} }} WHERE {{ GRAPH {g} {{ {item} }} }}"),
+        ),
+        5 => (
+            "two claims",
+            format!("INSERT {{ GRAPH {g} {{ ?i <{NS}claimedBy> <urn:example:claim:a:{step}> , <urn:example:claim:b:{step}> }} }} WHERE {{ GRAPH {g} {{ {item} }} }}"),
+        ),
+        6 => (
+            "link to a missing item",
+            format!("INSERT {{ GRAPH {g} {{ ?i <{NS}blocks> <urn:example:missing:{step}> }} }} WHERE {{ GRAPH {g} {{ {item} }} }}"),
+        ),
+        _ => (
+            "both statuses",
+            format!("INSERT {{ GRAPH {g} {{ ?i <{NS}status> <{NS}open> , <{NS}closed> }} }} WHERE {{ GRAPH {g} {{ {item} }} }}"),
+        ),
+    };
+    sink(kernel, "urn:iki:store:update", &[("content", &update)]);
+    what
+}
+
+/// What one run saw: the operations that succeeded, rows compared, rows from the small reads,
+/// rows with an offer's deadline, lists refused.
+type Seen = (BTreeMap<&'static str, usize>, usize, usize, usize, usize);
+
+/// `steps` random writes from `seed`, with a hand edit every `damage_every` steps when set.
+fn run(seed: u64, steps: usize, damage_every: Option<usize>) -> Seen {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    hooks::READY_MISMATCHES.lock().unwrap().clear();
+    let compared0 = hooks::READY_COMPARED.load(Ordering::SeqCst);
+    let small0 = hooks::READY_SMALL.load(Ordering::SeqCst);
+    let deadlines0 = hooks::READY_WITH_DEADLINE.load(Ordering::SeqCst);
     let now = Arc::new(AtomicU64::new(T0));
     let ledger = ikigai_ledger::space_with(
         ikigai_ledger::SpaceConfig::default()
@@ -83,10 +142,9 @@ fn the_count_from_small_reads_is_the_whole_reads_after_every_write() {
         items.insert(name, 8);
     }
     let root = Capability::root();
-    let mut done: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut done: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut refused_lists = 0usize;
-    let mut rng = Lcg(5467);
-    let steps = 400;
+    let mut rng = Lcg(seed);
     for step in 0..steps {
         let name = NAMES[rng.next(2) as usize];
         let other = NAMES.iter().find(|n| **n != name).unwrap();
@@ -244,11 +302,17 @@ fn the_count_from_small_reads_is_the_whole_reads_after_every_write() {
                 ("time", Ok(String::new()))
             }
         };
+        let op = match damage_every {
+            Some(every) if step % every == every - 1 => {
+                damage(&kernel, (step / every) as u64 % 8, name, &n, step)
+            }
+            _ => op,
+        };
         if result.is_ok() {
             *done.entry(op).or_default() += 1;
         }
         // A `blocks` cycle, made on purpose once: the list refuses as the whole read does.
-        if step == steps / 2 {
+        if seed == 5467 && step == steps / 2 {
             for (from, to) in [("1", "2"), ("2", "1")] {
                 sink(
                     &kernel,
@@ -280,9 +344,18 @@ fn the_count_from_small_reads_is_the_whole_reads_after_every_write() {
             "after {op} (step {step}): {mismatches:#?}"
         );
     }
-    let compared = hooks::READY_COMPARED.load(Ordering::SeqCst);
-    let small = hooks::READY_SMALL.load(Ordering::SeqCst);
-    let deadlines = hooks::READY_WITH_DEADLINE.load(Ordering::SeqCst);
+    (
+        done,
+        hooks::READY_COMPARED.load(Ordering::SeqCst) - compared0,
+        hooks::READY_SMALL.load(Ordering::SeqCst) - small0,
+        hooks::READY_WITH_DEADLINE.load(Ordering::SeqCst) - deadlines0,
+        refused_lists,
+    )
+}
+
+#[test]
+fn the_count_from_small_reads_is_the_whole_reads_after_every_write() {
+    let (done, compared, small, deadlines, refused_lists) = run(5467, 400, None);
     println!("{done:?}; rows compared {compared}, from small reads {small}, with an offer's deadline {deadlines}, lists refused {refused_lists}");
     assert!(deadlines > 0, "no row had a standing offer");
     for op in [
@@ -310,4 +383,151 @@ fn the_count_from_small_reads_is_the_whole_reads_after_every_write() {
         small > 300,
         "{small} of {compared} rows took the small reads"
     );
+}
+
+/// Other seeds: the same demand, without the minimums one seed was tuned to.
+#[test]
+fn the_count_holds_for_other_seeds() {
+    for seed in [1, 2024, 5503] {
+        let (done, compared, small, _, refused) = run(seed, 120, None);
+        println!("seed {seed}: {done:?}; compared {compared}, small {small}, refused {refused}");
+        assert!(small > 0, "seed {seed}: no row took the small reads");
+    }
+}
+
+/// Damaged data (ledger #5503): an item losing its title, number or type, a stray subject with
+/// status open, two `deferred` values, two claims, a link to a missing item and an item with
+/// both statuses, each written by hand between operations. After every write the count and its
+/// instant are the whole read's.
+#[test]
+fn the_count_holds_on_damaged_data() {
+    for seed in [5503, 77] {
+        let (done, compared, small, _, refused) = run(seed, 160, Some(5));
+        println!("seed {seed}: {done:?}; compared {compared}, small {small}, refused {refused}");
+        for what in [
+            "lose title",
+            "lose number",
+            "lose type",
+            "stray open subject",
+            "two deferred",
+            "two claims",
+            "link to a missing item",
+            "both statuses",
+        ] {
+            assert!(
+                done.contains_key(what),
+                "seed {seed}: no `{what}`: {done:?}"
+            );
+        }
+        assert!(small > 0, "seed {seed}: no row took the small reads");
+    }
+}
+
+/// Ledger #5503: an open item that also has a closed status, a hand edit no operation writes.
+/// The small reads count it among the open, and so does the whole read: it picks `open` over any
+/// other status of one subject (`model::prefer`, ledger #5112). If that choice ever changes, the
+/// comparison here fails before the count drifts.
+#[test]
+fn an_item_with_both_statuses_is_counted_as_the_whole_read_counts_it() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    hooks::READY_MISMATCHES.lock().unwrap().clear();
+    hooks::COMPARE_READY.store(true, Ordering::SeqCst);
+    let kernel = kernel();
+    for i in 0..3 {
+        sink(
+            &kernel,
+            "urn:iki:ledger:alpha:append",
+            &[("content", &format!("Item {i}"))],
+        );
+    }
+    let before = source(
+        &kernel,
+        "urn:iki:ledger:ledgers",
+        &[("as", "application/json")],
+    );
+    damage(&kernel, 7, "alpha", "2", 0);
+    let after = source(
+        &kernel,
+        "urn:iki:ledger:ledgers",
+        &[("as", "application/json")],
+    );
+    let ready = |body: &str| {
+        serde_json::from_str::<serde_json::Value>(body).unwrap()["ledgers"][0]["ready"].clone()
+    };
+    let mismatches = hooks::READY_MISMATCHES.lock().unwrap().clone();
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
+    assert_eq!(ready(&before), 3);
+    assert_eq!(ready(&after), 3, "{after}");
+}
+
+/// What each exception's own clause keeps, one shape at a time (review of ledger #5503): each
+/// fails when that clause is dropped, which the random runs do not show.
+#[test]
+fn each_clause_of_the_exceptions_counts_as_the_whole_read_does() {
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    hooks::COMPARE_READY.store(true, Ordering::SeqCst);
+    let mirror = |fields: &str| {
+        format!("INSERT {{ GRAPH <urn:iki:ledger:graph:alpha> {{ <urn:x:m> a <{NS}Mirror> ; <{NS}linkType> <{NS}blocks> ; <{NS}onItem> ?i ; <{NS}subjectOpen> true {fields} }} }} WHERE {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?i <{NS}number> 2 }} }}")
+    };
+    let blocker = |lost: &str| {
+        format!("DELETE {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a {lost} ?t }} }} INSERT {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a <{NS}blocks> ?b }} }} WHERE {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a <{NS}number> 1 ; {lost} ?t . ?b <{NS}number> 2 }} }}")
+    };
+    let cycle = format!("INSERT {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a <{NS}blocks> ?b . ?b <{NS}blocks> ?a }} }} WHERE {{ GRAPH <urn:iki:ledger:graph:alpha> {{ ?a <{NS}number> 1 . ?b <{NS}number> 2 }} }}");
+    for (what, update, ready) in [
+        (
+            "a removed link's mirror",
+            mirror(&format!(
+                "; <{NS}mirrorOf> <urn:x:b> ; <{NS}linkPresent> false"
+            )),
+            Some(3),
+        ),
+        (
+            "a mirror naming no subject",
+            mirror(&format!("; <{NS}linkPresent> true")),
+            Some(3),
+        ),
+        (
+            "a present mirror",
+            mirror(&format!(
+                "; <{NS}mirrorOf> <urn:x:b> ; <{NS}linkPresent> true"
+            )),
+            Some(2),
+        ),
+        (
+            "a blocker with no title",
+            blocker(&format!("<{TITLE}>")),
+            Some(2),
+        ),
+        ("a cycle and no ready condition", cycle, None),
+    ] {
+        hooks::READY_MISMATCHES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let kernel = kernel();
+        for i in 0..3 {
+            sink(
+                &kernel,
+                "urn:iki:ledger:alpha:append",
+                &[("content", &format!("Item {i}"))],
+            );
+        }
+        sink(&kernel, "urn:iki:store:update", &[("content", &update)]);
+        let list = try_as(
+            &kernel,
+            &Capability::root(),
+            Verb::Source,
+            "urn:iki:ledger:ledgers",
+            &[("as", "application/json")],
+        );
+        match ready {
+            Some(n) => {
+                let body: serde_json::Value = serde_json::from_str(&list.unwrap()).unwrap();
+                assert_eq!(body["ledgers"][0]["ready"], n, "{what}");
+            }
+            None => assert!(list.unwrap_err().to_string().contains("cycle"), "{what}"),
+        }
+        let mismatches = hooks::READY_MISMATCHES.lock().unwrap().clone();
+        assert!(mismatches.is_empty(), "{what}: {mismatches:#?}");
+    }
 }

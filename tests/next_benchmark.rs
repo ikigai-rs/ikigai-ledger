@@ -782,6 +782,78 @@ fn measure_inventory_one_ledger_26000() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
+/// Ledger #5503: one ledger of 26,000 items with 1 in 25 open (the others closed by a status
+/// edit, which is all readiness reads), and one with a ready condition on 1 item in 10. A claim,
+/// then a read of the list, nine times; the median is printed.
+#[test]
+#[ignore]
+fn measure_inventory_one_ledger_26000_cases() {
+    for case in ["1 in 25 open", "ready condition on 1 in 10"] {
+        let path = std::path::Path::new("target/inventory-cases-bench");
+        let _ = std::fs::remove_dir_all(path);
+        let kernel = kernel_over(ikigai_store::DurableStore::open(path).unwrap());
+        sink(
+            &kernel,
+            "urn:iki:ledger:append",
+            &[("content", "Inventory benchmark")],
+        );
+        bulk(&kernel, 26_000);
+        if case == "1 in 25 open" {
+            let s = "https://ikigai-rs.dev/ns/ledger#status";
+            let o = "https://ikigai-rs.dev/ns/ledger#open";
+            let c = "https://ikigai-rs.dev/ns/ledger#closed";
+            let n = "https://ikigai-rs.dev/ns/ledger#number";
+            sink(
+                &kernel,
+                "urn:iki:store:graph-update",
+                &[
+                    ("graph", G),
+                    (
+                        "content",
+                        &format!(
+                            "DELETE {{ GRAPH <{G}> {{ ?i <{s}> <{o}> }} }} \
+                         INSERT {{ GRAPH <{G}> {{ ?i <{s}> <{c}> }} }} \
+                         WHERE {{ GRAPH <{G}> {{ ?i <{s}> <{o}> ; <{n}> ?k \
+                         FILTER(?k > 30 && FLOOR(?k / 25) != ?k / 25) }} }}"
+                        ),
+                    ),
+                ],
+            );
+        } else {
+            bulk_ready_conditions(&kernel, 26_000);
+        }
+        let read = || {
+            source(
+                &kernel,
+                "urn:iki:ledger:ledgers",
+                &[("as", "application/json")],
+            )
+        };
+        println!("{case}: {}", read());
+        let mut claims = Vec::new();
+        for run in 0..9 {
+            sink(
+                &kernel,
+                "urn:iki:ledger:comment",
+                &[
+                    ("item", &(25 * run + 25).to_string()),
+                    ("content", "A benchmark note"),
+                ],
+            );
+            let start = Instant::now();
+            read();
+            claims.push(start.elapsed());
+        }
+        claims.sort();
+        println!(
+            "one ledger of 26,000, {case}: comment then list {:?} {claims:?}",
+            claims[4]
+        );
+        drop(kernel);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
 #[test]
 #[ignore]
 fn measure_exclusion_faces_50000_open() {
@@ -811,4 +883,63 @@ fn measure_exclusion_faces_50000_open() {
         faces.rotate_left(1);
         modes.rotate_left(1);
     }
+}
+
+/// Ledger #5503: would the list's totals (`items`, `open`) be cheaper from counting reads than
+/// from today's join of every item to its status? Times each query alone, through the store,
+/// at 26,000 items (3 in 4 open), with the store's query cache defeated by a write before each.
+#[test]
+#[ignore]
+fn measure_inventory_totals_26000() {
+    let path = std::path::Path::new("target/inventory-totals-bench");
+    let _ = std::fs::remove_dir_all(path);
+    let kernel = kernel_over(ikigai_store::DurableStore::open(path).unwrap());
+    sink(
+        &kernel,
+        "urn:iki:ledger:append",
+        &[("content", "Totals benchmark")],
+    );
+    bulk(&kernel, 26_000);
+    let ns = "https://ikigai-rs.dev/ns/ledger#";
+    let a = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let today = format!(
+        "SELECT ?g (COUNT(DISTINCT ?item) AS ?items) (COUNT(DISTINCT ?openItem) AS ?open) WHERE {{ \
+         {{ SELECT DISTINCT ?g WHERE {{ GRAPH ?g {{ ?counter <{a}> <{ns}Counter> }} }} }} \
+         OPTIONAL {{ GRAPH ?g {{ ?item <{a}> <{ns}Item> ; <{ns}status> ?status }} \
+         BIND(IF(?status = <{ns}open>, ?item, ?unbound) AS ?openItem) }} }} GROUP BY ?g ORDER BY ?g"
+    );
+    let counting = [
+        format!("SELECT (COUNT(DISTINCT ?item) AS ?n) WHERE {{ GRAPH <{G}> {{ ?item <{a}> <{ns}Item> }} }}"),
+        format!("SELECT (COUNT(DISTINCT ?item) AS ?n) WHERE {{ GRAPH <{G}> {{ ?item <{a}> <{ns}Item> MINUS {{ ?item <{ns}status> ?s }} }} }}"),
+        format!("SELECT (COUNT(DISTINCT ?item) AS ?n) WHERE {{ GRAPH <{G}> {{ ?item <{ns}status> <{ns}open> }} }}"),
+        format!("SELECT (COUNT(DISTINCT ?item) AS ?n) WHERE {{ GRAPH <{G}> {{ ?item <{ns}status> <{ns}open> MINUS {{ ?item <{a}> <{ns}Item> }} }} }}"),
+    ];
+    let time = |queries: &[String]| {
+        let mut runs = Vec::new();
+        for run in 0..9 {
+            sink(&kernel, "urn:iki:store:graph-update", &[("graph", G), ("content", &format!("INSERT DATA {{ GRAPH <{G}> {{ <urn:bench:totals> <urn:bench:run> {run} }} }}"))]);
+            let start = Instant::now();
+            for q in queries {
+                std::hint::black_box(select(&kernel, q));
+            }
+            runs.push(start.elapsed());
+        }
+        runs.sort();
+        runs[4]
+    };
+    println!(
+        "totals today: {:?} {}",
+        time(std::slice::from_ref(&today)),
+        select(&kernel, &today)
+    );
+    println!("totals from four counting reads: {:?}", time(&counting));
+    for q in &counting {
+        println!(
+            "  {:?} {}",
+            time(std::slice::from_ref(q)),
+            select(&kernel, q).trim()
+        );
+    }
+    drop(kernel);
+    std::fs::remove_dir_all(path).unwrap();
 }

@@ -1490,7 +1490,7 @@ impl Endpoint for OffersEndpoint {
 
 /// One effective offer in a ledger, for `next`.
 pub(crate) struct Standing {
-    item: String,
+    pub(crate) item: String,
     waiter: String,
     principal: Option<String>,
     ends: u64,
