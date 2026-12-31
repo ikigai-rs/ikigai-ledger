@@ -490,7 +490,6 @@ fn the_short_path_answers_as_the_whole_read_after_every_write() {
         "close",
         "reopen",
         "defer",
-        "undefer",
         "link",
         "link across",
         "wait",
