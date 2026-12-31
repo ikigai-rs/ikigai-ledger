@@ -797,7 +797,10 @@ fn next_query_variants() {
     };
     let (store, path) = populated(&format!("variants-{n}"), &shape);
     let b = bench(&store, false);
+    // The label read in its 0.28.6 form, which the variants below are written over.
+    ikigai_ledger::model::set_label_read_for_tests(Some(ikigai_ledger::model::LabelRead::Scan));
     source(&b.kernel, "urn:iki:ledger:next", &[]);
+    ikigai_ledger::model::set_label_read_for_tests(None);
     let sent: Vec<(String, String)> = b
         .samples
         .lock()
@@ -1314,5 +1317,101 @@ fn next_open_lead() {
                 println!("SAMPLE\t{name}\t{label}\t{}", ms(start.elapsed()));
             }
         }
+    }
+}
+
+/// Ledger #5113: a cold `next` with no filter, with each form of the label read
+/// (`ikigai_ledger::model::LabelRead`) in turns, in one build, over stores kept under
+/// `NEXT_PROFILE_DIR`: 20,000 open items with 0, 1 and 4 closed for each, and the operator's
+/// queue (537 open, 12,888 closed). `NEXT_PROFILE_RUNS` (default 3) rounds; each round times one
+/// cold call per form, in turn, and prints a `SAMPLE` line. Every form must answer the same
+/// bytes.
+#[test]
+#[ignore]
+fn next_label_read() {
+    use ikigai_ledger::model::{set_label_read_for_tests, LabelRead};
+    let dir = std::env::var("NEXT_PROFILE_DIR").expect("NEXT_PROFILE_DIR");
+    let runs: usize = std::env::var("NEXT_PROFILE_RUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3);
+    let only = std::env::var("NEXT_PROFILE_SHAPES").ok();
+    let with = |closed_per_open| Shape {
+        closed_per_open,
+        ..Shape::queue(20000)
+    };
+    let cases = [
+        ("20000x0", with(0)),
+        ("20000x1", with(1)),
+        ("20000x4", with(4)),
+        (
+            "operator",
+            Shape {
+                rare: true,
+                closed_per_open: 24,
+                ..Shape::queue(537)
+            },
+        ),
+    ];
+    let forms = [
+        ("scan", LabelRead::Scan),
+        ("join", LabelRead::Join),
+        ("exists", LabelRead::Exists),
+        ("values", LabelRead::Values),
+    ];
+    for (name, shape) in cases {
+        if only
+            .as_deref()
+            .is_some_and(|o| !o.split(',').any(|w| w == name))
+        {
+            continue;
+        }
+        let path = std::path::PathBuf::from(format!("{dir}/{name}"));
+        let marker = path.join("filled-by-next-label-read");
+        let fresh = !marker.exists();
+        if fresh {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+        let store = ikigai_store::DurableStore::open(&path).unwrap();
+        if fresh {
+            let start = Instant::now();
+            fill(&kernel_over(store.clone()), &shape);
+            std::fs::write(&marker, "").unwrap();
+            eprintln!("filled {name} in {:?}", start.elapsed());
+        }
+        let b = bench(&store, true);
+        let mut reference: Option<String> = None;
+        for (form, read) in forms {
+            set_label_read_for_tests(Some(read));
+            touch(&b.kernel, 0);
+            let mark = b.samples.lock().unwrap().len();
+            let answer = try_verb(&b.kernel, Verb::Source, "urn:iki:ledger:next", &[]).unwrap();
+            let label_queries = b.samples.lock().unwrap()[mark..]
+                .iter()
+                .filter(|(kind, _, _)| kind == "scan label")
+                .count();
+            eprintln!("{name} {form}: {label_queries} label queries");
+            match &reference {
+                None => reference = Some(answer),
+                Some(want) => assert_eq!(want, &answer, "{name} {form}: another answer"),
+            }
+        }
+        for run in 0..runs {
+            for (form, read) in forms {
+                set_label_read_for_tests(Some(read));
+                touch(&b.kernel, run + 1);
+                let mark = b.samples.lock().unwrap().len();
+                let start = Instant::now();
+                try_verb(&b.kernel, Verb::Source, "urn:iki:ledger:next", &[]).unwrap();
+                let took = start.elapsed();
+                let label: Duration = b.samples.lock().unwrap()[mark..]
+                    .iter()
+                    .filter(|(kind, _, _)| kind == "scan label")
+                    .map(|(_, d, _)| *d)
+                    .sum();
+                println!("SAMPLE\t{name}\t{form}\t{}\t{}", ms(took), ms(label));
+            }
+        }
+        set_label_read_for_tests(None);
     }
 }

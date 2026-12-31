@@ -3090,9 +3090,90 @@ async fn load_open_readiness(
     if only.is_some() {
         fill_readiness_by_values(client, &mut items).await?;
     } else {
-        fill_by_scan(client, &mut items, &[v::LABEL, v::ABOUT, v::BLOCKS]).await?;
+        fill_open_labels(client, &mut items).await?;
+        fill_by_scan(client, &mut items, &[v::ABOUT, v::BLOCKS]).await?;
     }
     Ok(items)
+}
+
+/// How the whole readiness read finds the open items' labels (ledger #5113). Only one is
+/// shipped; the others are kept, under `test-hooks`, so the profile and the oracle can run
+/// each in the same build.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelRead {
+    /// Every `label` in the graph, kept for the open items in Rust (0.28.6 and before).
+    Scan,
+    /// `?item ledger:status ledger:open ; ledger:label ?o`: starts from the open items.
+    Join,
+    /// The scan, with `FILTER EXISTS { ?item ledger:status ledger:open }`.
+    Exists,
+    /// The open items named in `VALUES` lists, as [`fill_readiness_by_values`] does.
+    Values,
+}
+
+/// The form a whole `next` uses.
+const LABEL_READ: LabelRead = LabelRead::Join;
+
+#[cfg(feature = "test-hooks")]
+static LABEL_READ_FOR_TESTS: std::sync::Mutex<Option<LabelRead>> = std::sync::Mutex::new(None);
+
+/// Read labels in `form` instead of the shipped one (`None` restores it). Tests only, under the
+/// `test-hooks` feature: it is process-wide.
+#[cfg(feature = "test-hooks")]
+pub fn set_label_read_for_tests(form: Option<LabelRead>) {
+    *LABEL_READ_FOR_TESTS.lock().unwrap() = form;
+}
+
+#[cfg(feature = "test-hooks")]
+fn label_read() -> LabelRead {
+    LABEL_READ_FOR_TESTS.lock().unwrap().unwrap_or(LABEL_READ)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn label_read() -> LabelRead {
+    LABEL_READ
+}
+
+/// The labels of `items`, every one of them open, for the whole readiness read: read from the
+/// open items, so closed history does not add rows (ledger #5113). `about` and `blocks` stay
+/// on [`fill_by_scan`]: they are sparse, and joined to `status open` they cost a probe per open
+/// item (ledger #5009).
+async fn fill_open_labels(client: &StoreClient<'_, '_>, items: &mut [Item]) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let open = format!("?item <{}> <{}> .", v::STATUS, v::OPEN);
+    let label = format!("?item <{}> ?o .", v::LABEL);
+    let bodies: Vec<String> = match label_read() {
+        LabelRead::Scan => return fill_by_scan(client, items, &[v::LABEL]).await,
+        LabelRead::Join => vec![format!("{open}\n{label}")],
+        LabelRead::Exists => vec![format!("{label}\nFILTER EXISTS {{ {open} }}")],
+        LabelRead::Values => values_lists(items.iter().map(|item| item.iri.as_str()))?
+            .into_iter()
+            .map(|list| format!("VALUES ?item {{ {list} }}\n{label}"))
+            .collect(),
+    };
+    let at: HashMap<String, usize> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.iri.clone(), i))
+        .collect();
+    for body in bodies {
+        let query = format!("SELECT ?item ?o WHERE {{ {} }}", client.in_graph(&body));
+        for row in client.select(&query).await? {
+            let (Some(subject), Some(o)) = (row.get("item"), row.get("o")) else {
+                continue;
+            };
+            if let Some(&i) = at.get(&subject.value) {
+                items[i].labels.push(o.value.clone());
+            }
+        }
+    }
+    for item in items.iter_mut() {
+        item.labels.sort();
+    }
+    Ok(())
 }
 
 /// Labels, `about` and `blocks` of `items`, named in `VALUES` lists: cost follows the items,
@@ -3234,6 +3315,8 @@ const MULTIVALUED: &[&str] = &[
 /// ⚠ Not joined to `status open` (ledger #5009): the store then starts from the open items
 /// and probes the predicate once for each, so a sparse predicate (`about`, `blocks`) went
 /// from under 20 ms to 0.3 s at 50,000 open items.
+/// The dense `label` is the exception: the readiness read takes it from the open items
+/// ([`fill_open_labels`], ledger #5113).
 async fn fill_by_scan(
     client: &StoreClient<'_, '_>,
     items: &mut [Item],
