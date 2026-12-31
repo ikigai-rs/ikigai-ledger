@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+### Fixed
+
+- An item whose text and comments pass 1 MiB can be deleted (ledger #5513). Through 0.28.6 a
+  recoverable delete spelled every quad it moved into one `INSERT DATA` for the graveyard and
+  named each one twice more in its commit, so the store refused the delete past its 1 MiB bound
+  on a SPARQL text (`MAX_SPARQL_BYTES`), naming `content`, an argument the caller never sent:
+  five comments of 900 KB were refused at 4,505,868 bytes, and an item with 1,000 ordinary
+  comments at 1,971,849. Nothing was lost; the item stayed. Now:
+  - the archive is written in batches, each under the bound, the graveyard first and the live
+    graph last as before, so a stop after any batch leaves the item whole and readable, and a
+    second delete finishes the job;
+  - the commit spells no quad. Its `WHERE` has the store compute the count of what the item's
+    selector matches and a SHA-256 over each quad's hash (subject, predicate, object with its
+    kind, datatype and language tag), sorted, and its `DELETE` removes what the selector matches
+    only while both equal those of the quads read and archived. A write that raced the delete
+    makes it match nothing, and the delete reads, archives and commits again, as since ledger
+    #2780. SPARQL does not promise the order `GROUP_CONCAT` sees; a store that summed in another
+    order would make the digests differ, and the delete would refuse with the item whole, never
+    remove too much. "No dependent it did not read" is checked the same way, by a count and a
+    digest of the dependents' IRIs, and the list of dependents is written under a `PREFIX` per
+    namespace, so the commit is a few hundred bytes plus about 70 bytes a dependent: about
+    15,000 dependents fit, whatever their text;
+  - every other place that spelled stored text into one update is batched too: the retry's
+    removal of the stale part of an earlier archive, the take-back after a guarded miss, the
+    take-back when a purge marked the item, and both halves of moving the item's session
+    summaries. Summaries leave the session graph only after all of them are in the graveyard,
+    and the check for a purge's mark still comes after the last batch.
+
+  One path for every size. A recoverable delete, release build, median of 15 each in a fresh
+  ledger (`cargo test --release --test delete_past_limit -- --ignored --nocapture measure`): 5
+  comments 20.7 ms and 17.7 ms in two runs on 0.28.6, 21.6 ms now; 100 comments 63.8 ms before,
+  38.5 ms now; 1,000 comments refused before, 185 ms now. Tests: `tests/delete_past_limit.rs`.
+
 ## 0.28.6
 
 ### Added
