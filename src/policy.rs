@@ -135,6 +135,18 @@ pub trait OrderingPolicy: Send + Sync {
     fn valid_until(&self, inputs: &SelectionInputs) -> Option<u64> {
         Some(inputs.now)
     }
+
+    /// Whether this policy ranks first by priority, the most urgent (lowest) first and none
+    /// last, and within one priority by `modified`, `created`, number and title alone, so `next`
+    /// can find its first N ready items by reading one priority's open items at a time, without
+    /// the `blocks` graph, labels or leverage (ledger #5114).
+    ///
+    /// ⚠ The default is no. A policy that says yes and reads anything else of a [`Candidate`]
+    /// (its kind, labels, `about`, leverage) is handed it empty on the short path and ranks
+    /// wrongly there. Added in 0.28.7.
+    fn ranks_from_keys(&self) -> bool {
+        false
+    }
 }
 
 /// kata's own rule, reimplemented so our behavior can be **diffed against the tool we
@@ -169,6 +181,12 @@ impl OrderingPolicy for PriorityRecency {
     /// kata's rule never reads the clock: priority, then `modified`, then the number.
     fn valid_until(&self, _inputs: &SelectionInputs) -> Option<u64> {
         None
+    }
+
+    /// Priority with none last, then `modified` newest first, then the number: all three
+    /// are read with the key read (ledger #5114).
+    fn ranks_from_keys(&self) -> bool {
+        true
     }
 
     fn order(&self, inputs: &SelectionInputs) -> Vec<Ranked> {

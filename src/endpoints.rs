@@ -10742,6 +10742,122 @@ async fn ready_count(
     }
 }
 
+/// `next limit=N excluded=none` with no filter, `drain=`, `state=` or `waiter=`, under a policy
+/// that ranks from keys (ledger #5114): the first N ready items and the ready count from small
+/// reads, never the whole read. Returns the ranked selection and until when it holds, or `None`
+/// when the whole read must answer: [`select::ready_exceptions`] cannot decide (a cycle, a ready
+/// condition with an open party, two `deferred` values: the whole read refuses or decides in
+/// its own words), nothing is ready (the plain face then counts every exclusion), or the reads
+/// disagree on how many items are ready.
+///
+/// - The held-back set is [`select::ready_exceptions`]'s, less the ready items offered to a
+///   waiter, as [`ready_count`] takes them off.
+/// - The walk: the open items of one priority at a time, most urgent first, with only the keys
+///   the policy ranks from ([`model::load_open_rank_keys_at`]), until N ready ones are found;
+///   then the items with none. Ranked in Rust by the policy itself; only the first N ready ones
+///   are loaded.
+/// - Until when: the policy's horizon over the same candidates, the earliest running lease or
+///   grace ([`select::claimed_lease_expiry`]) and the offers' end, as the whole read gives.
+async fn next_short(
+    client: &StoreClient<'_, '_>,
+    policy: &dyn OrderingPolicy,
+    now: u64,
+    limit: usize,
+    kinds: &[crate::condition::EvidenceKind],
+) -> Result<Option<(select::Selection, Option<u64>)>> {
+    let Some(count) = select::ready_exceptions(client, kinds).await? else {
+        return Ok(None);
+    };
+    let offers = wait::standing_offers(client, now).await?;
+    let offered: Vec<&str> = offers
+        .iter()
+        .map(|o| o.item.as_str())
+        .filter(|item| !count.held.contains(*item))
+        .collect();
+    let offered_open = if offered.is_empty() {
+        std::collections::BTreeSet::new()
+    } else {
+        select::open_among(client, offered).await?
+    };
+    let mut still = offered_open.clone();
+    let offer_ends = wait::remove_offered(&mut still, &offers, now);
+    let mut held = count.held;
+    held.extend(offered_open.difference(&still).cloned());
+    let ready_count = count.ready - (offered_open.len() - still.len());
+    if ready_count == 0 {
+        return Ok(None);
+    }
+    // ★ The walk: one priority's open items at a time, most urgent first, until `limit` ready
+    // ones are found; then the items with none. Each group is read whole, so ranking the groups
+    // read so far ranks them as the whole read would.
+    let ready = |items: Vec<Item>| -> Vec<Item> {
+        items
+            .into_iter()
+            .filter(|item| !held.contains(&item.iri))
+            .collect()
+    };
+    let mut candidates: Vec<Item> = Vec::new();
+    match model::open_priorities(client).await? {
+        Some(priorities) => {
+            for priority in priorities {
+                candidates.extend(ready(
+                    model::load_open_rank_keys_at(client, priority).await?,
+                ));
+                if candidates.len() >= limit {
+                    break;
+                }
+            }
+            if candidates.len() < limit {
+                let unprioritized = model::load_open_rank_keys(client)
+                    .await?
+                    .into_iter()
+                    .filter(|item| item.priority.is_none())
+                    .collect();
+                candidates.extend(ready(unprioritized));
+                // Every group has been read: the reads must agree on how many are ready.
+                if candidates.len() != ready_count {
+                    return Ok(None);
+                }
+            }
+        }
+        None => {
+            candidates = ready(model::load_open_rank_keys(client).await?);
+            if candidates.len() != ready_count {
+                return Ok(None);
+            }
+        }
+    }
+    let set = select::ReadySet {
+        ready: candidates,
+        excluded: Vec::new(),
+        leverage: BTreeMap::new(),
+        grace: BTreeMap::new(),
+    };
+    let horizon = select::valid_until(&set, policy, now);
+    let mut selection = select::rank(client.ledger(), set, policy, now, limit);
+    // The count is the small reads': the walk read only the groups it needed.
+    selection.ready_count = ready_count;
+    let first: Vec<String> = selection
+        .ranked
+        .iter()
+        .map(|(_, item)| item.iri.clone())
+        .collect();
+    let mut loaded: BTreeMap<String, Item> = model::load_open_for_readiness_of(client, &first)
+        .await?
+        .into_iter()
+        .map(|item| (item.iri.clone(), item))
+        .collect();
+    for (_, item) in selection.ranked.iter_mut() {
+        match loaded.remove(&item.iri) {
+            Some(full) => *item = full,
+            None => return Ok(None),
+        }
+    }
+    let leases = select::claimed_lease_expiry(client, now).await?;
+    let valid_until = [horizon, leases, offer_ends].into_iter().flatten().min();
+    Ok(Some((selection, valid_until)))
+}
+
 #[async_trait]
 impl Endpoint for NextEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
@@ -10796,38 +10912,71 @@ impl Endpoint for NextEndpoint {
             .optional_str("waiter")?
             .map(str::trim)
             .filter(|w| !w.is_empty());
-        // ★ Slim records unless the face shows every excluded item whole (ledger #3257).
-        let (mut set, offer_ends) = dispatch_ready(
-            &client,
-            &filter,
-            now,
-            want == JSON && excluded == "all",
-            waiter,
-            &self.kinds,
-        )
-        .await?;
-        // ★ After the ready set, like `labels=`: blocked, the cycle check and leverage have been
-        // computed over the whole ledger, so these only choose which items are being asked about.
-        // Before the horizons below, because an item this leaves out cannot change this answer.
-        if drain.is_some() || state.is_some() {
-            set = set.in_states(lifecycle, |held| {
-                drain.is_none_or(|drain| held.drain.as_deref() == Some(drain))
-                    && state.is_none_or(|state| held.name == state.name)
-            });
+        // ★ The short path (ledger #5114): the first N ready items from small reads, when the
+        // answer shows no exclusion and the policy's order needs nothing the whole read adds.
+        let short = limit > 0
+            && excluded == "none"
+            && policy.ranks_from_keys()
+            && drain.is_none()
+            && state.is_none()
+            && waiter.is_none()
+            && filter.kind.is_none()
+            && filter.labels.is_empty()
+            && filter.without.is_empty()
+            && filter.about.is_none()
+            && !filter.searches();
+        #[cfg(feature = "test-hooks")]
+        let short =
+            short && !select::test_hooks::NO_SHORT_NEXT.load(std::sync::atomic::Ordering::SeqCst);
+        let shortened = if short {
+            next_short(&client, policy.as_ref(), now, limit, &self.kinds).await?
+        } else {
+            None
+        };
+        #[cfg(feature = "test-hooks")]
+        if shortened.is_some() {
+            select::test_hooks::SHORT_NEXTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        // ★ A lease running out changes this answer with nothing written — an exclusion's
-        // `claimed` becomes `lease-expired` — so the answer holds only until the earliest
-        // running lease ends, whatever the policy says. Same trap as leverage's age points.
-        let valid_until = [
-            select::valid_until(&set, policy.as_ref(), now),
-            select::next_lease_expiry(&set, now),
-            // An offer ending changes this answer with nothing written, too.
-            offer_ends,
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        let mut selection = select::rank(client.ledger(), set, policy.as_ref(), now, limit);
+        let (mut selection, valid_until) = match shortened {
+            Some(answer) => answer,
+            None => {
+                // ★ Slim records unless the face shows every excluded item whole (ledger #3257).
+                let (mut set, offer_ends) = dispatch_ready(
+                    &client,
+                    &filter,
+                    now,
+                    want == JSON && excluded == "all",
+                    waiter,
+                    &self.kinds,
+                )
+                .await?;
+                // ★ After the ready set, like `labels=`: blocked, the cycle check and leverage have been
+                // computed over the whole ledger, so these only choose which items are being asked about.
+                // Before the horizons below, because an item this leaves out cannot change this answer.
+                if drain.is_some() || state.is_some() {
+                    set = set.in_states(lifecycle, |held| {
+                        drain.is_none_or(|drain| held.drain.as_deref() == Some(drain))
+                            && state.is_none_or(|state| held.name == state.name)
+                    });
+                }
+                // ★ A lease running out changes this answer with nothing written — an exclusion's
+                // `claimed` becomes `lease-expired` — so the answer holds only until the earliest
+                // running lease ends, whatever the policy says. Same trap as leverage's age points.
+                let valid_until = [
+                    select::valid_until(&set, policy.as_ref(), now),
+                    select::next_lease_expiry(&set, now),
+                    // An offer ending changes this answer with nothing written, too.
+                    offer_ends,
+                ]
+                .into_iter()
+                .flatten()
+                .min();
+                (
+                    select::rank(client.ledger(), set, policy.as_ref(), now, limit),
+                    valid_until,
+                )
+            }
+        };
         if want != JSON || excluded != "all" {
             select::complete(&client, &mut selection).await?;
         }
@@ -11003,7 +11152,13 @@ impl Endpoint for NextEndpoint {
             .input(
                 ArgSpec::new("excluded")
                     .summary(
-                        "Exclusions: all items and reasons (default), count per reason, or none.",
+                        "Exclusions: all items and reasons (default), count per reason, or none. \
+                         With `none`, a `limit` above 0, no filter, `drain`, `state` or `waiter`, \
+                         and a policy that ranks by priority first (`priority-recency`), `next` \
+                         reads one priority's open items at a time, most urgent first, until it \
+                         has found `limit` ready ones, and loads only those; the answer is the \
+                         same. A `blocks` cycle, a ready condition with an open party or an item \
+                         with two `deferred` values takes the whole read, with its refusals.",
                     )
                     .class(v::ext::XSD_STRING)
                     .one_of(["all", "count", "none"])

@@ -1085,3 +1085,17 @@ each smaller.
 **`next` does not change**: its code is untouched. `measure_next`, quiet, three runs: 1,000
 items 59, 58, 58 ms before and 61, 57, 57 ms after; 5,000 items 140, 139, 136 ms and 143, 142,
 142 ms; 20,000 items 461, 463, 456 ms and 469, 462, 458 ms.
+
+## `next limit=N excluded=none`: the short path (ledger #5114)
+
+Not yet measured. The item asks for cold and warm medians of at least 9, taken in turns, at
+20,000 open items with 1 and 4 closed for each, on the operator's shape (537 open, 12,888
+closed), with every item at one priority (the walk's worst case: it reads every open item's
+keys, then loads N), and with the first ready item behind 0, 10 and 1,000 held ones. None of
+these were run in the change that added the path; they are owed.
+
+What is known, from `tests/next_short_cost.rs` (debug build, store requests and SELECT rows,
+cold): over 2 open items the short path makes 16 requests and reads 7 rows, the whole read 10
+and 3, so on a very small ledger the short path asks the store more. With 40 items added at a
+lower priority, the short path reads 8 rows (one more: the new priority among the distinct
+ones) and the whole read 43.

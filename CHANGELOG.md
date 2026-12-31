@@ -4,6 +4,25 @@
 
 ### Changed
 
+- `next limit=N excluded=none` with N above 0, no filter, `drain=`, `state=` or `waiter=`, under
+  a policy that ranks by priority first (`priority-recency`, the default), finds its first N
+  ready items without the whole readiness read (ledger #5114). It takes the held-back items from
+  the small reads the list of ledgers uses (`select::ready_exceptions`, ledger #5503) less the
+  ready items offered to a waiter, reads one priority's open items at a time from the most urgent
+  (number, title, priority, created, modified only), stops when N ready ones are found, and loads
+  only those. The `ready` count comes from the same small reads; the answer's expiry still ends
+  at a running lease, a grace after an answer and an offer. Whatever the small reads cannot
+  decide (a `blocks` cycle, a ready condition with an open party, two `deferred` values) and
+  nothing being ready take the whole read, with its refusals word for word. `excluded=all`,
+  `excluded=count`, `limit=0`, `waiter=`, filters and `leverage` are unchanged. New:
+  `OrderingPolicy::ranks_from_keys`, default no. In `tests/next_short_cost.rs`, a cold
+  `limit=1` over 2 items makes 16 store requests and reads 7 rows (the whole read: 10 and 3);
+  with 40 lower-priority items added, 16 and 8 (the whole read: 10 and 43). Times at 20,000 open
+  items were not measured in this change (see `docs/next-profile.md`). Tests:
+  `tests/next_short_oracle.rs` (every `limit=` 1 to 5, every face, root and the published grant
+  list, against the whole read in the same build, after random writes, hand edits and clock
+  moves), `tests/next_short_cost.rs`. Nothing persisted changes.
+
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of
   the open items only (ledger #5113, `fill_open_labels`): one SELECT joined to `status open`,
   instead of every `label` in the graph kept for the open items in Rust. What `next` answers does

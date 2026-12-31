@@ -3096,6 +3096,75 @@ async fn load_open_readiness(
     Ok(items)
 }
 
+/// Every open item with only what a policy that ranks from keys reads (ledger #5114): number,
+/// title, status, priority, `created` and `modified`, made into items by the rule the whole
+/// readiness read uses ([`items_from_rows`], [`chosen_row`]), so each one's keys are the ones
+/// [`load_open_for_readiness`] gives it. Everything else of the items is left empty.
+pub(crate) async fn load_open_rank_keys(client: &StoreClient<'_, '_>) -> Result<Vec<Item>> {
+    rank_keys(client, "").await
+}
+
+/// [`load_open_rank_keys`] of only the open items whose priority, by [`chosen_row`]'s rule
+/// (the most urgent of several), is `priority`: one step of `next`'s walk (ledger #5114).
+pub(crate) async fn load_open_rank_keys_at(
+    client: &StoreClient<'_, '_>,
+    priority: i64,
+) -> Result<Vec<Item>> {
+    let lead = format!(
+        "?item <{}> ?atPriority . FILTER(?atPriority = {priority})\n",
+        v::PRIORITY
+    );
+    Ok(rank_keys(client, &lead)
+        .await?
+        .into_iter()
+        .filter(|item| item.priority == Some(priority))
+        .collect())
+}
+
+/// Every integer priority an open item holds, most urgent first, or `None` when one cannot be
+/// read as an integer: then the walk reads every open item's keys at once (ledger #5114).
+pub(crate) async fn open_priorities(client: &StoreClient<'_, '_>) -> Result<Option<Vec<i64>>> {
+    let rows = client
+        .select(&format!(
+            "SELECT DISTINCT ?p WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "?item <{}> ?p . FILTER EXISTS {{ ?item <{}> <{}> }}",
+                v::PRIORITY,
+                v::STATUS,
+                v::OPEN
+            ))
+        ))
+        .await?;
+    let mut priorities = Vec::new();
+    for row in &rows {
+        match row.get("p").and_then(|p| p.as_i64()) {
+            Some(p) => priorities.push(p),
+            None => return Ok(None),
+        }
+    }
+    priorities.sort_unstable();
+    priorities.dedup();
+    Ok(Some(priorities))
+}
+
+async fn rank_keys(client: &StoreClient<'_, '_>, lead: &str) -> Result<Vec<Item>> {
+    let query = format!(
+        "SELECT ?item ?number ?title ?status ?priority ?created ?modified WHERE {{ {} }}",
+        client.in_graph(&format!(
+            "{{ SELECT ?item ?number ?title ?status WHERE {{ {lead}{opened} {listed} }} }}\n\
+             OPTIONAL {{ ?item <{created}> ?created }}\n\
+             OPTIONAL {{ ?item <{modified}> ?modified }}\n\
+             OPTIONAL {{ ?item <{priority}> ?priority }}\n",
+            listed = listed_pattern(),
+            created = v::ext::CREATED,
+            modified = v::ext::MODIFIED,
+            priority = v::PRIORITY,
+            opened = format_args!("?item <{}> <{}> .", v::STATUS, v::OPEN),
+        ))
+    );
+    Ok(items_from_rows(&client.select(&query).await?))
+}
+
 /// How the whole readiness read finds the open items' labels (ledger #5113). Only one is
 /// shipped; the others are kept, under `test-hooks`, so the profile and the oracle can run
 /// each in the same build.

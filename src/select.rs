@@ -966,6 +966,12 @@ pub mod test_hooks {
     pub static READY_SMALL: AtomicUsize = AtomicUsize::new(0);
     /// How many of those had an instant at which an offer changes the count.
     pub static READY_WITH_DEADLINE: AtomicUsize = AtomicUsize::new(0);
+    /// How many `next` calls took the short path (ledger #5114).
+    pub static SHORT_NEXTS: AtomicUsize = AtomicUsize::new(0);
+    /// Whether `next` keeps the whole read even where the short path applies, so a test can
+    /// compare the two answers in one build (ledger #5114). Process-wide.
+    pub static NO_SHORT_NEXT: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     /// Every disagreement found, in words.
     pub static READY_MISMATCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
@@ -1207,6 +1213,73 @@ pub(crate) async fn ready_exceptions(
         ready: open.saturating_sub(held.len()),
         held,
     }))
+}
+
+/// [`next_lease_expiry`] of the ready set an unfiltered whole read would give at `now`, read
+/// from the open claimed items alone (ledger #5114): when a running lease, or the grace after
+/// an answer, ends and turns a `claimed` exclusion into `lease-expired`. The same rule as
+/// [`ready_inner`]: an item awaiting anyone is not `claimed`, and the grace is read only for
+/// the claims whose lease has run out.
+pub(crate) async fn claimed_lease_expiry(
+    client: &StoreClient<'_, '_>,
+    now: u64,
+) -> Result<Option<u64>> {
+    let claimed: Vec<String> = client
+        .select(&format!(
+            "SELECT DISTINCT ?item WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "?item <{}> ?c . FILTER EXISTS {{ ?item <{}> <{}> }}",
+                v::CLAIMED_BY,
+                v::STATUS,
+                v::OPEN
+            ))
+        ))
+        .await?
+        .into_iter()
+        .filter_map(|mut row| Some(row.remove("item")?.value))
+        .collect();
+    if claimed.is_empty() {
+        return Ok(None);
+    }
+    let items: Vec<Item> = model::load_open_for_readiness_of(client, &claimed)
+        .await?
+        .into_iter()
+        .filter(|item| item.awaiting.is_none() && item.claimed_by.is_some())
+        .collect();
+    let run_out: Vec<&str> = items
+        .iter()
+        .filter(|item| item.lease_expires.is_some_and(|ends| ends <= now))
+        .map(|item| item.iri.as_str())
+        .collect();
+    let grace = if run_out.is_empty() {
+        BTreeMap::new()
+    } else {
+        let mut ends = model::grace_ends(client, run_out).await?;
+        ends.retain(|_, ends| *ends > now);
+        ends
+    };
+    let excluded = items
+        .into_iter()
+        .filter_map(|item| {
+            let holder = item.claimed_by.clone()?;
+            let why = match item.lease_expires {
+                Some(expires) if expires <= now && !grace.contains_key(&item.iri) => {
+                    Excluded::LeaseExpired { holder, expires }
+                }
+                _ => Excluded::Claimed(holder),
+            };
+            Some((item, why))
+        })
+        .collect();
+    Ok(next_lease_expiry(
+        &ReadySet {
+            ready: Vec::new(),
+            excluded,
+            leverage: BTreeMap::new(),
+            grace,
+        },
+        now,
+    ))
 }
 
 /// What [`ready_exceptions`] found: how many items are ready, before offers, and the open
