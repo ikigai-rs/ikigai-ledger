@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.28.6
+
 ### Added
 
 - A page of one item's comments (ledger #5496): `comment` answers Source with `item`, `limit`
