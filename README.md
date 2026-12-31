@@ -1780,13 +1780,14 @@ The graveyard is **per ledger**, not shared. One graveyard would be a graph that
 ledger's deletes write into — one graph, one write scope, and therefore a path across the
 boundary the rest of this is built to keep closed.
 
-### ★ A delete is two writes, and the window between them has a name
+### ★ A delete is several writes, and the window between them has a name
 
 Moving quads from the live graph to the graveyard **cannot be one update**, because a
 scoped write can neither read nor write across graphs — that is what makes it a boundary
-rather than a filter. So a delete is: read the live quads, write them into the graveyard,
-then remove **exactly those quads** from the live graph and write the tombstone (those last
-two are one update, so *that* pair is atomic). A purge clears the graveyard first, then the
+rather than a filter. So a delete is: read the live quads, write them into the graveyard
+(in batches, each under the store's 1 MiB bound on a SPARQL text, since ledger #5513), then
+remove **exactly those quads** from the live graph and write the tombstone (those last two
+are one update, so *that* pair is atomic). A purge clears the graveyard first, then the
 live graph.
 
 ⚠ **"Exactly those quads" is the fix for a real loss.** Until 0.2.1 the removal re-ran the
@@ -1801,6 +1802,23 @@ graph beside the tombstone instead, an orphan that no later purge could reach. A
 still removes by selector — it is asked to leave nothing of the item — so a write racing a
 purge goes with it, except a new comment, event or session summary, which makes the purge
 read again (below).
+
+★ **The commit spells no quad** (ledger #5513). Through 0.28.6 it named every quad it removed
+twice, once to remove it and once to prove nothing else matched, so an item whose text and
+comments passed about 1 MiB could not be deleted at all (five comments of 900 KB were refused at
+4,505,868 bytes). Now the store computes, inside the commit, the count of what the item's selector
+matches and a SHA-256 over each matched quad's hash, sorted, and the commit removes what the
+selector matches only while both equal those of the quads read and archived. The hash of a quad
+covers its subject, predicate, object, the object's kind, datatype and language tag. SPARQL does
+not promise the order `GROUP_CONCAT` sees, so if a store ever summed them in another order the
+digests would differ and the delete would refuse with the item whole, never remove too much. The
+same handshake with a purge (ledger #2779) holds over batches: the delete looks for a purge's mark
+after its last batch, and takes its whole archive back, batch by batch, if it finds one. Session
+summaries move the same way: every batch is in the graveyard before any is removed from the
+session graph, so a stop leaves them in one graph or both, never in neither. Every batch that holds
+a quad of a comment, an event or a summary also holds the edge that names its item, and a removal in
+batches takes those edges last: a purge finds a dependent by that edge alone, so whatever a stop
+leaves behind, the next purge destroys.
 
 ### What a close and a reopen cost: the item, not the ledger's closed history
 
@@ -1860,17 +1878,20 @@ every commit holds only while the item has no dependent it did not list, a check
 update. A recoverable delete then reads and commits again, as for any racing write, and so does a
 purge. Only a dependent that is a blank node (which has no name to list, and which this crate never
 writes) makes a purge fall back to the 0.17.0 form, which copies the whole graph and works only in a
-graph inside the bound; a recoverable delete refuses one, as it always has. Nothing is batched: each
-removal is still one update, so it is atomic, and the ~340-event limit below did not move (a listed
-dependent costs about 70 bytes of update text where a branch cost about 150, against about 3 KB an
-event of inlined quads, so it moves by a few percent at most).
+graph inside the bound; a recoverable delete refuses one, as it always has. Each removal is still
+one update, so it is atomic. Since ledger #5513 a recoverable delete's archive is written in batches
+under the store's 1 MiB bound, and its commit spells no quad: it lists the dependents twice (to
+check them and to remove them), each under a `PREFIX` for its namespace (about 35 bytes), and checks
+that they are exactly the ones read by a count and a digest of their IRIs rather than a third list.
+So an item deletes with 10,000 dependents, whatever their text (tested in
+`tests/delete_past_limit.rs`); 14,000 were refused.
 
 ⚠ **The graveyard is touched first and the live graph last, deliberately: the live graph is
 the commit point.** Every read here looks at the live graph and none looks at the graveyard,
-so a process that dies between the two writes leaves the item **entirely present and
-undeleted**, with a copy already archived that no reader can see. A reader never observes a
+so a process that dies before the commit, between two archive batches included, leaves the item **entirely present and
+undeleted**, with all or part of a copy already archived that no reader can see. A reader never observes a
 half-deleted item — it sees the item, whole, until the moment it does not. And the state is
-*re-runnable*, not merely recoverable: the archive step is `INSERT DATA` of quads the graph
+*re-runnable*, not merely recoverable: each archive batch is `INSERT DATA` of quads the graph
 may already hold, and a store is a set, so issuing the same delete again converges. The
 other order would have put the window on the side where a crash destroys data.
 
@@ -2865,11 +2886,13 @@ is refused with a sentence naming its bound:
   for an item with any number of comments and events (500 are tested); 0.18.0's first form fell
   back to copying the whole graph past 250 and was refused there (see "What a delete and a purge
   cost").
-- **An item with more than about 340 events cannot be deleted.** Its delete inlines its quads into
-  one update, about 3 KB an event, and the store takes 1 MiB: 300 events deleted, 350 were refused.
-  The item stays whole and live, and that refused delete leaves a copy in the graveyard. Comments
-  cost a delete the same way. A purge inlines nothing, and took an item of 5,000 events in a graph
-  inside the copy bound.
+- **An item's delete is bounded by reading it, at 16 MiB, and no longer at 1 MiB** (ledger #5513). Through 0.28.6 a
+  delete inlined every quad it moved into one update, about 3 KB an event, and the store takes
+  1 MiB: an item with more than about 340 events, or about 1 MiB of comments, could not be deleted.
+  Now the archive is written in batches and the commit carries a digest instead of the quads, so
+  what bounds a delete is the list of the item's dependents in its commit (10,000 fit, 14,000 were
+  refused), and the store's 16 MiB bound on an answer to any caller but root: an item with 20
+  comments of 900 KB is refused, by a delete and by a purge, and stays whole. A purge inlines no text, and took an item of 5,000 events in a graph inside the copy bound.
 - **An item with somewhere between 5,000 and 7,500 events cannot show its history.** The answer
   passes the store's 16 MiB bound for an ordinary caller. A query with `LIMIT` still reads them. At
   30,000 events on one item, a delete and a purge refuse on the same bound.

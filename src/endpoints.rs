@@ -102,7 +102,7 @@
 //! because they are correct and because the day a read stops going through the store is the
 //! day they become load-bearing, but do not read that list as what keeps the cache honest.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -3989,8 +3989,14 @@ enum Selector {
     Narrow {
         /// The item, as a SPARQL term.
         item: String,
-        /// Each dependent, as a SPARQL term.
+        /// Each dependent, as a SPARQL term: a prefixed name under one of the prefixes
+        /// `prologue` declares, or the whole IRI.
         dependents: Vec<String>,
+        /// Each dependent's IRI, as read.
+        iris: Vec<String>,
+        /// A `PREFIX ledgerdepN: <…>` for each namespace `dependents` are written under
+        /// (ledger #5513). Every text that carries `dependents` starts with it.
+        prologue: String,
     },
     Whole {
         item: String,
@@ -4027,15 +4033,103 @@ impl Selector {
                 ),
             )
             .await?;
-        let mut dependents = Vec::with_capacity(rows.len());
+        let mut iris = Vec::with_capacity(rows.len());
         for row in &rows {
             let Some(s) = row.get("s") else { continue };
             if s.kind != "uri" {
                 return Ok(Selector::Whole { item });
             }
-            dependents.push(sparql::term(&s.term("s")?));
+            s.term("s")?;
+            iris.push(s.value.clone());
         }
-        Ok(Selector::Narrow { item, dependents })
+        let (prologue, dependents) = Self::compact(&iris);
+        Ok(Selector::Narrow {
+            item,
+            dependents,
+            iris,
+            prologue,
+        })
+    }
+
+    /// `iris` as SPARQL terms, each under a `PREFIX` for its namespace (up to its last `:`,
+    /// `/` or `#`) when its rest is a plain local name (letters, digits, `_` and `-`, not
+    /// starting with `-`), and the prologue declaring them (ledger #5513). A comment's IRI is
+    /// about 55 bytes and its local name about 25, so a list of 10,000 dependents is about
+    /// 340 KB rather than 600 KB. An IRI with no such name is written whole.
+    fn compact(iris: &[String]) -> (String, Vec<String>) {
+        let plain = |local: &str| {
+            !local.is_empty()
+                && !local.starts_with('-')
+                && local
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        };
+        let mut namespaces: Vec<&str> = Vec::new();
+        let mut prologue = String::new();
+        let terms = iris
+            .iter()
+            .map(|iri| {
+                let split = iri.rfind([':', '/', '#']).map(|at| iri.split_at(at + 1));
+                match split {
+                    Some((namespace, local)) if plain(local) => {
+                        let n = match namespaces.iter().position(|known| *known == namespace) {
+                            Some(n) => n,
+                            None => {
+                                namespaces.push(namespace);
+                                let n = namespaces.len() - 1;
+                                prologue.push_str(&format!(
+                                    "PREFIX {DEPENDENT_PREFIX}{n}: <{namespace}> "
+                                ));
+                                n
+                            }
+                        };
+                        format!("{DEPENDENT_PREFIX}{n}:{local}")
+                    }
+                    _ => sparql::term(&oxrdf::Term::from(oxrdf::NamedNode::new_unchecked(
+                        iri.clone(),
+                    ))),
+                }
+            })
+            .collect();
+        (prologue, terms)
+    }
+
+    /// The `PREFIX` every text carrying this selector's list of dependents starts with, or
+    /// nothing. ⚠ Once, at the start of the whole request: the store's parser refuses a prologue
+    /// after a `;`, so a caller that batches operations puts it before the batch.
+    fn prologue(&self) -> &str {
+        match self {
+            Selector::Narrow { prologue, .. } => prologue,
+            Selector::Whole { .. } => "",
+        }
+    }
+
+    /// A pattern that holds only while the item's dependents are exactly the ones read: the
+    /// same number, and the same digest of their IRIs, sorted (ledger #5513). It is the
+    /// commit's "no dependent it did not read" check without spelling the list a third time.
+    /// As for [`Selector::unchanged`], a digest the store computed in another order matches
+    /// nothing, and the delete refuses. Empty for [`Selector::Whole`], which names none.
+    fn same_dependents(&self) -> String {
+        match self {
+            Selector::Narrow { item, iris, .. } => {
+                let mut sorted: Vec<&str> = iris.iter().map(String::as_str).collect();
+                sorted.sort();
+                sorted.dedup();
+                format!(
+                    "{{ SELECT (COUNT(?x) AS ?deleteDependents) (SHA256(GROUP_CONCAT(?x; \
+                     separator=\" \")) AS ?deleteDependentsDigest) WHERE {{ {{ SELECT ?x WHERE \
+                     {{ {{ SELECT DISTINCT ?y WHERE {{ {} }} }} BIND(STR(?y) AS ?x) }} ORDER BY ?x }} \
+                     }} }} FILTER(?deleteDependents = {} && ?deleteDependentsDigest = {})",
+                    Self::dependent_pattern("?y", item),
+                    integer(sorted.len() as i64),
+                    literal(&format!(
+                        "{:x}",
+                        Sha256::digest(sorted.join(" ").as_bytes())
+                    ))
+                )
+            }
+            Selector::Whole { .. } => String::new(),
+        }
     }
 
     /// The edges pointing at the item that go with it: every one but another item's history
@@ -4056,10 +4150,15 @@ impl Selector {
 
     /// A pattern binding `?s ?p ?o` to each quad of the set, possibly more than once (a
     /// dependent's own `onItem` edge is also an edge pointing at the item): `SELECT DISTINCT`
-    /// over it. ⚠ ONE line, like [`rows_as_values`] and for the same reason (ledger #2819).
+    /// over it. ⚠ ONE line (ledger #2819): the store's scanner reads a `<` inside parentheses
+    /// both as an IRI and as a less-than, and in the less-than reading the `#` of a `ledger:`
+    /// predicate opens a comment that runs to the end of the line, so a pattern spread over many
+    /// lines forks a reading per line until the store refuses it (`MAX_SCAN_BRANCHES`).
     fn pattern(&self) -> String {
         match self {
-            Selector::Narrow { item, dependents } => {
+            Selector::Narrow {
+                item, dependents, ..
+            } => {
                 let mut branches = vec![
                     format!("{{ {item} ?p ?o BIND({item} AS ?s) }}"),
                     format!(
@@ -4097,18 +4196,29 @@ impl Selector {
     /// its edge alone would orphan them where no later read could find them. With
     /// `refuse_unnamed`, the removal instead matches nothing at all while such a dependent exists,
     /// and its caller reads again.
+    ///
+    /// `except` is one quad of the item's own the removal leaves, by its predicate and object: the
+    /// transient marker a guarded commit writes in the same update (see
+    /// `condition::Gate::open_op`), which its last operation removes.
     fn removal(
         &self,
         client: &StoreClient<'_, '_>,
         graph: LedgerGraph,
         guard: &str,
         refuse_unnamed: bool,
+        except: Option<(&str, &str)>,
     ) -> String {
         match self {
-            Selector::Narrow { item, dependents } => {
+            Selector::Narrow {
+                item, dependents, ..
+            } => {
                 let mut template = format!("{item} ?p0 ?o0 . ?s1 ?p1 {item} .");
+                let own = match except {
+                    Some((p, o)) => format!("FILTER(?p0 != <{p}> || ?o0 != <{o}>)"),
+                    None => String::new(),
+                };
                 let mut branches = vec![
-                    format!("{{ {item} ?p0 ?o0 }}"),
+                    format!("{{ {item} ?p0 ?o0 {own} }}"),
                     format!(
                         "{{ ?s1 ?p1 {item} {} }}",
                         Self::inbound_filter(
@@ -4146,12 +4256,47 @@ impl Selector {
                     )
                 )
             }
-            Selector::Whole { .. } => format!(
-                "DELETE {{ {} }} WHERE {{ {} }}",
-                graph.wrap(client, "?s ?p ?o"),
-                graph.wrap(client, &format!("{guard} {}", self.pattern()))
-            ),
+            Selector::Whole { item } => {
+                let except = match except {
+                    Some((p, o)) => {
+                        format!("FILTER(?s != {item} || ?p != <{p}> || ?o != <{o}>)")
+                    }
+                    None => String::new(),
+                };
+                format!(
+                    "DELETE {{ {} }} WHERE {{ {} }}",
+                    graph.wrap(client, "?s ?p ?o"),
+                    graph.wrap(client, &format!("{guard} {} {except}", self.pattern()))
+                )
+            }
         }
+    }
+
+    /// A pattern that holds only while the set in the graph is exactly `rows`: the same number
+    /// of quads, and the same digest of them (ledger #5513). It spells no row, so a commit that
+    /// carries it is a few hundred bytes however large the item is.
+    ///
+    /// The digest is [`rows_digest`], computed again by the store over what the selector
+    /// matches now: each quad's hash ([`ROW_HASH`]), sorted, joined with a space, and hashed.
+    ///
+    /// ★ **It can only refuse wrongly, never remove too much.** SPARQL does not promise that
+    /// `GROUP_CONCAT` sees its rows in the order a sub-select sorted them. If a store ever fed
+    /// them in another order, the digest it computes would differ from the one computed here
+    /// and the pattern would match nothing: the commit removes nothing, and the delete reads
+    /// again and refuses after `DELETE_ATTEMPTS`, the item whole. The same holds for a row whose
+    /// hash the store cannot compute (a blank node has no `STR`): `COUNT(?h)` skips it, so the
+    /// count differs. Equal counts and digests mean the same set of quads, short of a SHA-256
+    /// collision.
+    fn unchanged(&self, rows: &[sparql::Row]) -> String {
+        format!(
+            "{{ SELECT (COUNT(?h) AS ?deleteRows) (SHA256(GROUP_CONCAT(?h; separator=\" \")) AS \
+             ?deleteDigest) WHERE {{ {{ SELECT ?h WHERE {{ {{ SELECT DISTINCT ?s ?p ?o WHERE \
+             {{ {} }} }} BIND({ROW_HASH} AS ?h) }} ORDER BY ?h }} }} }} \
+             FILTER(?deleteRows = {} && ?deleteDigest = {})",
+            self.pattern(),
+            integer(rows.len() as i64),
+            literal(&rows_digest(rows))
+        )
     }
 
     /// A filter that holds only while the item has no dependent this selector did not name: one
@@ -4161,7 +4306,9 @@ impl Selector {
     /// ★ A commit that removes what was read needs it as well as its rows check (ledger #2922):
     /// a dependent written between the read of the dependents and the read of the rows put its
     /// ownership edge, and only that, into the rows, so the rows check passed and the rest of it
-    /// stayed live as an orphan. Found by `comment_delete_race`, 1 round in 300.
+    /// stayed live as an orphan. Found by `comment_delete_race`, 1 round in 300. Since ledger
+    /// #5513 a recoverable delete's commit checks the same with [`Selector::same_dependents`],
+    /// which spells no list; a purge's live removal still uses this one.
     ///
     /// ⚠ A sub-select counted ONCE, not a `FILTER NOT EXISTS`: a group's filter is evaluated
     /// for every solution of the group, and a purge's removal has one per quad of the item, so
@@ -4169,7 +4316,9 @@ impl Selector {
     /// item with 500 dependents took 77 s in a debug build that way, and under 0.3 s this way.
     fn no_unnamed_dependent(&self) -> String {
         match self {
-            Selector::Narrow { item, dependents } => format!(
+            Selector::Narrow {
+                item, dependents, ..
+            } => format!(
                 "{{ SELECT (COUNT(?x) AS ?unnamedDependents) WHERE {{ {} \
                  MINUS {{ VALUES ?x {{ {} }} }} }} }} FILTER(?unnamedDependents = 0)",
                 Self::dependent_pattern("?x", item),
@@ -4189,7 +4338,8 @@ impl Selector {
             .select(
                 client,
                 &format!(
-                    "SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
+                    "{}SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
+                    self.prologue(),
                     graph.wrap(client, &format!("{{ {} }}", self.pattern()))
                 ),
             )
@@ -4226,6 +4376,194 @@ fn content_hash(rows: &[sparql::Row]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
+/// The prefixes a [`Selector`]'s list of dependents is written under, numbered from 0, one per
+/// namespace (ledger #5513).
+const DEPENDENT_PREFIX: &str = "ledgerdep";
+
+/// One quad's hash, as the store computes it inside an update over `?s ?p ?o` (ledger #5513):
+/// the SHA-256 of the subject's, the predicate's and the object's hashes, the object's kind
+/// (`i` for an IRI, `l` for a literal), its datatype and its language tag, each apart by one
+/// space. [`row_hash`] is the same function here.
+///
+/// The variable-length parts are hashed, so their text can hold anything (a space, a quote, a
+/// line break) without making two quads spell the same string; the datatype is an IRI and the
+/// tag a language tag, and neither holds a space. `IF` keeps `DATATYPE` and `LANG` off an IRI,
+/// where each is an error.
+const ROW_HASH: &str = "SHA256(CONCAT(SHA256(STR(?s)), \" \", SHA256(STR(?p)), \" \", \
+    IF(isIRI(?o), \"i\", \"l\"), \" \", SHA256(STR(?o)), \" \", \
+    IF(isLITERAL(?o), STR(DATATYPE(?o)), \"\"), \" \", IF(isLITERAL(?o), LANG(?o), \"\")))";
+
+/// [`ROW_HASH`] of one row read out of the store, or `None` for a row without all three terms.
+///
+/// A literal without a datatype in the results is `xsd:string`, or `rdf:langString` when it
+/// has a tag: what `DATATYPE` answers for it in SPARQL 1.1 over RDF 1.1.
+fn row_hash(row: &sparql::Row) -> Option<String> {
+    let (s, p, o) = (row.get("s")?, row.get("p")?, row.get("o")?);
+    let hex = |text: &str| format!("{:x}", Sha256::digest(text.as_bytes()));
+    let (kind, datatype, lang) = if o.kind == "uri" {
+        ("i", String::new(), String::new())
+    } else {
+        let datatype = o.datatype.clone().unwrap_or_else(|| {
+            if o.lang.is_some() {
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#langString".to_string()
+            } else {
+                "http://www.w3.org/2001/XMLSchema#string".to_string()
+            }
+        });
+        ("l", datatype, o.lang.clone().unwrap_or_default())
+    };
+    Some(hex(&format!(
+        "{} {} {kind} {} {datatype} {lang}",
+        hex(&s.value),
+        hex(&p.value),
+        hex(&o.value)
+    )))
+}
+
+/// The digest [`Selector::unchanged`] compares: each row's [`row_hash`], sorted, joined with a
+/// space, and hashed. Sorted here by byte, which for lowercase hex is the order SPARQL's
+/// `ORDER BY` gives the same strings.
+fn rows_digest(rows: &[sparql::Row]) -> String {
+    let mut hashes: Vec<String> = rows.iter().filter_map(row_hash).collect();
+    hashes.sort();
+    format!("{:x}", Sha256::digest(hashes.join(" ").as_bytes()))
+}
+
+/// The most bytes of data one batch of [`write_data`] carries: the store's bound on a SPARQL
+/// text, less room for the wrapper (`INSERT DATA { GRAPH <…> { … } }`).
+const DATA_BATCH_BYTES: usize = ikigai_store::limits::MAX_SPARQL_BYTES - 4096;
+
+/// Lines of data (one triple a line, as [`rows_as_data`] writes them) in batches of at most
+/// `budget` bytes each, a line never split. A line past `budget` alone is a batch of its own,
+/// which the store then refuses; no single quad this crate wrote can be one, since the update
+/// that wrote it was under the same bound.
+fn data_batches(data: &str, budget: usize) -> Vec<String> {
+    let mut batches = Vec::new();
+    let mut batch = String::new();
+    for line in data.lines() {
+        if !batch.is_empty() && batch.len() + line.len() + 1 > budget {
+            batches.push(std::mem::take(&mut batch));
+        }
+        batch.push_str(line);
+        batch.push('\n');
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+/// The subject of one line of [`rows_as_data`], and whether the line is the edge that makes that
+/// subject a dependent of `item` ([`Selector::dependent_pattern`]). An IRI holds no space, so the
+/// first space ends the subject.
+fn dependent_edge<'d>(line: &'d str, item: &str) -> (&'d str, bool) {
+    let (subject, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let edge = [v::ON_ITEM, v::SESSION_ITEM, v::WAITS_ON]
+        .iter()
+        .any(|p| rest == format!("<{p}> <{item}> ."));
+    (subject, edge)
+}
+
+/// The batches of an `INSERT DATA`: [`data_batches`], but each batch that holds a quad of a
+/// dependent of `item` also holds that dependent's edge to the item, repeated when its quads
+/// are split over two.
+///
+/// ★ A purge finds a dependent in the graveyard by that edge and by nothing else. Without the
+/// repeat, a comment whose text went in one batch and whose `onItem` was to go in the next stayed
+/// in the graveyard for good when the delete stopped between the two and the item was then purged.
+/// Repeated rather than only written first, because a purge between two batches takes the
+/// edges it finds away.
+fn insert_batches(item: &str, data: &str, budget: usize) -> Vec<String> {
+    let mut edges: BTreeMap<&str, String> = BTreeMap::new();
+    for line in data.lines() {
+        if let (subject, true) = dependent_edge(line, item) {
+            let of = edges.entry(subject).or_default();
+            of.push_str(line);
+            of.push('\n');
+        }
+    }
+    let mut batches = Vec::new();
+    let mut batch = String::new();
+    // The subject whose edge the batch in hand already holds: the rows are sorted by subject.
+    let mut named = None;
+    for line in data.lines() {
+        let (subject, edge) = dependent_edge(line, item);
+        let all = edges.get(subject).map_or("", String::as_str);
+        let mut lead = if named == Some(subject) { "" } else { all };
+        let own = if edge { 0 } else { line.len() + 1 };
+        if !batch.is_empty() && batch.len() + lead.len() + own > budget {
+            batches.push(std::mem::take(&mut batch));
+            lead = all;
+        }
+        batch.push_str(lead);
+        if !edge {
+            batch.push_str(line);
+            batch.push('\n');
+        }
+        named = Some(subject);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
+}
+
+/// The batches of a `DELETE DATA`: every dependent's edge to `item` last, so a stop between two
+/// leaves no quad that the next clear cannot find (see [`insert_batches`]).
+fn delete_batches(item: &str, data: &str, budget: usize) -> Vec<String> {
+    let (edges, rest): (Vec<&str>, Vec<&str>) =
+        data.lines().partition(|line| dependent_edge(line, item).1);
+    data_batches(&[rest, edges].concat().join("\n"), budget)
+}
+
+/// Which way [`write_data`] writes.
+#[derive(Clone, Copy)]
+enum DataOp {
+    Insert,
+    Delete,
+}
+
+/// Where [`write_data`] writes.
+#[derive(Clone, Copy)]
+enum DataGraph {
+    /// The ledger's graveyard.
+    Deleted,
+    /// The ledger's session graph.
+    Session,
+}
+
+/// `INSERT DATA` or `DELETE DATA` (`op`) of `data`, quads of `item` and its dependents, into
+/// `graph`, as several updates each under the store's bound (ledger #5513). Each batch is a set
+/// operation and re-runnable, so a stop between two leaves a part written that the next run
+/// writes again or takes back, and that a purge finds whole ([`insert_batches`]).
+async fn write_data(
+    client: &StoreClient<'_, '_>,
+    graph: DataGraph,
+    op: DataOp,
+    item: &str,
+    data: &str,
+) -> Result<()> {
+    let (op, batches) = match op {
+        DataOp::Insert => ("INSERT DATA", insert_batches(item, data, DATA_BATCH_BYTES)),
+        DataOp::Delete => ("DELETE DATA", delete_batches(item, data, DATA_BATCH_BYTES)),
+    };
+    for batch in batches {
+        match graph {
+            DataGraph::Deleted => {
+                client
+                    .update_deleted(&format!("{op} {{ {} }}", client.in_deleted_graph(&batch)))
+                    .await?
+            }
+            DataGraph::Session => {
+                client
+                    .update_session(&format!("{op} {{ {} }}", client.in_session_graph(&batch)))
+                    .await?
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rows read out of the store, written back as SPARQL data — through the store's own term
 /// serializer, never a spelling of ours, and refusing a blank node (see
 /// [`sparql::Binding::term`]).
@@ -4245,34 +4583,6 @@ fn rows_as_data(rows: &[sparql::Row]) -> Result<String> {
     Ok(triples)
 }
 
-/// The same rows as a `VALUES (?s ?p ?o)` block's body, one `( s p o )` per row, all on ONE
-/// line.
-///
-/// ⚠ **One line is load-bearing** (ledger #2819). The store's scanner reads a `<` inside
-/// parentheses both as an IRI and as a less-than, and in the less-than reading the `#` of a
-/// `ledger:` predicate opens a comment that runs to the end of the line. With a row per line
-/// every row resumed that reading and forked it again, and past 64 open readings
-/// (`MAX_SCAN_BRANCHES`) the store refused the update: an item with about twenty triples
-/// beyond its own could not be deleted at all, and attribution events put that many on most
-/// items that were ever claimed. On one line the comment runs past every row, so the
-/// readings stay a handful whatever the row count. A literal's newline is escaped by the
-/// store's term serializer, so no term breaks the line.
-fn rows_as_values(rows: &[sparql::Row]) -> Result<String> {
-    let mut values = Vec::new();
-    for row in rows {
-        let (Some(s), Some(p), Some(o)) = (row.get("s"), row.get("p"), row.get("o")) else {
-            continue;
-        };
-        values.push(format!(
-            "( {} {} {} )",
-            sparql::term(&s.term("s")?),
-            sparql::term(&p.term("p")?),
-            sparql::term(&o.term("o")?)
-        ));
-    }
-    Ok(values.join(" "))
-}
-
 /// How many times a recoverable delete reads and commits again when writes keep landing on
 /// its item in between, before it refuses (see `delete_item`).
 const DELETE_ATTEMPTS: usize = 16;
@@ -4284,7 +4594,7 @@ const DELETE_ATTEMPTS: usize = 16;
 /// AT it (a `blocks` from another item would otherwise name something that no longer
 /// resolves). [`Selector`] is that set.
 ///
-/// # ★ Why this is TWO updates, and what a reader sees between them
+/// # ★ Why this is several updates, and what a reader sees between them
 ///
 /// A delete moves quads between the ledger's graph and its graveyard, and **a scoped
 /// update can neither read nor write across graphs** — that is the whole point of the
@@ -4294,21 +4604,24 @@ const DELETE_ATTEMPTS: usize = 16;
 ///
 /// 1. a scoped **read** of the live graph — the quads, which this already did for the
 ///    tombstone's hash;
-/// 2. a scoped **write to the graveyard**, inserting them as data;
-/// 3. a scoped **write to the live graph**, removing **exactly those quads** and writing
-///    the tombstone — which is still one update, so *that* pair is atomic.
+/// 2. scoped **writes to the graveyard**, inserting them as data, in batches each under the
+///    store's 1 MiB bound on a SPARQL text (ledger #5513, [`write_data`]): an item whose text
+///    and comments pass 1 MiB cannot be archived in one;
+/// 3. ONE scoped **write to the live graph**, removing **exactly those quads** and writing
+///    the tombstone — so *that* pair is atomic.
 ///
 /// ⚠ **The graveyard is touched first and the live graph last, deliberately: the live
 /// graph is the commit point.** Every read in this crate looks at the live graph and none
-/// looks at the graveyard, so a crash between the two writes leaves the item *entirely
-/// present and undeleted* — with a copy already archived, which no reader can see. A
-/// reader therefore never observes a half-deleted item: it sees the item, whole, until the
-/// moment it does not. The state is re-runnable rather than merely recoverable, because
-/// step 2 is `INSERT DATA` of quads the graph may already hold, and a store is a set.
-/// The other order — remove first, archive second — would put the window on the side where
-/// a crash destroys data, which is not a trade worth making for one fewer sentence here.
+/// looks at the graveyard, so a crash anywhere before the commit (between two batches
+/// included) leaves the item *entirely present and undeleted* — with all or part of a copy
+/// already archived, which no reader can see. A reader therefore never observes a
+/// half-deleted item: it sees the item, whole, until the moment it does not. The state is
+/// re-runnable rather than merely recoverable, because each batch of step 2 is `INSERT DATA`
+/// of quads the graph may already hold, and a store is a set. The other order — remove
+/// first, archive second — would put the window on the side where a crash destroys data,
+/// which is not a trade worth making for one fewer sentence here.
 ///
-/// # ★ Why step 3 is `DELETE DATA` of the rows read, and not the selector again
+/// # ★ Why step 3 removes the rows read, and how it knows they are the rows read
 ///
 /// Because the selector is re-evaluated at step 3, and the store does not hold still
 /// between step 1 and step 3. In 0.2.1 the removal was `DELETE … WHERE { selector }`, so a
@@ -4326,12 +4639,24 @@ const DELETE_ATTEMPTS: usize = 16;
 /// tombstone, an orphan that no reader shows and that no later purge could reach, since a
 /// purge of a deleted item touches only the graveyard and the tombstone: a pasted secret in a
 /// racing comment could never be destroyed. Now the removal's `WHERE` holds only while the
-/// item is live and nothing matches the selector beyond the rows read, and the tombstone is
+/// item is live and what the selector matches is exactly the rows read, and the tombstone is
 /// written only once the item is no longer live. A write that raced makes the commit match
 /// nothing, and the delete reads, archives and commits again, up to `DELETE_ATTEMPTS` times.
 /// That retry is a guarantee rather than a loop that reopens the window, because every write
 /// on an item carries [`live`] in its own update (ledger #764): a write lands before the
 /// commit, and is then read by the retry, or after it, and then lands nowhere.
+///
+/// ★ **The commit spells no row** (ledger #5513). Through 0.28.6 it named every quad twice:
+/// in a `DELETE DATA`-shaped template, and in a `MINUS { VALUES … }` that proved nothing else
+/// matched. That passed the store's 1 MiB bound with the archive, so an item with five comments
+/// of 900 KB could not be deleted at all. Now the commit's `WHERE` has the store compute a
+/// count and a digest of what the selector matches at that moment ([`Selector::unchanged`]),
+/// and compares them with those of the rows read; its `DELETE` removes what the selector
+/// matches, in the same update, so what is removed is exactly what the digest covered, and so
+/// the rows read. A digest the store computed differently for any reason (an order SPARQL does
+/// not promise, a term it cannot hash) matches nothing, and the delete refuses after its
+/// retries with the item whole: it can refuse wrongly, never remove too much. The commit is a
+/// few hundred bytes plus the list of the item's dependents, whatever their text.
 ///
 /// The same argument runs backwards for `purge`, which must clear both graphs: it empties
 /// the **graveyard** first and the live graph second, so an interrupted purge leaves the
@@ -4442,7 +4767,7 @@ async fn delete_item(
             // `?o = <item>` would take that delete's tombstone edge with it. And only while
             // it has no dependent this attempt did not read: one written since matches
             // nothing here, and the purge reads again below.
-            selector.removal(client, LedgerGraph::Live, &live(&item.iri), true)
+            selector.removal(client, LedgerGraph::Live, &live(&item.iri), true, None)
         } else if rows.is_empty() {
             String::new()
         } else {
@@ -4459,51 +4784,51 @@ async fn delete_item(
                     .filter(|line| !now_read.contains(line))
                     .map(|line| format!("{line}\n"))
                     .collect();
-                if !stale.is_empty() {
-                    client
-                        .update_deleted(&format!(
-                            "DELETE DATA {{ {} }}",
-                            client.in_deleted_graph(&stale)
-                        ))
-                        .await?;
-                }
-            }
-            client
-                .update_deleted(&format!(
-                    "INSERT DATA {{ {} }}",
-                    client.in_deleted_graph(&data)
-                ))
+                write_data(
+                    client,
+                    DataGraph::Deleted,
+                    DataOp::Delete,
+                    &item.iri,
+                    &stale,
+                )
                 .await?;
-            // ★ The commit decides inside the write (ledger #2780): it removes the quads read,
-            // and only while the item is live and NOTHING else matches the selector. A write
-            // that landed after the read (a comment, an edit) makes this match nothing, the
-            // item stays live, and the delete reads again below.
-            // Check the snapshot before inserting the marker, which itself
-            // would otherwise appear to be a new item property.
+            }
+            // In batches, each under the store's bound (ledger #5513): an item whose text passes
+            // 1 MiB cannot be archived in one update. A stop between two batches leaves part of
+            // an archive no reader sees, and the item whole in the live graph.
+            write_data(client, DataGraph::Deleted, DataOp::Insert, &item.iri, &data).await?;
+            // ★ The commit decides inside the write (ledger #2780): it removes what the selector
+            // matches, and only while the item is live and that is exactly the quads read and
+            // archived, by count and digest (ledger #5513). A write that landed after the read
+            // (a comment, an edit) makes this match nothing, the item stays live, and the delete
+            // reads again below.
             let snapshot = format!(
-                "{} {} {} FILTER NOT EXISTS {{ {{ {} }} MINUS {{ VALUES (?s ?p ?o) {{ {} }} }} }}",
+                "{} {} {} {}",
                 live(&item.iri),
                 across::no_mirrored_links(&item.iri),
-                selector.no_unnamed_dependent(),
-                selector.pattern(),
-                rows_as_values(&rows)?
+                selector.same_dependents(),
+                selector.unchanged(&rows),
             );
-            let when = if let Some(g) = guarded {
+            let removal = if let Some(g) = guarded {
+                // Check the snapshot before inserting the marker, which itself would otherwise
+                // appear to be a new item property; the removal then leaves the marker to the
+                // last operation.
                 first = gate.open_op(
                     client,
                     &item.iri,
                     &marker,
                     &format!("{snapshot} {}", g.clause(&item.iri)),
                 );
-                &held
+                selector.removal(
+                    client,
+                    LedgerGraph::Live,
+                    &held,
+                    false,
+                    Some((v::CONDITION_HELD, &marker)),
+                )
             } else {
-                &snapshot
+                selector.removal(client, LedgerGraph::Live, &snapshot, false, None)
             };
-            let removal = format!(
-                "DELETE {{ {} }} WHERE {{ {} }}",
-                client.in_graph(&data),
-                client.in_graph(when)
-            );
             archive = Some(data);
             removal
         };
@@ -4572,8 +4897,13 @@ async fn delete_item(
         // so an INSERT before the DELETE would write the tombstone and then remove it. SPARQL
         // runs `;`-separated operations in order, which is what makes this safe and also what
         // makes it fragile enough to say out loud.
+        // The selector's `PREFIX`es open the request, once: the store's parser takes a
+        // prologue before the first operation only, not after a `;`.
         client
-            .update(&batch(&[
+            .update(&format!(
+                "{}{}",
+                selector.prologue(),
+                batch(&[
                 first,
                 removal,
                 format!(
@@ -4588,7 +4918,7 @@ async fn delete_item(
                     client.in_graph(&live(&item.iri)),
                 ),
                 gate.close_op(client,&item.iri,&marker),
-            ]))
+            ])))
             .await?;
         // An item still live after its commit lost the commit to a write, and is read again:
         // for a recoverable delete any write since the read, for a purge a new dependent (the
@@ -4604,12 +4934,7 @@ async fn delete_item(
             let fresh = require_item(client, &item.iri).await?;
             if !g.matches(&fresh) {
                 if let Some(data) = &archive {
-                    client
-                        .update_deleted(&format!(
-                            "DELETE DATA {{ {} }}",
-                            client.in_deleted_graph(data)
-                        ))
-                        .await?;
+                    write_data(client, DataGraph::Deleted, DataOp::Delete, &item.iri, data).await?;
                 }
                 return Err(g.miss(client, &item.iri, "deleted", None, None).await?);
             }
@@ -4649,12 +4974,14 @@ async fn delete_item(
             ))
             .await?;
         if purged {
-            client
-                .update_deleted(&format!(
-                    "DELETE DATA {{ {} }}",
-                    client.in_deleted_graph(&archived_here)
-                ))
-                .await?;
+            write_data(
+                client,
+                DataGraph::Deleted,
+                DataOp::Delete,
+                &item.iri,
+                &archived_here,
+            )
+            .await?;
         }
     }
     if destroy {
@@ -4768,31 +5095,23 @@ async fn purge_archived(
 /// `session::SessionsEndpoint::sink`). The summaries are not in the tombstone's quad count or
 /// hash, which describe the ledger graph.
 async fn move_summaries(client: &StoreClient<'_, '_>, item: &str, destroy: bool) -> Result<String> {
-    let item = sparql::iri(item, "item")?;
+    let term = sparql::iri(item, "item")?;
     let rows = client
         .select_session(&format!(
             "SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
-            client.in_session_graph(&format!("?s <{}> {item} . ?s ?p ?o", v::SESSION_ITEM))
+            client.in_session_graph(&format!("?s <{}> {term} . ?s ?p ?o", v::SESSION_ITEM))
         ))
         .await?;
     if rows.is_empty() {
         return Ok(String::new());
     }
     let data = rows_as_data(&rows)?;
+    // ★ In batches (ledger #5513), and every one archived before any is removed: a stop in
+    // between leaves the summaries in the session graph, or in both graphs, never in neither.
     if !destroy {
-        client
-            .update_deleted(&format!(
-                "INSERT DATA {{ {} }}",
-                client.in_deleted_graph(&data)
-            ))
-            .await?;
+        write_data(client, DataGraph::Deleted, DataOp::Insert, item, &data).await?;
     }
-    client
-        .update_session(&format!(
-            "DELETE DATA {{ {} }}",
-            client.in_session_graph(&data)
-        ))
-        .await?;
+    write_data(client, DataGraph::Session, DataOp::Delete, item, &data).await?;
     Ok(if destroy { String::new() } else { data })
 }
 
@@ -4813,7 +5132,11 @@ async fn clear_archive(client: &StoreClient<'_, '_>, item: &str) -> Result<usize
         LedgerGraph::Graveyard
             .update(
                 client,
-                &selector.removal(client, LedgerGraph::Graveyard, "", false),
+                &format!(
+                    "{}{}",
+                    selector.prologue(),
+                    selector.removal(client, LedgerGraph::Graveyard, "", false, None)
+                ),
             )
             .await?;
     }
