@@ -9,11 +9,18 @@
 //! asked under the narrow grants a worker holds, once as shipped and once with every filtered
 //! call forced through the whole-ledger read, and must give the same bytes. Regenerate with
 //! `ORACLE_WRITE=1` ONLY on a build with the old read.
+//!
+//! Ledger #5113 added seed 5113 (closed items with several labels, open items that also hold
+//! `status closed`) and asks every question through the whole read once with each form of its
+//! label read. The fixture's lines for that seed were written with `ORACLE_WRITE=1`, which
+//! forces the old label read (`LabelRead::Scan`, every label in the graph); the lines for seed
+//! 5112 did not change.
 
 mod common;
 
 use common::*;
 use ikigai_core::{Capability, Clock, Fallback, Kernel, Space, Time};
+use ikigai_ledger::model::{set_label_read_for_tests, LabelRead};
 use ikigai_store::DurableStore;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -301,6 +308,46 @@ fn corpus(seed: u64) -> Kernel {
         }
         sink(&kernel, "urn:iki:ledger:close", &[("item", &old)]);
     }
+    if seed != 5112 {
+        // Ledger #5113, after every draw the first seed makes, so its answers stand: closed
+        // items with several labels, and open items that also hold `status closed` by a
+        // hand edit, whose labels a read from the open items must still find.
+        for h in 0..40usize {
+            let mut labels: Vec<&str> = LABELS
+                .iter()
+                .copied()
+                .filter(|_| rng.next(2) == 0)
+                .collect();
+            if labels.is_empty() {
+                labels.push(LABELS[h % 4]);
+            }
+            let labels = labels.join(",");
+            let old = append(
+                &kernel,
+                &format!("Older {h}"),
+                &[("kind", KINDS[h % 3]), ("labels", labels.as_str())],
+            );
+            sink(&kernel, "urn:iki:ledger:close", &[("item", &old)]);
+        }
+        let graph = "urn:iki:ledger:graph:default";
+        let ns = "https://ikigai-rs.dev/ns/ledger#";
+        let both: String = iris
+            .iter()
+            .filter(|_| rng.next(6) == 0)
+            .map(|iri| format!("<{iri}> <{ns}status> <{ns}closed> .\n"))
+            .collect();
+        sink(
+            &kernel,
+            "urn:iki:store:graph-update",
+            &[
+                ("graph", graph),
+                (
+                    "content",
+                    &format!("INSERT DATA {{ GRAPH <{graph}> {{ {both} }} }}"),
+                ),
+            ],
+        );
+    }
     now.store(T0 + 3_600_000, Ordering::SeqCst);
     kernel
 }
@@ -398,7 +445,15 @@ fn answers(kernel: &Kernel, seed: u64, whole: bool) -> Vec<(String, String)> {
     out
 }
 
-const SEEDS: [u64; 1] = [5112];
+const SEEDS: [u64; 2] = [5112, 5113];
+
+/// Every form of the whole read's label read (ledger #5113), the shipped one among them.
+const LABEL_READS: [LabelRead; 4] = [
+    LabelRead::Scan,
+    LabelRead::Join,
+    LabelRead::Exists,
+    LabelRead::Values,
+];
 
 /// ★ One corpus per seed, asked every question as shipped, then the subset again with every
 /// filtered call forced through the whole-ledger read (cutoff 0), which also starts from the
@@ -407,14 +462,26 @@ const SEEDS: [u64; 1] = [5112];
 fn every_face_answers_as_the_read_of_every_item_did() {
     let mut got = Vec::new();
     let mut whole = Vec::new();
+    let mut forms = Vec::new();
     for seed in SEEDS {
         let kernel = corpus(seed);
-        got.extend(answers(&kernel, seed, false));
-        if std::env::var("ORACLE_WRITE").is_err() {
-            ikigai_ledger::select::test_hooks::set_cutoff_for_tests(Some(0));
-            whole.extend(answers(&kernel, seed, true));
-            ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
+        if std::env::var("ORACLE_WRITE").is_ok() {
+            // The fixture is the old read's: every label in the graph, kept for the open items.
+            set_label_read_for_tests(Some(LabelRead::Scan));
+            got.extend(answers(&kernel, seed, false));
+            set_label_read_for_tests(None);
+            continue;
         }
+        got.extend(answers(&kernel, seed, false));
+        ikigai_ledger::select::test_hooks::set_cutoff_for_tests(Some(0));
+        whole.extend(answers(&kernel, seed, true));
+        // Every question through the whole read, with each form of its label read.
+        for form in LABEL_READS {
+            set_label_read_for_tests(Some(form));
+            forms.push((form, answers(&kernel, seed, false)));
+        }
+        set_label_read_for_tests(None);
+        ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
     }
     if std::env::var("ORACLE_WRITE").is_ok() {
         let text: String = got.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
@@ -441,6 +508,15 @@ fn every_face_answers_as_the_read_of_every_item_did() {
         .iter()
         .filter_map(|line| line.split_once('\t'))
         .collect();
+    for (form, answered) in &forms {
+        for (key, value) in answered {
+            assert_eq!(
+                by_key.get(key.as_str()),
+                Some(&value.as_str()),
+                "whole read, labels read by {form:?}: {key}"
+            );
+        }
+    }
     assert!(!whole.is_empty());
     for (key, value) in &whole {
         assert_eq!(

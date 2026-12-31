@@ -4,6 +4,18 @@
 
 ### Changed
 
+- A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of
+  the open items only (ledger #5113, `fill_open_labels`): one SELECT joined to `status open`,
+  instead of every `label` in the graph kept for the open items in Rust. What `next` answers does
+  not change, on any face; `about` and `blocks` are read as before. At 20,000 open items with
+  80,000 closed, 1,009 ms, was 1,239 ms; on an operator's queue of 537 open and 12,888 closed,
+  27 ms, was 97 ms; with 20,000 closed, 879 ms, was 895 ms; with no closed items, 680 ms, was
+  662 ms (Apple silicon, release build, plain face, medians of 9 taken in turns in one build;
+  `docs/next-profile.md`). `tests/read_cost.rs` does not change: its closed items carry no
+  labels. Tests: `tests/next_label_rows.rs` (the label read's rows do not grow with closed
+  items), and `tests/next_open_lead_oracle.rs` with a second seed (closed items with several
+  labels, open items also holding `status closed`) asked through every form of the label read.
+  Nothing persisted changes.
 - The list of ledgers (`urn:iki:ledger:ledgers`) counts each row's `ready` as the open subjects
   less the open subjects held back (ledger #5503, `select::ready_exceptions`), instead of reading
   the IRI of every open item. What the list answers does not change, and every fallback to the

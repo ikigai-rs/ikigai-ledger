@@ -225,6 +225,9 @@ rows at 50,000 open items, half of them on closed items, in 0.69 s. It grows wit
 label the ledger has ever held. `about` and `blocks` are sparse here and cost almost
 nothing.
 
+Ledger #5113 reads the labels from the open items: see "Labels read from the open items
+(ledger #5113)" below.
+
 ### The standing-offers SELECT
 
 `next` asks which free open items have an offer or a live waiter:
@@ -459,6 +462,88 @@ NEXT_PROFILE_DIR=/abs/path/stores NEXT_PROFILE_RUNS=3 \
 - 50,000 open items, the JSON faces and warm calls, which the item also lists, were not timed
   in this round's 45 minutes. The commands above time them with a larger `Shape` and
   `("as", "application/json")` added to the requests.
+
+## Labels read from the open items (ledger #5113)
+
+### In plain words
+
+A cold `next` with no filter, or with a filter that admits more than 500 items, now reads the
+labels of the open items only (`fill_open_labels` in `src/model.rs`). It used to read every
+`label` in the graph and keep the open items' rows, so every label a closed item ever held was
+read again on every cold call. `about` and `blocks` are still read by a scan of the whole graph:
+they are sparse, and joined to `status open` they cost a probe per open item (step 4 above).
+
+Four forms were timed in one build, in turns. The join from the open items is the fastest with
+a long closed history, and within 5% of the scan with none, so it is the one kept:
+
+- 20,000 open items with 4 closed for each (80,000 closed): 1,009 ms, was 1,239 ms (19% less).
+- The operator's queue (537 open, 12,888 closed): 27 ms, was 97 ms (72% less).
+- 20,000 open with 1 closed for each: 879 ms, was 895 ms (2% less).
+- 20,000 open with no closed items: 680 ms, was 662 ms (3% more, inside the 5% allowed).
+
+The answer does not change: every form gave the same bytes in the profile, and
+`tests/next_open_lead_oracle.rs` asks every question through the whole read with each form.
+A narrowed `next` (500 items or fewer, `fill_readiness_by_values`) does not change. The JSON
+face of an unfiltered `next` reads full records of every open item instead
+(`select::ready_full_at`, `load_open_items`), whose scans were not changed here.
+
+### The medians
+
+Cold calls of `urn:iki:ledger:next` with no arguments, plain face. Milliseconds, the median of 9
+calls per form; "label read" is the label SELECT's time at the store door within the same call.
+
+| shape | form | `next` ms | label read ms | against the scan |
+|---|---|---:|---:|---:|
+| 20,000 open, 0 closed | scan (0.28.6) | 661.6 | 106.1 | |
+| 20,000 open, 0 closed | **join from `status open`** | 680.3 | 124.9 | +2.8% |
+| 20,000 open, 0 closed | `FILTER EXISTS` on the scan | 757.5 | 201.6 | +14.5% |
+| 20,000 open, 0 closed | `VALUES` lists (5 SELECTs) | 723.1 | 166.3 | +9.3% |
+| 20,000 open, 20,000 closed | scan (0.28.6) | 895.4 | 137.1 | |
+| 20,000 open, 20,000 closed | **join from `status open`** | 879.4 | 137.6 | −1.8% |
+| 20,000 open, 20,000 closed | `FILTER EXISTS` on the scan | 1,097.6 | 355.1 | +22.6% |
+| 20,000 open, 20,000 closed | `VALUES` lists (5 SELECTs) | 927.1 | 183.0 | +3.5% |
+| 20,000 open, 80,000 closed | scan (0.28.6) | 1,238.6 | 337.6 | |
+| 20,000 open, 80,000 closed | **join from `status open`** | 1,008.9 | 164.5 | −18.5% |
+| 20,000 open, 80,000 closed | `FILTER EXISTS` on the scan | 1,565.2 | 721.4 | +26.4% |
+| 20,000 open, 80,000 closed | `VALUES` lists (5 SELECTs) | 1,060.3 | 214.0 | −14.4% |
+| operator: 537 open, 12,888 closed | scan (0.28.6) | 97.2 | 66.2 | |
+| operator: 537 open, 12,888 closed | **join from `status open`** | 27.4 | 3.6 | −71.8% |
+| operator: 537 open, 12,888 closed | `FILTER EXISTS` on the scan | 75.0 | 52.3 | −22.8% |
+| operator: 537 open, 12,888 closed | `VALUES` lists (1 SELECT) | 27.3 | 4.3 | −71.9% |
+
+The rule for keeping a form was: it saves at least 5% of the whole call at 20,000 open and
+80,000 closed, and is not more than 5% slower with no closed items. The join saves 18.5% and
+costs 2.8%; `VALUES` saves 14.4% and costs 9.3%; `FILTER EXISTS` is slower at every shape but
+the operator's, because the store still reads every label and then probes each subject's status.
+
+### How it was measured
+
+- **Machine:** Apple M5 Pro (18 cores), 64 GiB of memory, macOS 27.3.1, Rust 1.100.1, release
+  profile, ikigai-core 0.5.19, ikigai-store 0.7.3, oxigraph 0.5.14, spareval 0.2.10. Nothing else
+  ran on the machine while the samples were taken.
+- **One build, not two.** The four forms are one function (`LabelRead` in `src/model.rs`); the
+  shipped form is a constant, and under the non-default `test-hooks` feature a test can choose
+  another (`set_label_read_for_tests`). So the "before" (the scan, as 0.28.6 sends it) and the
+  "after" ran in the same binary, against the same store files, and the warning above about two
+  builds sharing a target directory does not apply.
+- **The test** is `next_label_read` in `tests/next_profile.rs`. It fills each store once under
+  `NEXT_PROFILE_DIR` (the fixture is `Shape::queue`, "The fixture" above, two labels on every
+  item, open or closed) and keeps it. It first makes one untimed call per form and asserts every
+  form gives the same answer. Then each of `NEXT_PROFILE_RUNS` rounds writes to the graph and
+  makes one cold call per form, in the order scan, join, `FILTER EXISTS`, `VALUES`, so the forms
+  take turns.
+
+```sh
+NEXT_PROFILE_DIR=/abs/path/stores NEXT_PROFILE_RUNS=9 \
+  cargo test --release --test next_profile next_label_read -- --ignored --nocapture --test-threads=1
+```
+
+### Not done
+
+- The JSON face and `omit=` on an unfiltered `next` read full records through
+  `load_open_items`, which still scans every label, `about`, `blocks`, `parent`, `related` and
+  `causedBy` in the graph. Narrowing that read is a separate change with its own measurements.
+- 50,000 open items were not timed in this round.
 
 ## Narrowed `next` (ledger #5111)
 
