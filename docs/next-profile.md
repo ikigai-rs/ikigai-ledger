@@ -929,3 +929,74 @@ one after the other on 2026-12-30.
 `next` runs main's code: its queries are unchanged and nothing is hashed. `measure_next`, 20,000 items, quiet, three runs, same machine,
 2026-12-30: main's offers query 478, 473 and 471 ms; this change 473, 471 and 471 ms. At 1,000
 and 5,000 items the runs overlap too (58 to 62 ms, 141 to 148 ms).
+
+## The list's ready count from the items held back (ledger #5503)
+
+Ledger #5467 counted each row's ready items by reading the IRI of every open item and
+subtracting the ones held back. `select::ready_exceptions` counts the open subjects
+(`COUNT(DISTINCT ?item)`) and reads only the exceptions: the open subjects `listed_pattern`
+leaves out (a UNION of three `MINUS`), open and claimed or awaiting, open and `deferred`,
+`blocks` links whose two ends are open, items an open item of another ledger blocks, and the
+ready conditions, which are read only when the graph has a `ledger:readyWhen` (a one-row probe).
+"Open" on each exception is a `FILTER EXISTS`. The ready conditions' query already starts from
+open items, so its subjects need no lookup: a first version looked them up with `VALUES` and the
+case with a condition on 1 item in 10 took 643 ms, slower than before.
+
+Every fallback to the whole read stays: a `blocks` cycle among open items, a ready condition
+with an open party, an open item with two `deferred` values.
+
+**Two statuses.** An open item that also has a closed status (a hand edit) is counted by the
+small reads, and also by the whole read, which prefers `open` among one subject's statuses
+(`model::prefer`, ledger #5112). The gap the item named does not occur on this main, so no
+detection read was added; `tests/ledgers_ready_oracle.rs` pins the agreement.
+
+**Totals.** `items` and `open` are left as they were. `measure_inventory_totals_26000` times
+each query alone through the store at 26,000 items (3 in 4 open), median of 9, cache defeated
+by a write: today's join of every item to its status takes 35 ms. Four counting reads (typed
+Item 3.6 ms; typed Item with no status, a `MINUS`, 8.3 ms; open 2.8 ms; open and not typed Item,
+a `MINUS`, 7.2 ms) take 22 ms together, or about 19 ms when the open count the ready read
+already makes is reused. That saves 13 to 16 ms of a 127 ms row. It is not wired in by this
+change: it needs the totals split out of the query that also reads the close conditions, and a
+totals oracle with a second counter subject, which did not fit in the time.
+
+### What it measured
+
+Apple silicon Mac, release build, 2026-12-30, same checkout one after the other: before is
+main's `src/` (ledger #5467's small reads), after is this change. Medians of 9 for the one-ledger
+cases; the five-ledger rows are three runs each.
+
+```sh
+cargo test --release --test next_benchmark measure_inventory -- --ignored --nocapture --test-threads=1
+cargo test --release --test next_benchmark measure_next -- --exact --ignored --nocapture --test-threads=1
+```
+
+| Case | Before | After |
+|---|---:|---:|
+| one ledger of 26,000 (3 in 4 open): claim, then a read | 262 ms | 127 ms |
+| one ledger of 26,000 (3 in 4 open): comment, then a read | 262 ms | 127 ms |
+| one ledger of 26,000, 1 in 25 open: comment, then a read | 135 ms | 95 ms |
+| one ledger of 26,000, a ready condition on 1 in 10: comment, then a read | 352 ms | 250 ms |
+| five ledgers, every ledger written (quiet) | 556, 550, 553 ms | 330, 324, 329 ms |
+| five ledgers, claim in the largest (quiet) | 319, 315, 315 ms | 199, 198, 204 ms |
+| five ledgers, comment in the largest (quiet) | 315, 314, 313 ms | 193, 192, 202 ms |
+| five ledgers, every ledger written (loaded) | 1.07, 1.35, 1.31 s | 577, 875, 882 ms |
+| five ledgers, claim in the largest (loaded) | 901 ms, 1.02, 0.96 s | 538, 675, 731 ms |
+| five ledgers, comment in the largest (loaded) | 962 ms, 1.19, 1.05 s | 669, 676, 737 ms |
+
+The 1-in-25 case closes items with a status edit after `bulk` (all readiness reads); the
+ready-condition case is `bulk_ready_conditions` over the same 26,000 items. Both are
+`measure_inventory_one_ledger_26000_cases`.
+
+With very few items open it is slower, since the read for subjects with no number, title or
+type looks at every item. One ledger of 20,000 plain items, median of 15: 10 open 38 ms, was
+28; 400 open 38, was 31; 1,000 open 39, was 35; 2,000 open 39, was 42; 5,000 open 45 to 48,
+was 63 to 65. Many small ledgers gain: 40 ledgers of 20 items list in 3.4 ms after one write
+and 56 ms after a write to each, were 5.1 and 86 ms.
+
+`tests/read_cost.rs`: the list of ledgers makes 81 store requests and 70 SELECT rows cold over 8
+items per ledger (was 66 and 105), and 156 and 235 over 32 (was 141 and 405). More requests,
+each smaller.
+
+**`next` does not change**: its code is untouched. `measure_next`, quiet, three runs: 1,000
+items 59, 58, 58 ms before and 61, 57, 57 ms after; 5,000 items 140, 139, 136 ms and 143, 142,
+142 ms; 20,000 items 461, 463, 456 ms and 469, 462, 458 ms.

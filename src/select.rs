@@ -1017,119 +1017,231 @@ async fn remember_numbers(
     Ok(())
 }
 
-/// The unfiltered ready set of this ledger, before offers, as IRIs only (ledger #5467): what
-/// [`ready_for_host`] with no filter leaves ready, from small reads that load no item's fields.
+/// How many items of this ledger are ready, before offers, and which open items are held back
+/// (ledger #5503): what [`ready_for_host`] with no filter leaves ready, counted as the open
+/// subjects less the open subjects held back, from small reads that load no item's fields.
 ///
-/// ★ **Why.** The list of ledgers needs only how many items are ready. The whole read loads
-/// thirteen fields of every open item, sorted, and on a ledger of 26,000 items that one query
-/// was about 400 ms of a 650 ms row. These reads are the open items' IRIs, the items that are
-/// claimed, awaiting or deferred, the `blocks` edges, the blockers elsewhere and the ready
-/// conditions; the rest is set arithmetic in Rust.
+/// ★ **Why.** The list of ledgers needs only how many items are ready. Ledger #5467 read one
+/// IRI for every open item only to subtract from that list; these reads count the open
+/// subjects and fetch only the exceptions:
+/// - the open subjects `model::listed_pattern` leaves out (no number, no title, not typed
+///   Item): a UNION of three `MINUS`, each cheap, where one `MINUS` over the joined pattern
+///   cost more than the three together;
+/// - open and claimed or awaiting; open and `deferred` (only `true` holds back);
+/// - `blocks` links whose two ends are open, of which the well-formed pairs feed the cycle
+///   check and hold back their target;
+/// - the items an open item of another ledger blocks, open only;
+/// - the ready conditions, read only when the graph has a `ledger:readyWhen`.
+///
+/// "Open" is a `FILTER EXISTS` on each exception, never a joined pattern: joined, the store
+/// reads every open item again.
 ///
 /// `None` when the whole read must decide: a `blocks` cycle among open items or a ready
 /// condition with an open party (the whole read refuses in its own words, or walks the
-/// waits), or an item with more than one `deferred` value (the whole read takes the one the
-/// store gives first). The caller then calls the whole read.
+/// waits), or an open item with more than one `deferred` value (the whole read takes the one
+/// the store gives first). The caller then calls the whole read.
 ///
-/// ⚠ Not one `COUNT` with a `NOT EXISTS` for each reason: tried in review, it took 13.7 s.
-pub(crate) async fn ready_iris(
+/// An item with both an open and a closed status (a hand edit) is open here and open to the
+/// whole read too, which prefers `open` among one subject's statuses (`model::prefer`, ledger
+/// #5112), so it needs no fallback (`tests/ledgers_ready_oracle.rs`).
+///
+/// ⚠ Not one `COUNT` with a `NOT EXISTS` for each reason: tried in review (ledger #5467), it
+/// took 13.7 s.
+pub(crate) async fn ready_exceptions(
     client: &StoreClient<'_, '_>,
     kinds: &[EvidenceKind],
-) -> Result<Option<BTreeSet<String>>> {
-    let holds = ready_holds(client, kinds).await?;
+) -> Result<Option<ReadyCount>> {
+    let open_exists = format!("FILTER EXISTS {{ ?item <{}> <{}> }}", v::STATUS, v::OPEN);
+    let items = |rows: Vec<sparql::Row>| -> BTreeSet<String> {
+        rows.into_iter()
+            .filter_map(|mut row| Some(row.remove("item")?.value))
+            .collect()
+    };
+    // Ready conditions only where the graph declares one: most ledgers have none.
+    let declared = client
+        .select(&format!(
+            "SELECT ?item WHERE {{ {} }} LIMIT 1",
+            client.in_graph(&format!("?item <{}> ?condition .", v::READY_WHEN))
+        ))
+        .await?;
+    let holds = if declared.is_empty() {
+        BTreeMap::new()
+    } else {
+        ready_holds(client, kinds).await?
+    };
     if holds.values().any(|hold| !hold.open_parties.is_empty()) {
         return Ok(None);
     }
-    let elsewhere = open_blockers_elsewhere(client).await?;
-    let column = |rows: Vec<sparql::Row>, name: &str| -> Vec<(String, Option<String>)> {
-        rows.into_iter()
-            .filter_map(|mut row| {
-                let item = row.remove("item")?.value;
-                Some((item, row.remove(name).map(|b| b.value)))
-            })
-            .collect()
-    };
-    // The same subjects `load_open_for_readiness` reads: `listed_pattern` and an open status.
-    let mut free: BTreeSet<String> = column(
+    let open = client
+        .select(&format!(
+            "SELECT (COUNT(DISTINCT ?item) AS ?n) WHERE {{ {} }}",
+            client.in_graph(&format!("?item <{}> <{}> .", v::STATUS, v::OPEN))
+        ))
+        .await?
+        .first()
+        .and_then(|row| row.get("n"))
+        .and_then(|n| n.as_i64())
+        .unwrap_or(0)
+        .max(0) as usize;
+    if open == 0 {
+        return Ok(Some(ReadyCount {
+            ready: 0,
+            held: BTreeSet::new(),
+        }));
+    }
+    // The open subjects `listed_pattern` leaves out: the whole read never loads them.
+    let opened = format!("?item <{}> <{}> .", v::STATUS, v::OPEN);
+    let unlisted = items(
         client
             .select(&format!(
                 "SELECT DISTINCT ?item WHERE {{ {} }}",
                 client.in_graph(&format!(
-                    "?item <{}> <{}> ; <{}> <{}> ; <{}> ?number ; <{}> ?title ; <{}> ?status .",
-                    v::STATUS,
-                    v::OPEN,
-                    v::ext::TYPE,
-                    v::ITEM_CLASS,
+                    "{{ {opened} MINUS {{ ?item <{}> ?number }} }} UNION \
+                     {{ {opened} MINUS {{ ?item <{}> ?title }} }} UNION \
+                     {{ {opened} MINUS {{ ?item <{}> <{}> }} }}",
                     v::NUMBER,
                     v::ext::TITLE,
-                    v::STATUS,
+                    v::ext::TYPE,
+                    v::ITEM_CLASS,
                 ))
             ))
             .await?,
-        "",
-    )
-    .into_iter()
-    .map(|(item, _)| item)
-    .collect();
-    let edges = model::blocks_edges(client).await?;
-    let among: BTreeMap<&str, Vec<&str>> = edges
+    );
+    let edges = client
+        .select(&format!(
+            "SELECT ?item ?o WHERE {{ {} }}",
+            client.in_graph(&format!(
+                "?item <{blocks}> ?o . {open_exists} \
+                 FILTER EXISTS {{ ?o <{status}> <{open}> }}",
+                blocks = v::BLOCKS,
+                status = v::STATUS,
+                open = v::OPEN,
+            ))
+        ))
+        .await?;
+    let mut among: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in &edges {
+        if let (Some(from), Some(to)) = (row.get("item"), row.get("o")) {
+            if !unlisted.contains(&from.value) && !unlisted.contains(&to.value) {
+                among
+                    .entry(from.value.clone())
+                    .or_default()
+                    .push(to.value.clone());
+            }
+        }
+    }
+    for targets in among.values_mut() {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    let borrowed: BTreeMap<&str, Vec<&str>> = among
         .iter()
-        .filter(|(from, _)| free.contains(*from))
-        .map(|(from, to)| {
-            (
-                from.as_str(),
-                to.iter()
-                    .filter(|t| free.contains(*t))
-                    .map(String::as_str)
-                    .collect(),
-            )
-        })
+        .map(|(from, to)| (from.as_str(), to.iter().map(String::as_str).collect()))
         .collect();
-    if find_cycle(&among).is_some() {
+    if find_cycle(&borrowed).is_some() {
         return Ok(None);
     }
-    let blocked: BTreeSet<String> = among.values().flatten().map(|s| s.to_string()).collect();
+    let mut deferred: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for mut row in client
+        .select(&format!(
+            "SELECT ?item ?d WHERE {{ {} }}",
+            client.in_graph(&format!("?item <{}> ?d . {open_exists}", v::DEFERRED))
+        ))
+        .await?
+    {
+        let Some(item) = row.remove("item").map(|b| b.value) else {
+            continue;
+        };
+        if deferred
+            .insert(item, row.remove("d").map(|b| b.value))
+            .is_some()
+        {
+            return Ok(None);
+        }
+    }
     // Claimed (a lease run out or not: both leave the item out) or awaiting anyone.
-    let held: BTreeSet<String> = column(
+    let mut held = items(
         client
             .select(&format!(
                 "SELECT DISTINCT ?item WHERE {{ {} }}",
                 client.in_graph(&format!(
-                    "{{ ?item <{}> ?c }} UNION {{ ?item <{}> ?a }}",
+                    "{{ ?item <{}> ?c }} UNION {{ ?item <{}> ?a }} {open_exists}",
                     v::CLAIMED_BY,
                     v::AWAITING,
                 ))
             ))
             .await?,
-        "",
-    )
-    .into_iter()
-    .map(|(item, _)| item)
-    .collect();
-    let mut deferred: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for (item, value) in column(
+    );
+    held.extend(
+        deferred
+            .into_iter()
+            .filter(|(_, d)| d.as_deref() == Some("true"))
+            .map(|(item, _)| item),
+    );
+    held.extend(among.into_values().flatten());
+    // Blocked from another ledger: present mirrors whose subject is open, onto an open item.
+    held.extend(items(
         client
             .select(&format!(
-                "SELECT ?item ?d WHERE {{ {} }}",
-                client.in_graph(&format!("?item <{}> ?d .", v::DEFERRED))
+                "SELECT DISTINCT ?item WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "?mirror <{}> <{}> ; <{}> <{}> ; <{}> ?item ; <{}> ?subject ; <{}> true ; \
+                     <{}> true . {open_exists}",
+                    v::ext::TYPE,
+                    v::MIRROR_CLASS,
+                    v::LINK_TYPE,
+                    v::BLOCKS,
+                    v::ON_ITEM,
+                    v::MIRROR_OF,
+                    v::SUBJECT_OPEN,
+                    v::LINK_PRESENT
+                ))
             ))
             .await?,
-        "d",
-    ) {
-        if deferred.insert(item, value).is_some() {
-            return Ok(None);
+    ));
+    held.extend(unlisted);
+    // The ready conditions' query starts from `?item ledger:status ledger:open`, so every
+    // subject it holds back is open: no lookup (one cost 290 ms with a condition on 1 in 10).
+    held.extend(holds.into_keys());
+    Ok(Some(ReadyCount {
+        ready: open.saturating_sub(held.len()),
+        held,
+    }))
+}
+
+/// What [`ready_exceptions`] found: how many items are ready, before offers, and the open
+/// subjects held back. A subject is ready when it is open and not in `held`.
+pub(crate) struct ReadyCount {
+    /// How many open subjects are not held back.
+    pub ready: usize,
+    /// The open subjects held back, each open.
+    pub held: BTreeSet<String>,
+}
+
+/// Which of `iris` have an open status in this ledger's graph.
+pub(crate) async fn open_among<S: AsRef<str>>(
+    client: &StoreClient<'_, '_>,
+    iris: impl IntoIterator<Item = S>,
+) -> Result<BTreeSet<String>> {
+    let mut open = BTreeSet::new();
+    for list in model::values_lists(iris)? {
+        for mut row in client
+            .select(&format!(
+                "SELECT DISTINCT ?item WHERE {{ {} }}",
+                client.in_graph(&format!(
+                    "VALUES ?item {{ {list} }} ?item <{}> <{}> .",
+                    v::STATUS,
+                    v::OPEN
+                ))
+            ))
+            .await?
+        {
+            if let Some(item) = row.remove("item") {
+                open.insert(item.value);
+            }
         }
     }
-    free.retain(|item| {
-        !held.contains(item)
-            && deferred
-                .get(item)
-                .is_none_or(|d| d.as_deref() != Some("true"))
-            && !blocked.contains(item)
-            && !elsewhere.contains_key(item)
-            && !holds.contains_key(item)
-    });
-    Ok(Some(free))
+    Ok(open)
 }
 
 /// Every item of this ledger an open item of another ledger blocks, with those blockers'
