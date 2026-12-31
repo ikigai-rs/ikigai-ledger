@@ -4095,7 +4095,8 @@ impl Selector {
     }
 
     /// The `PREFIX` every text carrying this selector's list of dependents starts with, or
-    /// nothing.
+    /// nothing. ⚠ Once, at the start of the whole request: the store's parser refuses a prologue
+    /// after a `;`, so a caller that batches operations puts it before the batch.
     fn prologue(&self) -> &str {
         match self {
             Selector::Narrow { prologue, .. } => prologue,
@@ -4209,10 +4210,7 @@ impl Selector {
     ) -> String {
         match self {
             Selector::Narrow {
-                item,
-                dependents,
-                prologue,
-                ..
+                item, dependents, ..
             } => {
                 let mut template = format!("{item} ?p0 ?o0 . ?s1 ?p1 {item} .");
                 let own = match except {
@@ -4250,7 +4248,7 @@ impl Selector {
                     String::new()
                 };
                 format!(
-                    "{prologue}DELETE {{ {} }} WHERE {{ {} }}",
+                    "DELETE {{ {} }} WHERE {{ {} }}",
                     graph.wrap(client, &template),
                     graph.wrap(
                         client,
@@ -4732,15 +4730,11 @@ async fn delete_item(
                 // Check the snapshot before inserting the marker, which itself would otherwise
                 // appear to be a new item property; the removal then leaves the marker to the
                 // last operation.
-                first = format!(
-                    "{}{}",
-                    selector.prologue(),
-                    gate.open_op(
-                        client,
-                        &item.iri,
-                        &marker,
-                        &format!("{snapshot} {}", g.clause(&item.iri)),
-                    )
+                first = gate.open_op(
+                    client,
+                    &item.iri,
+                    &marker,
+                    &format!("{snapshot} {}", g.clause(&item.iri)),
                 );
                 selector.removal(
                     client,
@@ -4820,8 +4814,13 @@ async fn delete_item(
         // so an INSERT before the DELETE would write the tombstone and then remove it. SPARQL
         // runs `;`-separated operations in order, which is what makes this safe and also what
         // makes it fragile enough to say out loud.
+        // The selector's `PREFIX`es open the request, once: the store's parser takes a
+        // prologue before the first operation only, not after a `;`.
         client
-            .update(&batch(&[
+            .update(&format!(
+                "{}{}",
+                selector.prologue(),
+                batch(&[
                 first,
                 removal,
                 format!(
@@ -4836,7 +4835,7 @@ async fn delete_item(
                     client.in_graph(&live(&item.iri)),
                 ),
                 gate.close_op(client,&item.iri,&marker),
-            ]))
+            ])))
             .await?;
         // An item still live after its commit lost the commit to a write, and is read again:
         // for a recoverable delete any write since the read, for a purge a new dependent (the
@@ -5043,7 +5042,11 @@ async fn clear_archive(client: &StoreClient<'_, '_>, item: &str) -> Result<usize
         LedgerGraph::Graveyard
             .update(
                 client,
-                &selector.removal(client, LedgerGraph::Graveyard, "", false, None),
+                &format!(
+                    "{}{}",
+                    selector.prologue(),
+                    selector.removal(client, LedgerGraph::Graveyard, "", false, None)
+                ),
             )
             .await?;
     }
