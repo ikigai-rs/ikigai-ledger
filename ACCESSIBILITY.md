@@ -80,7 +80,10 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   into one filtered page, keeping each row's existing `alpha#12` display (`#12` for
   `default`) and the same page and total footer. Unreadable ledgers are omitted silently;
   no names or warnings for them are emitted. `sort` orders the same rows before paging;
-  `landing` places blockers first. A relevance listing adds the footer sentence
+  `landing` places blockers first. `condition=unmet` keeps the row and footer formats.
+  The refusal names the accepted value and how to remove the filter in words
+  (`Use condition=unmet to find unmet close conditions or omit condition.`).
+  A relevance listing adds the footer sentence
   `Most relevant items first.` A text search of
   bodies or comments (`match=body,comments`, ledger #3803) adds a line under an item for each
   of those fields that matched, naming the item and the field in words and quoting an excerpt
@@ -443,6 +446,7 @@ accessibility run is promoted to Pass.
 
 | Date | Change |
 |---|---|
+| 2027-01-01 | The unmet close condition filter (ledger #4846) keeps existing listing and count output. `tests/unmet_condition.rs` checks selection on all three listing faces and pins the refusal on both endpoints. No assistive technology was run. |
 | 2026-11-15 | Ledger #3625 expands item-line priorities, uses real plurals in empty `next`, labels comment stamps and names each doctor remedy's check and item. Updated `tests/faces.rs` golden strings deliberately after auditing gonk, starter and watch consumers; JSON, Turtle and machine-read write answers stay stable. New regression tests failed before the fix and pass afterward. No assistive technology was used. |
 | 2026-12-09 | Ready conditions (ledger #4826) add the ready exclusion and cycle refusal to `next`, an inventory count, and ready detail, declaration, removal and doctor wording. `tests/ready_condition.rs`, `tests/ledgers.rs` and `tests/audit_minors.rs` exercise these faces. `tests/faces.rs` stays unchanged. Browser and assistive technology checks remain Blocked. |
 | 2026-11-12 | Converted the evaluation record to explicit Pass, Fail and Blocked results, reran the named Rust tests on main, and recorded source-review limits and unrun assistive technology checks. |

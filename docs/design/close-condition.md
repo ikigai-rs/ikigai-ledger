@@ -496,9 +496,9 @@ of its own.
 
 The item's detail gains one labeled line per condition (`close condition: not met, 1 of 2
 requirements; see …:item:12:condition`). Its JSON gains `"conditions": {"close": {"met": false},
-"ready": null}`. Listings do not change: evaluating every row's condition on every page is the
-cost the listing work of ledger #4722 to #4734 removed. A listing filter
-(`items condition=unmet`) is a follow-up, to be measured first.
+"ready": null}`. Ordinary listings do not evaluate conditions. The
+[measured follow-up](unmet-close-listing.md) adds `condition=unmet` to `items` and
+`count` for callers who want just those items.
 
 ### Declaring and removing
 

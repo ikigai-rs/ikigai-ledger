@@ -17,6 +17,12 @@ use ikigai_core::{
 };
 use ikigai_store::DurableStore;
 
+/// One close requirement, unmet until at least one child exists and all are done.
+pub const CHILD_CONDITION: &str = r#"@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+    [] a ledger:Condition ; ledger:requires [
+        <http://www.w3.org/2000/01/rdf-schema#label> "each child is done" ;
+        ledger:partyLink ledger:parent ] ."#;
+
 /// A clock that advances one second per reading, starting at 2026-09-15T00:00:00Z.
 ///
 /// Advancing rather than fixed: two items filed "at the same instant" would tie on every

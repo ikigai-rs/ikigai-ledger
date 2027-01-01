@@ -2408,6 +2408,7 @@ impl Endpoint for ItemsEndpoint {
         let order = inv.optional_str("sort")?;
         let relevance = order.is_some_and(|order| order.trim() == "relevance");
         let sort = listing_sort::Sort::parse(order.filter(|_| !relevance))?;
+        let unmet = unmet_condition(inv)?;
         let mut filter = parsed_listing_filter(inv)?;
         filter.limit = parse_limit(inv, 50)?;
         filter.offset = parse_count(inv, "offset", 0)?;
@@ -2429,7 +2430,7 @@ impl Endpoint for ItemsEndpoint {
         let mut broken = Vec::new();
         for (index, ledger) in ledgers.iter().enumerate() {
             let client = StoreClient::new(inv, ledger.clone());
-            let mut local = listing_filter(inv, &client, &self.kinds).await?;
+            let mut local = listing_filter(inv, &client, &self.kinds, unmet).await?;
             local.limit = if union || top.is_some() {
                 filter.offset.saturating_add(limit)
             } else {
@@ -2789,11 +2790,12 @@ impl Endpoint for CountEndpoint {
         }
         let ledgers = listing_ledgers(inv)?;
         let want = wanted_face(inv, &COUNT_FACES)?;
+        let unmet = unmet_condition(inv)?;
         parsed_listing_filter(inv)?;
         let mut total = 0usize;
         for ledger in &ledgers {
             let client = StoreClient::new(inv, ledger.clone());
-            let filter = listing_filter(inv, &client, &self.kinds).await?;
+            let filter = listing_filter(inv, &client, &self.kinds, unmet).await?;
             let client_ref = &client;
             let count = text_index::narrowed(&client, filter, |filter| async move {
                 model::count_items(client_ref, &filter).await
@@ -2858,6 +2860,13 @@ fn filter_inputs(desc: Description) -> Description {
             .class(v::ext::XSD_STRING)
             .one_of(["open", "closed", "all"])
             .default_value("open")
+            .optional(),
+    )
+    .input(
+        ArgSpec::new("condition")
+            .summary("Use unmet for items whose close condition is waiting or stuck. The status filter still applies.")
+            .class(v::ext::XSD_STRING)
+            .one_of(["unmet"])
             .optional(),
     )
     .input(
@@ -3002,6 +3011,18 @@ fn text_arg() -> ArgSpec {
         .optional()
 }
 
+// Validate before iterating over ledgers, even if none is readable.
+fn unmet_condition(inv: &Invocation<'_>) -> Result<bool> {
+    match inv.optional_str("condition")? {
+        None => Ok(false),
+        Some("unmet") => Ok(true),
+        Some(_) => Err(Error::InvalidArgument {
+            name: "condition".into(),
+            detail: "Use condition=unmet to find unmet close conditions or omit condition.".into(),
+        }),
+    }
+}
+
 /// The filter `items` and `count` share — every argument but the page (`limit`, `offset`),
 /// which only a listing has. One parser, so `count`'s number is the listing's `total` for the
 /// same arguments, refusals included.
@@ -3009,6 +3030,7 @@ async fn listing_filter(
     inv: &Invocation<'_>,
     client: &StoreClient<'_, '_>,
     kinds: &condition::Checking,
+    unmet: bool,
 ) -> Result<Filter> {
     // Resolved, so `parent=12`, `parent=#12` and the IRI mean one item, as `item=` does.
     let parent = match inv.optional_str("parent")?.map(str::trim) {
@@ -3017,6 +3039,12 @@ async fn listing_filter(
     };
     let mut filter = parsed_listing_filter(inv)?;
     filter.parent = parent;
+    if unmet {
+        filter.unmet_items = Some(crate::condition::unmet_items(
+            &client.ledger().graph(),
+            kinds,
+        )?);
+    }
     revisit_filter(inv, &mut filter)?;
     if matches!(filter.deferred, Deferred::Triggered | Deferred::Uncheckable) {
         filter.revisit_items = Some(revisit_candidates(client, filter.deferred, kinds).await?);
@@ -3138,6 +3166,7 @@ fn parsed_listing_filter(inv: &Invocation<'_>) -> Result<Filter> {
         },
         as_of: None,
         revisit_items: None,
+        unmet_items: None,
         text: inv.optional_str("text")?.map(str::to_string),
         search: parsed_search(inv)?,
         limit: 0,

@@ -65,6 +65,8 @@ pub struct Filter {
     /// condition the endpoint found met, or found it could not check, as validated `<iri>`
     /// terms separated by spaces (ledger #4935). Set by the endpoint, never by a caller.
     pub(crate) revisit_items: Option<String>,
+    /// Graph-scoped subquery built from the host's close rules for condition=unmet.
+    pub(crate) unmet_items: Option<String>,
     /// A case-insensitive substring of the title, or of the fields `search.fields` names.
     /// ONE substring, spaces and all: `search.words` is the several-words form.
     pub text: Option<String>,
@@ -1943,6 +1945,14 @@ fn filter_clauses(filter: &Filter) -> Result<String> {
 /// `pattern`, the items a listing reads, with `filter`'s clauses: the text search's lead
 /// FIRST ([`search_lead`]), then the pattern, then the rest of the filter.
 fn filtered(filter: &Filter, pattern: &str) -> Result<String> {
+    // Bind the few items with gaps before looking up their listing fields (ledger #4846).
+    let narrowed;
+    let pattern = if let Some(unmet) = &filter.unmet_items {
+        narrowed = format!("{unmet} LATERAL {{ {pattern} }}\n");
+        &narrowed
+    } else {
+        pattern
+    };
     Ok(format!(
         "{}{pattern}{}",
         search_lead(filter),
@@ -2524,7 +2534,27 @@ pub async fn count_items(client: &StoreClient<'_, '_>, filter: &Filter) -> Resul
         "SELECT ?listed WHERE {{ {} }}",
         count_subquery(client, filter)?
     );
-    Ok(listed_total(&client.select(&query).await?))
+    Ok(listed_total(&listing_rows(client, filter, &query).await?))
+}
+
+/// An absent closeWhen edge proves both an empty page and a zero total. A positive
+/// probe supplies no IDs. The query evaluates the conditions in the
+/// same snapshot as the count and selection. Ordinary reads issue no probe.
+async fn listing_rows(
+    client: &StoreClient<'_, '_>,
+    filter: &Filter,
+    query: &str,
+) -> Result<Vec<Row>> {
+    if filter.unmet_items.is_none() {
+        return client.select(query).await;
+    }
+    let edge = client.in_graph(&format!("?item <{}> ?condition", v::CLOSE_WHEN));
+    if !client.ask(&format!("ASK WHERE {{ {edge} }}")).await? {
+        return Ok(Vec::new());
+    }
+    client
+        .select(&format!("{}{query}", crate::condition::PREFIXES))
+        .await
 }
 
 /// The count [`count_items`] makes, as a subquery binding `?listed`, so a query that selects
@@ -2782,7 +2812,7 @@ async fn load_counted(
     // ★ A page's records are read for the items its page sub-select chose, which applied the
     // whole filter; a text search is not run again over them (ledger #3803). `text=` over the
     // title alone stays, as it always was: it is a `FILTER` on the `?title` read here anyway.
-    let (lead, filters) = if selection.is_paged() && !filter.is_title_text() {
+    let (mut lead, filters) = if selection.is_paged() && !filter.is_title_text() {
         let mut records = filter.clone();
         records.text = None;
         records.search = Search::default();
@@ -2790,6 +2820,13 @@ async fn load_counted(
     } else {
         (search_lead(filter), filter_clauses(filter)?)
     };
+    // Non-timestamp sorts read the entire match. Only paged reads have already
+    // selected the matching subjects inside the page subquery.
+    if !selection.is_paged() {
+        if let Some(unmet) = &filter.unmet_items {
+            lead.push_str(unmet);
+        }
+    }
     let count = if counted {
         count_subquery(client, filter)?
     } else {
@@ -2913,7 +2950,7 @@ async fn load_counted(
             rows
         }
         ItemSelection::All | ItemSelection::Page | ItemSelection::Timestamp(..) => {
-            client.select(&query("")).await?
+            listing_rows(client, filter, &query("")).await?
         }
     };
     let total = listed_total(&rows);
