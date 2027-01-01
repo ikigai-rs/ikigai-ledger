@@ -1705,6 +1705,7 @@ fn is_dispatcher(inv: &Invocation<'_>, ledger: &Ledger) -> bool {
 /// item nothing has rejected yet, read while `awaiting` still stands, so a comment that clears
 /// nothing names nothing. Every one, not the newest: anyone may hand back on top of a worker's
 /// evidence, and a reject naming only that one would leave the worker's for a reader to take.
+#[allow(clippy::too_many_arguments)] // reason: one guarded write's inputs, each distinct
 fn handback_update(
     client: &StoreClient<'_, '_>,
     item: &str,
@@ -9173,23 +9174,21 @@ impl ClaimEndpoint {
                 // ★ HOLDER = PRINCIPAL (ledger #1199). A claim taken as a principal is released
                 // by a capability acting as it, or by the dispatcher's override — never by
                 // another worker spelling the holder's name, with `from=` or without it.
-                if item.claim_principal.is_some() {
-                    if !dispatcher && !claim_is_callers(inv, &item) {
-                        return Err(Error::Denied(
-                            format!(
-                                "{} is held by {}, and this capability acts as {}: a claim taken \
-                                 as a principal is released by that principal, or by a dispatcher \
-                                 holding `{}` or `{}` (the override). Naming the holder does not \
-                                 make the claim yours",
-                                item.short(),
-                                holder_display(&item),
-                                caller.map_or("no principal".to_string(), |p| format!("`{p}`")),
-                                ledger.cap_close(),
-                                ledger.cap_write()
-                            )
-                            .into(),
-                        ));
-                    }
+                if item.claim_principal.is_some() && !dispatcher && !claim_is_callers(inv, &item) {
+                    return Err(Error::Denied(
+                        format!(
+                            "{} is held by {}, and this capability acts as {}: a claim taken \
+                             as a principal is released by that principal, or by a dispatcher \
+                             holding `{}` or `{}` (the override). Naming the holder does not \
+                             make the claim yours",
+                            item.short(),
+                            holder_display(&item),
+                            caller.map_or("no principal".to_string(), |p| format!("`{p}`")),
+                            ledger.cap_close(),
+                            ledger.cap_write()
+                        )
+                        .into(),
+                    ));
                 }
                 // What the update must still find, so a release racing a takeover drops
                 // nothing it did not mean to.
