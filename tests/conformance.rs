@@ -335,6 +335,7 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
                 ),
         )
         .fixture(Fixture::new("ledger-item-checkpoint", Verb::Source).binding("id", "6"))
+        .fixture(Fixture::new("ledger-item-resume", Verb::Source).binding("id", "6"))
         // The mutating actions, each pointed at an item that exists.
         .fixture(
             Fixture::new("ledger-comment", Verb::Sink)
@@ -459,6 +460,7 @@ fn suite(a: &str, b: &str, c: &str) -> Suite {
         .cacheable("ledger-item-holder-is")
         .cacheable("ledger-item-closed")
         .cacheable("ledger-item-history")
+        .cacheable("ledger-item-resume")
         .cacheable("ledger-item-sessions")
         .cacheable("ledger-sessions")
         .cacheable("ledger-doctor")
@@ -564,6 +566,7 @@ fn the_walk_reaches_every_resource_this_crate_binds() {
             "ledger-item-history",
             "ledger-item-holder-is",
             "ledger-item-notes",
+            "ledger-item-resume",
             "ledger-item-sessions",
             "ledger-item-state",
             "ledger-item-state-is",

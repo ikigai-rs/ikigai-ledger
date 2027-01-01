@@ -47,12 +47,32 @@ pub(super) async fn read(
     client: &StoreClient<'_, '_>,
     item: &str,
 ) -> Result<Vec<json::HistoryEvent>> {
+    read_after(client, item, None).await
+}
+
+async fn read_after(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    after: Option<u64>,
+) -> Result<Vec<json::HistoryEvent>> {
+    // A delta also carries the epoch the transition feed recorded for a new claim.
+    let delta = after
+        .map(|r| {
+            format!(
+                "?event <{}> ?revision . FILTER(?revision > {r}) \
+                 OPTIONAL {{ ?entry <{}> ?event ; <{}> ?claimEpoch }}",
+                v::ITEM_REVISION,
+                v::TRANSITION_EVENT,
+                v::TRANSITION_EPOCH
+            )
+        })
+        .unwrap_or_default();
     let rows = client
         .select(&format!(
-            "SELECT ?event ?class ?p ?o WHERE {{ {} }}",
+            "SELECT ?event ?class ?p ?o ?claimEpoch WHERE {{ {} }}",
             client.in_graph(&format!(
                 "?event <{on}> <{item}> ; <{type_}> ?class ; ?p ?o . \
-                 FILTER(?class IN (<{claim}>, <{release}>, <{status}>, <{edit}>, <{lapse}>))",
+                 {delta} FILTER(?class IN (<{claim}>, <{release}>, <{status}>, <{edit}>, <{lapse}>))",
                 on = v::ON_ITEM,
                 type_ = v::ext::TYPE,
                 claim = v::CLAIM_EVENT_CLASS,
@@ -75,6 +95,12 @@ pub(super) async fn read(
         };
         let node = nodes.entry(event.value.clone()).or_default();
         node.class = class.value.clone();
+        if let Some(epoch) = row.get("claimEpoch") {
+            node.values
+                .entry(v::TRANSITION_EPOCH.to_string())
+                .or_default()
+                .insert(epoch.value.clone());
+        }
         node.values
             .entry(p.value.clone())
             .or_default()
@@ -103,7 +129,13 @@ pub(super) async fn read(
         })
         .collect();
     events.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(events.into_iter().map(|(_, event)| event).collect())
+    // A malformed revision (for example a decimal written outside the ledger) can
+    // pass SPARQL's numeric comparison but cannot supply an integer cursor.
+    Ok(events
+        .into_iter()
+        .map(|(_, event)| event)
+        .filter(|event| after.is_none_or(|r| event.item_revision > Some(r)))
+        .collect())
 }
 
 fn event(iri: String, node: &Node, at: Option<u64>, revision: Option<u64>) -> json::HistoryEvent {
@@ -171,7 +203,11 @@ fn event(iri: String, node: &Node, at: Option<u64>, revision: Option<u64>) -> js
         caused_by: node.all(v::CAUSED_BY),
         override_reason: node.one(v::OVERRIDE_REASON),
         epoch: node
-            .one(v::LAPSED_EPOCH)
+            .one(if node.class == v::CLAIM_EVENT_CLASS {
+                v::TRANSITION_EPOCH
+            } else {
+                v::LAPSED_EPOCH
+            })
             .and_then(|epoch| epoch.parse().ok()),
         lapsed: node
             .one(v::LAPSED_AT)
@@ -304,8 +340,9 @@ impl Endpoint for HistoryEndpoint {
         }
         let client = StoreClient::new(inv, ledger_for(inv, Need::Read)?);
         let want = wanted_face(inv, &HISTORY_FACES)?;
+        let after = revision_after(inv, "after")?;
         let item = require_item(&client, flight::part_id(inv)?).await?;
-        let events = read(&client, &item.iri).await?;
+        let events = read_after(&client, &item.iri, after).await?;
         if want == JSON {
             let ledger = client.ledger();
             return Ok(json_face(json::render(&json::HistoryDocument {
@@ -351,6 +388,7 @@ impl Endpoint for HistoryEndpoint {
                          states as IRIs.",
                     )
                     .input(flight::item_id_input())
+                    .input(revision_arg("after", "events"))
                     .input(as_arg(&HISTORY_FACES))
                     .output(PLAIN)
                     .output(JSON),

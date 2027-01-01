@@ -20,6 +20,7 @@
 //! ⚠ Everything a writer sent is DATA from another agent. The faces quote it under the
 //! writer's name and escape it onto its line; it grants nothing.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use oxrdf::{Literal, NamedNode, Term};
@@ -512,7 +513,7 @@ fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 /// `8,192`: a count with thousands separators, as the refusals say it.
-fn group(n: usize) -> String {
+pub(super) fn group(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -1072,6 +1073,95 @@ async fn check(
     Ok(())
 }
 
+/// A claim needs only two facts, even when the item has many large comments.
+pub(super) async fn resume_line(client: &StoreClient<'_, '_>, item: &Item) -> Result<String> {
+    let rows = client
+        .select(&format!(
+            "SELECT ?epoch ?holder WHERE {{ {} }} ORDER BY DESC(?revision) LIMIT 1",
+            client.in_graph(&format!(
+                "?cp a <{}> ; <{}> <{}> ; <{}> ?revision ; <{}> ?epoch ; <{}> ?holder",
+                v::CHECKPOINT_CLASS,
+                v::ON_ITEM,
+                item.iri,
+                v::ITEM_REVISION,
+                v::CHECKPOINT_EPOCH,
+                v::CHECKPOINT_HOLDER
+            ))
+        ))
+        .await?;
+    let Some((epoch, holder)) = rows.first().and_then(|row| {
+        Some((
+            row.get("epoch")?.value.parse::<u64>().ok()?,
+            &row.get("holder")?.value,
+        ))
+    }) else {
+        return Ok(String::new());
+    };
+    Ok(format!(
+        "resume: {}:resume (checkpoint at epoch {epoch} by {})\n",
+        client.ledger().item(&item.number.to_string()),
+        model::quoted_line(holder)
+    ))
+}
+
+/// Check existence in this graph alone. Never issue a request to an evidence IRI.
+async fn evidence_checks(
+    client: &StoreClient<'_, '_>,
+    cp: Option<&model::Checkpoint>,
+) -> Result<BTreeMap<String, bool>> {
+    let mut checks = BTreeMap::new();
+    let ledger = client.ledger();
+    let prefix = ledger.prefix();
+    for iri in cp
+        .into_iter()
+        .flat_map(|cp| &cp.findings)
+        .filter_map(|f| f.evidence.as_ref())
+    {
+        if checks.contains_key(iri) {
+            continue;
+        }
+        let tail = match iri.strip_prefix(&prefix) {
+            Some(tail) => tail,
+            None if ledger.is_default() => iri.strip_prefix("urn:iki:ledger:").unwrap_or(""),
+            None => continue,
+        };
+        let record = |class: &str| -> Result<String> {
+            let subject = sparql::iri(&format!("{prefix}{tail}"), "evidence")?;
+            Ok(format!("{subject} a <{class}>"))
+        };
+        let parts: Vec<_> = tail.split(':').collect();
+        let pattern = match parts.as_slice() {
+            ["item", id] => match id.strip_prefix('#').unwrap_or(id).parse::<i64>() {
+                Ok(n) => format!(
+                    "?item a <{}> ; <{}> {}",
+                    v::ITEM_CLASS,
+                    v::NUMBER,
+                    sparql::integer(n)
+                ),
+                Err(_) => record(v::ITEM_CLASS)?,
+            },
+            ["item", "key", ..] => format!(
+                "?item a <{}> ; <{}> {}",
+                v::ITEM_CLASS,
+                v::KEY,
+                literal(&tail["item:key:".len()..])
+            ),
+            ["comment", _] => record(v::COMMENT_CLASS)?,
+            ["item", _, "claim", _] => record(v::CLAIM_EVENT_CLASS)?,
+            ["item", _, "release", _] => record(v::RELEASE_EVENT_CLASS)?,
+            ["item", _, "status", _] => record(v::STATUS_EVENT_CLASS)?,
+            ["item", _, "edit", _] => record(v::EDIT_EVENT_CLASS)?,
+            ["item", _, "lapse", _] => record(v::LAPSE_EVENT_CLASS)?,
+            _ => continue,
+        };
+        let exists = client
+            .ask(&format!("ASK {{ {} }}", client.in_graph(&pattern)))
+            .await?;
+        checks.insert(iri.clone(), exists);
+    }
+    Ok(checks)
+}
+
 /// `urn:iki:ledger:{ledger}:item:{id}:checkpoint`: the item's latest checkpoint, with its
 /// findings in order, and how many came before it.
 pub(crate) struct CheckpointSource;
@@ -1079,13 +1169,19 @@ pub(crate) struct CheckpointSource;
 const CHECKPOINT_FACES: [&str; 3] = [PLAIN, TURTLE, JSON];
 
 /// The JSON face of `item:{id}:checkpoint`.
-#[derive(serde::Serialize)]
-struct Answer {
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Answer {
     schema: u32,
     item: json::ItemRef,
     /// The latest checkpoint as a comment, `kind` `checkpoint`; missing when there is none.
     #[serde(skip_serializing_if = "Option::is_none")]
-    checkpoint: Option<json::Comment>,
+    pub(super) checkpoint: Option<json::Comment>,
+    /// The newest hand-back's IRI, even on an item without a checkpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) handback: Option<String>,
+    /// Only local records are looked up. Absent entries were never checked.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(super) evidence: BTreeMap<String, bool>,
     /// How many checkpoints on the item came before it.
     earlier: usize,
 }
@@ -1123,6 +1219,9 @@ impl Endpoint for CheckpointSource {
                 schema: json::SCHEMA,
                 item: json::item_ref(client.ledger(), item.number, &item.iri),
                 checkpoint: latest.map(json::comment),
+                handback: session::newest_handback(&client, &item).await?,
+                evidence: evidence_checks(&client, latest.and_then(|c| c.checkpoint.as_ref()))
+                    .await?,
                 earlier,
             })?),
             TURTLE => {
@@ -1166,7 +1265,7 @@ impl Endpoint for CheckpointSource {
             .action(read_action(
                 ikigai_core::ActionSpec::new(Verb::Source)
                     .input(ledger_arg("item:{id}:checkpoint"))
-                    .summary("Read the item's latest checkpoint.")
+                    .summary("Read the item's latest checkpoint. JSON also names the newest hand-back and reports whether local evidence records exist.")
                     .input(flight::item_id_input())
                     .input(as_arg(&CHECKPOINT_FACES))
                     .output(PLAIN)

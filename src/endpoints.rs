@@ -412,6 +412,7 @@ mod import;
 mod lapse;
 mod note;
 mod replay;
+mod resume;
 mod session;
 mod transition;
 mod wait;
@@ -761,6 +762,7 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             },
         )
         .bind(ItemPartGrammar::part("history"), history::HistoryEndpoint)
+        .bind(ItemPartGrammar::part("resume"), resume::ResumeEndpoint)
         .bind(
             ItemPartGrammar::part("revisit"),
             RevisitEndpoint {
@@ -3193,6 +3195,30 @@ fn revisit_filter(inv: &Invocation<'_>, filter: &mut Filter) -> Result<()> {
     Ok(())
 }
 
+fn revision_arg(name: &'static str, records: &str) -> ArgSpec {
+    ArgSpec::new(name)
+        .summary(format!(
+            "Only {records} with an item revision greater than this nonnegative integer. \
+             Records without a revision are excluded."
+        ))
+        .class(v::ext::XSD_INTEGER)
+        .optional()
+}
+
+fn revision_after(inv: &Invocation<'_>, name: &str) -> Result<Option<u64>> {
+    inv.optional_str(name)?
+        .map(|value| {
+            value.parse().map_err(|_| Error::InvalidArgument {
+                name: name.to_string(),
+                detail: format!(
+                    "`{name}` takes a nonnegative item revision, so nothing was read: \
+                     send a whole number such as 0 or 42"
+                ),
+            })
+        })
+        .transpose()
+}
+
 fn since_arg(inv: &Invocation<'_>, name: &str) -> Result<Option<String>> {
     inv.optional_str(name)?
         .map(|value| {
@@ -3385,7 +3411,11 @@ impl Endpoint for ItemEndpoint {
             Verb::Source => {
                 let want = wanted_face(inv, &READ_FACES)?;
                 // `comments=` as `items` reads it (ledger #5496), checked before anything is.
-                let shape = face_shape(None, present_str(inv, "comments")?, want)?;
+                let mut shape = face_shape(None, present_str(inv, "comments")?, want)?;
+                let after = revision_after(inv, "comments_after")?;
+                if let (Some(r), json::Comments::All) = (after, shape.comments) {
+                    shape.comments = json::Comments::After(r);
+                }
                 let mut item = require_item(&client, id).await?;
                 across::decorate(inv, &client, &mut item).await?;
                 let ready =
@@ -3399,7 +3429,7 @@ impl Endpoint for ItemEndpoint {
                             unchecked: report.too_many.as_ref().map(|t| t.words()),
                             waiting_on: None,
                         });
-                    let doc = json::ItemDocument {
+                    let mut doc = json::ItemDocument {
                         schema: json::SCHEMA,
                         conditions: json::Conditions {
                             close: state,
@@ -3417,9 +3447,12 @@ impl Endpoint for ItemEndpoint {
                             .pop()
                             .expect("one rendered item"),
                     };
+                    if let (Some(r), json::Comments::Last) = (after, shape.comments) {
+                        doc.item.comments.retain(|c| c.item_revision > Some(r));
+                    }
                     return Ok(json_face(json::render(&doc)?));
                 }
-                let comments = model::load_comments(&client, &item.iri).await?;
+                let comments = model::load_comments_after(&client, &item.iri, after).await?;
                 if want == TURTLE {
                     let mut graph = Graph::new();
                     item.triples(&mut graph);
@@ -3696,6 +3729,7 @@ impl Endpoint for ItemEndpoint {
                     )
                     .input(id_input())
                     .input(comments_arg("the JSON item carries", "the item's"))
+                    .input(revision_arg("comments_after", "comments"))
                     .input(as_arg(&READ_FACES))
                     .output(PLAIN)
                     .output(TURTLE)
@@ -8838,7 +8872,7 @@ impl Endpoint for ClaimEndpoint {
                     .as_ref()
                     .map(|l| format!(" until {}", sparql::iso8601(now + l.millis)))
                     .unwrap_or_default();
-                Ok(plain(if takeover {
+                let mut answer = if takeover {
                     format!(
                         "{} taken over from {} by {holder}{at}{until}\n",
                         item.short(),
@@ -8859,7 +8893,9 @@ impl Endpoint for ClaimEndpoint {
                     format!("{} renewed by {holder}{at}{until}{notes}\n", item.short())
                 } else {
                     format!("{} claimed by {holder}{at}{until}\n", item.short())
-                }))
+                };
+                answer.push_str(&checkpoint::resume_line(&client, &item).await?);
+                Ok(plain(answer))
             }
             Verb::Delete => under_token!(inv, &client, "claim", &self.tokens, |token| self
                 .release(inv, &client, token)
@@ -9079,7 +9115,8 @@ impl ClaimEndpoint {
                          principal, the claim records it (`ledger:claimPrincipal`) beside the \
                          holder's name, and \"the same holder\" means the same name AND the \
                          same principal. Resending is not declared safe: the epoch and claim \
-                         event stay the same, but the lease is renewed from the new request time.",
+                         event stay the same, but the lease is renewed from the new request time. \
+                         When the item has a checkpoint, a second line names its resume resource.",
                     )
                     .input(item_arg("The item to claim."))
                     .input(

@@ -88,6 +88,15 @@
 
 ### Added
 
+- `item:{id}:resume` (ledger #5457) combines checked claim, lease, status and event facts
+  with a separate, attributed account of the checkpoint, newest hand-back and rejection,
+  and comments since the checkpoint. Both plain text and JSON stay below 40 KiB and report
+  what was cut. The claim answer adds a `resume:` line when a checkpoint exists.
+  `item:{id}:history after=R` and `item:{id} comments_after=R` select only revisions above R.
+  The checkpoint JSON read adds the newest hand-back IRI and local evidence existence
+  results when available. No new vocabulary or migration. Tests in `tests/checkpoint.rs`
+  include `resume_splits_checked_from_written`.
+
 - A page of one item's comments (ledger #5496): `comment` answers Source with `item`, `limit`
   (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (1 to 16777216, default 1048576, each
   comment counted as the face writes it, so it bounds the JSON answer), newest first, in
