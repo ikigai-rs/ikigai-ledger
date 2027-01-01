@@ -13,6 +13,9 @@
 //!
 //! `PROFILE_DIR` [unset] names a directory for the persistent store (default: in memory).
 //!
+//! The separate `unmet_condition_profile` uses a fresh PROFILE_DIR and fixed sizes.
+//! See docs/design/unmet-close-listing.md for the fixture and cold/warm protocol.
+//!
 //! Each size reports, for the default sort and `sort=created`, at `limit=1`, uncached:
 //! the whole read (median of 5), and the median of every store call it makes, split into the
 //! time inside the kernel's store door (the store's evaluation plus the door) and the time
@@ -23,6 +26,8 @@
 //! `floor` is a trivial `SELECT` through the same door: the cost of the door with no work.
 
 mod common;
+#[path = "common/scale.rs"]
+mod scale;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -639,6 +644,80 @@ fn keyed_selection_by_store_size() {
         for (name, query) in rows {
             let (cold, warm) = cold_warm(&dir, &query);
             println!("{want:>9} {name:<36} {cold:>9.1} {warm:>9.1}");
+        }
+    }
+}
+
+// Ledger #4846. Follow the parts profile's cold/warm protocol, timing the whole
+// endpoint, including the JSON page's corpus probe. Check answers outside the timer.
+fn profile_condition_read(dir: &str, page: bool, unmet: bool, expected: usize) -> (f64, f64) {
+    let mut args = vec![("status", "all"), ("as", "application/json")];
+    if unmet {
+        args.push(("condition", "unmet"));
+    }
+    let iri = if page {
+        args.extend([("limit", "1"), ("omit", "body,comments,attribution")]);
+        "urn:iki:ledger:items"
+    } else {
+        "urn:iki:ledger:count"
+    };
+    let read = |kernel: &Kernel| {
+        let start = Instant::now();
+        let answer = source(kernel, iri, &args);
+        let elapsed = start.elapsed();
+        let doc: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(doc["total"], expected, "{iri} {args:?}");
+        if page {
+            assert_eq!(doc["count"], expected.min(1));
+        }
+        elapsed
+    };
+    let mut cold: Vec<_> = (0..5).map(|_| read(&reopen(dir))).collect();
+    let kernel = reopen(dir);
+    read(&kernel);
+    let mut warm: Vec<_> = (0..5).map(|_| read(&kernel)).collect();
+    cold.sort();
+    warm.sort();
+    (ms(cold[2]), ms(warm[2]))
+}
+
+#[test]
+#[ignore = "a durable listing measurement, run with a fresh PROFILE_DIR"]
+fn unmet_condition_profile() {
+    let root = std::env::var("PROFILE_DIR").expect("set PROFILE_DIR");
+    let declaration = r#"@prefix ledger: <https://ikigai-rs.dev/ns/ledger#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+        [] a ledger:Condition ; ledger:requires [
+            rdfs:label "each child is done" ; ledger:partyLink ledger:parent
+        ], [ rdfs:label "owner approves" ; ledger:partyPrincipal <urn:p:owner> ] ."#;
+    const SEED: usize = 200;
+    let seed = kernel_over(DurableStore::in_memory().unwrap());
+    fill(&seed, SEED);
+    let quads = scale::dump(&seed);
+    for items in [1000, 10000, 20000] {
+        let dir = format!("{root}/{items}");
+        std::fs::create_dir(&dir).expect("use a fresh PROFILE_DIR");
+        scale::load(&reopen(&dir), &quads, SEED, items / SEED);
+        let mut previous = 0;
+        for conditioned in [0, 10, 100] {
+            {
+                let kernel = reopen(&dir);
+                for n in previous + 1..=conditioned {
+                    sink(
+                        &kernel,
+                        &format!("urn:iki:ledger:item:{n}:condition"),
+                        &[("content", declaration)],
+                    );
+                }
+            }
+            previous = conditioned;
+            for page in [true, false] {
+                for unmet in [false, true] {
+                    let expected = if unmet { conditioned } else { items };
+                    let (cold, warm) = profile_condition_read(&dir, page, unmet, expected);
+                    println!("items={items} conditioned={conditioned} page={page} unmet={unmet} cold_ms={cold:.3} warm_ms={warm:.3}");
+                }
+            }
         }
     }
 }
