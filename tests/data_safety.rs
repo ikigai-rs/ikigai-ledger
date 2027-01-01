@@ -444,7 +444,11 @@ fn a_write_between_the_archive_and_the_removal_is_kept_not_destroyed() {
         "an acknowledged comment is in no graph: the delete destroyed it"
     );
 
-    // The tombstone's count is the size of what the graveyard holds for this item.
+    // The tombstone counts what left the live graph, all of which the graveyard holds. Since
+    // ledger #5527 a retry keeps its first attempt's archive too (the rows the comment changed
+    // on the item, in their version before it), as a missed guarded delete does (ledger
+    // #5526): taking them back was a write decided by an earlier read, which could lose the
+    // rows another delete archived. So the graveyard holds at least the count, not exactly it.
     let counted = column(
         kernel,
         &format!(
@@ -459,7 +463,18 @@ fn a_write_between_the_archive_and_the_removal_is_kept_not_destroyed() {
         &format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{GRAVEYARD}> {{ ?s ?p ?o }} }}"),
         "p",
     );
-    assert_eq!(counted, vec![archived.len().to_string()]);
+    let counted: usize = counted[0].parse().expect("a count");
+    assert!(
+        archived.len() >= counted,
+        "{} archived, {counted} counted",
+        archived.len()
+    );
+    let live_left = column(
+        kernel,
+        &format!("SELECT ?p WHERE {{ GRAPH <{LIVE}> {{ <{iri}> ?p ?o }} }}"),
+        "p",
+    );
+    assert!(live_left.is_empty(), "{live_left:?}");
 }
 
 /// The same race, unforced: a delete and a comment released together, three hundred

@@ -102,7 +102,7 @@
 //! because they are correct and because the day a read stops going through the store is the
 //! day they become load-bearing, but do not read that list as what keeps the cache honest.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -4329,23 +4329,198 @@ impl Selector {
     }
 
     /// The quads of the set in `graph`, sorted, each once.
+    ///
+    /// ★ **In parts when one answer would pass the store's bound** (ledger #5527). The store
+    /// refuses an answer over 16 MiB to any caller without `urn:cap:store:answer:*`, which
+    /// this crate never asks for, so an item with twenty comments of 900 KB could be neither
+    /// deleted nor purged. The whole read is tried first, so an ordinary item costs the one
+    /// `SELECT` it always did; only its refusal reads in parts ([`Selector::rows_in_parts`]).
     async fn rows(
         &self,
         client: &StoreClient<'_, '_>,
         graph: LedgerGraph,
     ) -> Result<Vec<sparql::Row>> {
+        match self.rows_where(client, graph, "").await {
+            Err(error) if model::answer_too_large(&error) => {
+                self.rows_in_parts(client, graph, error).await
+            }
+            answer => answer,
+        }
+    }
+
+    /// The quads of the set in `graph` that also pass `filter` (over `?s`), sorted, each once.
+    async fn rows_where(
+        &self,
+        client: &StoreClient<'_, '_>,
+        graph: LedgerGraph,
+        filter: &str,
+    ) -> Result<Vec<sparql::Row>> {
         graph
             .select(
                 client,
                 &format!(
-                    "{}SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
+                    "{}SELECT DISTINCT ?s ?p ?o WHERE {{ {} {filter} }} ORDER BY ?s ?p ?o",
                     self.prologue(),
                     graph.wrap(client, &format!("{{ {} }}", self.pattern()))
                 ),
             )
             .await
     }
+
+    /// How many quads of the set each subject has, and how many characters their predicates
+    /// and objects hold, in the order of the subjects' IRIs: no text is read. `None` when a
+    /// subject is a blank node or a term has no string form, which parts cannot name.
+    async fn sizes(
+        &self,
+        client: &StoreClient<'_, '_>,
+        graph: LedgerGraph,
+    ) -> Result<Option<Vec<(String, u64)>>> {
+        let rows = graph
+            .select(
+                client,
+                &format!(
+                    "{}SELECT ?s (COUNT(?o) AS ?rows) (SUM(STRLEN(STR(?p)) + STRLEN(STR(?o))) AS \
+                     ?chars) WHERE {{ {{ SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} }} }} \
+                     GROUP BY ?s ORDER BY ?s",
+                    self.prologue(),
+                    graph.wrap(client, &format!("{{ {} }}", self.pattern()))
+                ),
+            )
+            .await?;
+        let mut sizes = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let number = |name: &str| row.get(name).and_then(|b| b.value.parse::<u64>().ok());
+            let (Some(s), Some(count), Some(chars)) =
+                (row.get("s"), number("rows"), number("chars"))
+            else {
+                return Ok(None);
+            };
+            if s.kind != "uri" {
+                return Ok(None);
+            }
+            sizes.push((
+                s.value.clone(),
+                chars.saturating_add(count.saturating_mul(PART_ROW_CHARS)),
+            ));
+        }
+        Ok(Some(sizes))
+    }
+
+    /// [`Selector::rows`] past the store's answer bound (ledger #5527): the set read as
+    /// ranges of its subjects, each a few MiB, in the order of the subjects' IRIs.
+    ///
+    /// ★ **The same rows in the same order as one read.** Every subject here is an IRI, which
+    /// the store orders by its text, so the parts (each `ORDER BY ?s ?p ?o`, over subjects
+    /// after the last part's and up to this one's) joined end to end are the whole read's
+    /// answer, and the tombstone's hash of them is the one a single read would give. The
+    /// first part has no lower end and the last none upper, so the parts cover every subject,
+    /// one written after the sizes were read included.
+    ///
+    /// ⚠ **A write between two parts is caught by the commit, not here.** The rows read may
+    /// then mix two versions of the item. A recoverable delete's commit compares the count and
+    /// digest of what the selector matches at that moment with those of these rows
+    /// ([`Selector::unchanged`]), so a mix matches nothing, the item stays whole and the
+    /// delete reads again: it cannot archive one version and remove another. A purge removes
+    /// what matches at its commit, as it always did.
+    ///
+    /// A part the store still refuses (a subject that grew in between, or text that escapes
+    /// to more bytes than counted) is split in two; a single subject past the bound is refused
+    /// by name. So is a set with a blank node, which no range can name: `original` is the
+    /// store's refusal of the whole read, answered then.
+    async fn rows_in_parts(
+        &self,
+        client: &StoreClient<'_, '_>,
+        graph: LedgerGraph,
+        original: Error,
+    ) -> Result<Vec<sparql::Row>> {
+        let Some(sizes) = self.sizes(client, graph).await? else {
+            return Err(original);
+        };
+        // Consecutive subjects, each run under the budget, as (first, last) indexes.
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0;
+        let mut size = 0u64;
+        for (at, (_, chars)) in sizes.iter().enumerate() {
+            if at > start && size.saturating_add(*chars) > PART_CHARS {
+                runs.push((start, at - 1));
+                start = at;
+                size = 0;
+            }
+            size = size.saturating_add(*chars);
+        }
+        if !sizes.is_empty() {
+            runs.push((start, sizes.len() - 1));
+        }
+        let last = sizes.len().saturating_sub(1);
+        let mut rows = Vec::new();
+        // In order, first run on top; a refused run goes back as its two halves.
+        runs.reverse();
+        while let Some((first, end)) = runs.pop() {
+            let mut filter = Vec::new();
+            if first > 0 {
+                filter.push(format!("STR(?s) > {}", literal(&sizes[first - 1].0)));
+            }
+            if end < last {
+                filter.push(format!("STR(?s) <= {}", literal(&sizes[end].0)));
+            }
+            let filter = if filter.is_empty() {
+                String::new()
+            } else {
+                format!("FILTER({})", filter.join(" && "))
+            };
+            match self.rows_where(client, graph, &filter).await {
+                Ok(part) => rows.extend(part),
+                Err(error) if model::answer_too_large(&error) && end > first => {
+                    let middle = first + (end - first) / 2;
+                    runs.push((middle + 1, end));
+                    runs.push((first, middle));
+                }
+                Err(error) if model::answer_too_large(&error) => {
+                    return Err(Error::InvalidArgument {
+                        name: "item".to_string(),
+                        detail: format!(
+                            "`{}` is too large to read here: its quads alone are larger than \
+                             this store answers (16 MiB by default), so it was read in no part \
+                             and the item was not removed: it is whole in the ledger",
+                            sizes[first].0
+                        ),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(rows)
+    }
+
+    /// How many quads of the set there are in `graph`, read as one number (ledger #5527): what
+    /// a purge destroys in the graveyard needs its count, never its text.
+    async fn count(&self, client: &StoreClient<'_, '_>, graph: LedgerGraph) -> Result<usize> {
+        let rows = graph
+            .select(
+                client,
+                &format!(
+                    "{}SELECT (COUNT(*) AS ?n) WHERE {{ {{ SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} }} }}",
+                    self.prologue(),
+                    graph.wrap(client, &format!("{{ {} }}", self.pattern()))
+                ),
+            )
+            .await?;
+        Ok(rows
+            .first()
+            .and_then(|row| row.get("n"))
+            .and_then(|n| n.value.parse().ok())
+            .unwrap_or(0))
+    }
 }
+
+/// The most characters one part of [`Selector::rows_in_parts`] asks for (ledger #5527): far
+/// under the store's 16 MiB answer even when every character takes four bytes and the answer
+/// escapes some of them. A part the store still refuses is split.
+const PART_CHARS: u64 = 3 * 1024 * 1024;
+
+/// What one quad costs a part beyond its predicate's and object's text: its subject, the
+/// datatype, and the answer's own JSON around them (ledger #5527).
+const PART_ROW_CHARS: u64 = 512;
 
 /// The tombstone's hash: a canonical form of exactly the rows given — sorted triples,
 /// each term with its kind, datatype and language tag.
@@ -4719,8 +4894,6 @@ async fn delete_item(
     }
     let id = item.iri.rsplit(':').next().unwrap_or("unknown").to_string();
     let tombstone = client.ledger().tombstone(&id);
-    // What an earlier attempt archived, so a retry can take back what it no longer removes.
-    let mut archived_before: Option<String> = None;
     // What a purge destroyed in the graveyard, over every attempt.
     let mut archived_total = 0;
     let mut attempt = 0;
@@ -4775,24 +4948,13 @@ async fn delete_item(
             // inside the graveyard's scope, so the WHERE clause that used to do this work is
             // now the SELECT that already ran.
             let data = rows_as_data(&rows)?;
-            // A retry's archive replaces the last attempt's: what was edited away in between
-            // is not what this delete removes, so it does not stay in the graveyard either.
-            if let Some(before) = archived_before.take() {
-                let now_read: HashSet<&str> = data.lines().collect();
-                let stale: String = before
-                    .lines()
-                    .filter(|line| !now_read.contains(line))
-                    .map(|line| format!("{line}\n"))
-                    .collect();
-                write_data(
-                    client,
-                    DataGraph::Deleted,
-                    DataOp::Delete,
-                    &item.iri,
-                    &stale,
-                )
-                .await?;
-            }
+            // ★ A retry adds to the last attempt's archive and takes nothing of it back
+            // (ledger #5527), as a guarded delete that missed does (ledger #5526). The rows
+            // edited away in between used to be removed here, decided by this attempt's read:
+            // a write after that read, so the item could be edited back to them and another
+            // delete archive them, commit and answer "recoverable" first, and then lose them
+            // from both graphs. What stays is a superset of the item's last version, which no
+            // reader shows, a later delete adds to and a purge of the item clears.
             // In batches, each under the store's bound (ledger #5513): an item whose text passes
             // 1 MiB cannot be archived in one update. A stop between two batches leaves part of
             // an archive no reader sees, and the item whole in the live graph.
@@ -4951,7 +5113,6 @@ async fn delete_item(
                 item.short()
             )));
         }
-        archived_before = archive;
     };
     // ★ A purge that ran inside this delete's window (ledger #2779). A purge that read the
     // item live, or found another delete's tombstone, between this delete's read and its
@@ -5101,6 +5262,10 @@ async fn purge_archived(
 /// hash, which describe the ledger graph.
 async fn move_summaries(client: &StoreClient<'_, '_>, item: &str, destroy: bool) -> Result<String> {
     let term = sparql::iri(item, "item")?;
+    if destroy {
+        destroy_summaries(client, &term).await?;
+        return Ok(String::new());
+    }
     let rows = client
         .select_session(&format!(
             "SELECT DISTINCT ?s ?p ?o WHERE {{ {} }} ORDER BY ?s ?p ?o",
@@ -5113,17 +5278,51 @@ async fn move_summaries(client: &StoreClient<'_, '_>, item: &str, destroy: bool)
     let data = rows_as_data(&rows)?;
     // ★ In batches (ledger #5513), and every one archived before any is removed: a stop in
     // between leaves the summaries in the session graph, or in both graphs, never in neither.
-    if !destroy {
-        write_data(client, DataGraph::Deleted, DataOp::Insert, item, &data).await?;
-    }
+    write_data(client, DataGraph::Deleted, DataOp::Insert, item, &data).await?;
     write_data(client, DataGraph::Session, DataOp::Delete, item, &data).await?;
-    Ok(if destroy { String::new() } else { data })
+    Ok(data)
+}
+
+/// How many summaries one update of [`destroy_summaries`] names: about 70 bytes each, far
+/// under the store's 1 MiB bound on a SPARQL text.
+const SUMMARIES_PER_UPDATE: usize = 2_000;
+
+/// A purge's half of [`move_summaries`] (ledger #5527): the summaries of `item` (a SPARQL
+/// term) are read by name, never by text, and removed by name, so however much they hold,
+/// no answer of the store carries it. Each update names its summaries (`VALUES`), so the
+/// store's scoped door copies their quads only, and a summary recorded after the read is left
+/// alone, as before: its own request takes it back.
+async fn destroy_summaries(client: &StoreClient<'_, '_>, item: &str) -> Result<()> {
+    let rows = client
+        .select_session(&format!(
+            "SELECT DISTINCT ?s WHERE {{ {} }}",
+            client.in_session_graph(&format!("?s <{}> {item}", v::SESSION_ITEM))
+        ))
+        .await?;
+    let mut names = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if let Some(s) = row.get("s") {
+            names.push(sparql::term(&s.term("s")?));
+        }
+    }
+    for part in names.chunks(SUMMARIES_PER_UPDATE) {
+        client
+            .update_session(&format!(
+                "DELETE {{ {} }} WHERE {{ {} }}",
+                client.in_session_graph("?s ?p ?o"),
+                client.in_session_graph(&format!("VALUES ?s {{ {} }} ?s ?p ?o", part.join(" ")))
+            ))
+            .await?;
+    }
+    Ok(())
 }
 
 /// Destroy what the graveyard holds of `item` (its [`Selector`] there), and answer how many
-/// quads that was when read.
+/// quads that was when counted.
 ///
-/// Read first, so the answer can say how much it destroyed, and so the graveyard's READ grant,
+/// Counted first (ledger #5527: a count, never the text, so an archive past the store's answer
+/// bound is destroyed as any other), so the answer can say how much it destroyed, and so the
+/// graveyard's READ grant,
 /// which the store requires of a `DELETE … WHERE` over it, is a requirement here too rather than
 /// a surprise at the next store upgrade. Nothing is written when nothing is there.
 ///
@@ -5132,7 +5331,9 @@ async fn move_summaries(client: &StoreClient<'_, '_>, item: &str, destroy: bool)
 /// (ledger #2779's handshake, which is about the order of the read and the purge's mark).
 async fn clear_archive(client: &StoreClient<'_, '_>, item: &str) -> Result<usize> {
     let selector = Selector::read(client, LedgerGraph::Graveyard, item).await?;
-    let archived = selector.rows(client, LedgerGraph::Graveyard).await?.len();
+    // Counted, never read (ledger #5527): an archive past the store's answer bound is
+    // destroyed as any other.
+    let archived = selector.count(client, LedgerGraph::Graveyard).await?;
     if archived > 0 {
         LedgerGraph::Graveyard
             .update(

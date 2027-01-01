@@ -592,8 +592,10 @@ fn a_stop_after_a_purge_between_two_batches_leaves_only_what_a_purge_finds() {
     assert_eq!(size_of(kernel, GRAVEYARD), 0);
 }
 
-/// ★ A purge that stopped between two batches of an item's session summaries: a second purge
-/// finds the rest, because a summary's edge to its item goes last.
+/// ★ A purge that stopped while it removed an item's session summaries: a second purge finds
+/// them. Since ledger #5527 a purge removes them by name, whole, up to 2,000 in one update and
+/// without reading their text, so the stop is before that update; through 0.28.6 it removed
+/// them as data, in batches, with each summary's edge to its item last.
 #[test]
 fn a_stop_while_summaries_are_removed_leaves_only_what_a_purge_finds() {
     let (cell, hooks) = hooked();
@@ -611,10 +613,15 @@ fn a_stop_while_summaries_are_removed_leaves_only_what_a_purge_finds() {
             ),
         );
     }
-    hooks.plan.lock().unwrap().session_writes_left = Some(1);
+    let whole = size_of(kernel, SESSIONS);
+    hooks.plan.lock().unwrap().session_writes_left = Some(0);
     let purge = [("content", "1")];
     try_verb(kernel, Verb::Delete, "urn:iki:ledger:purge", &purge).expect_err("stopped");
-    assert!(size_of(kernel, SESSIONS) > 0, "stopped between two batches");
+    assert_eq!(
+        size_of(kernel, SESSIONS),
+        whole,
+        "stopped before the summaries' removal"
+    );
     hooks.plan.lock().unwrap().session_writes_left = None;
     delete(kernel, "urn:iki:ledger:purge", &purge);
     assert_eq!(size_of(kernel, SESSIONS), 0);
@@ -716,51 +723,65 @@ fn the_digest_matches_for_every_kind_of_literal() {
     assert!(quads_of(&kernel, LIVE, &item).is_empty());
 }
 
-/// What a recoverable delete costs, for an item with 5 comments, 100 and 1,000 (written through
-/// the comment door), median of fifteen deletes each, each in a fresh ledger. 0.28.6 refuses the
-/// delete at 1,000 (about 1.9 MB of update text), and says so here. Ignored; run it
-/// in release: `cargo test --release --test delete_past_limit -- --ignored --nocapture measure`.
+/// What a recoverable delete and a purge of a live item cost, for an item with 5 comments, 100
+/// and 1,000 (written through the comment door), median of fifteen of each, each in a fresh
+/// ledger. 0.28.6 refuses the delete at 1,000 (about 1.9 MB of update text), and says so here.
+/// Ignored; run it in release:
+/// `cargo test --release --test delete_past_limit -- --ignored --nocapture measure`.
 #[test]
 #[ignore]
 fn measure_delete_of_an_ordinary_item_and_a_long_one() {
-    for comments in [5usize, 100, 1_000] {
-        let mut times = Vec::new();
-        for _ in 0..15 {
-            let kernel = kernel();
-            append(&kernel, "An ordinary item", &[]);
-            append(&kernel, "A survivor that blocks it", &[]);
-            sink(
-                &kernel,
-                "urn:iki:ledger:link",
-                &[("item", "#2"), ("content", "#1"), ("type", "blocks")],
-            );
-            for k in 0..comments {
+    for (verb, iri, args) in [
+        ("delete", "urn:iki:ledger:item:1", &[][..]),
+        ("purge", "urn:iki:ledger:purge", &[("content", "#1")][..]),
+    ] {
+        // `MEASURE_COMMENTS=5,1000` measures those sizes only.
+        let sizes: Vec<usize> = std::env::var("MEASURE_COMMENTS")
+            .map(|list| {
+                list.split(',')
+                    .filter_map(|n| n.trim().parse().ok())
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec![5, 100, 1_000]);
+        for comments in sizes {
+            let mut times = Vec::new();
+            for _ in 0..15 {
+                let kernel = kernel();
+                append(&kernel, "An ordinary item", &[]);
+                append(&kernel, "A survivor that blocks it", &[]);
                 sink(
                     &kernel,
-                    "urn:iki:ledger:comment",
-                    &[
-                        ("item", "#1"),
-                        ("content", &format!("comment {k} on the item")),
-                    ],
+                    "urn:iki:ledger:link",
+                    &[("item", "#2"), ("content", "#1"), ("type", "blocks")],
                 );
+                for k in 0..comments {
+                    sink(
+                        &kernel,
+                        "urn:iki:ledger:comment",
+                        &[
+                            ("item", "#1"),
+                            ("content", &format!("comment {k} on the item")),
+                        ],
+                    );
+                }
+                let started = Instant::now();
+                if let Err(e) = try_verb(&kernel, Verb::Delete, iri, args) {
+                    eprintln!(
+                        "MEASURE {verb} {comments} comments: refused: {}",
+                        &e.to_string()[..120]
+                    );
+                    break;
+                }
+                times.push(started.elapsed());
             }
-            let started = Instant::now();
-            if let Err(e) = try_verb(&kernel, Verb::Delete, "urn:iki:ledger:item:1", &[]) {
-                eprintln!(
-                    "MEASURE {comments} comments: refused: {}",
-                    &e.to_string()[..120]
-                );
-                break;
+            if times.len() < 15 {
+                continue;
             }
-            times.push(started.elapsed());
+            times.sort();
+            eprintln!(
+                "MEASURE {verb} {comments} comments: median {:?} (min {:?}, max {:?})",
+                times[7], times[0], times[14]
+            );
         }
-        if times.len() < 15 {
-            continue;
-        }
-        times.sort();
-        eprintln!(
-            "MEASURE {comments} comments: median {:?} (min {:?}, max {:?})",
-            times[7], times[0], times[14]
-        );
     }
 }
