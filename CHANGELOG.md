@@ -37,8 +37,8 @@
 - An item past the store's 16 MiB answer can be deleted and purged (ledger #5527). Through
   0.28.6 a delete and a purge read every quad of the item in one `SELECT`, and the store refuses
   an answer over 16 MiB to any caller without `urn:cap:store:answer:*`: an item with 20 comments
-  of 900 KB was refused, by a delete and by a purge, under the grants the README publishes (`invalid
-  argument `query`: … the answer exceeds 16777216 bytes`), and a secret pasted into it could not
+  of 900 KB was refused, by a delete and by a purge, under the grants the README publishes (``invalid
+  argument `query`: … the answer exceeds 16777216 bytes``), and a secret pasted into it could not
   be destroyed. Now:
   - the one read is tried first, so an ordinary item costs what it did; when the store refuses
     it, the quads' sizes are read per subject (no text), and the quads in ranges of subjects of
@@ -56,10 +56,20 @@
 
   What remains is in the README under "Some limits of the store's": one subject past 16 MiB,
   more than 100,000 subjects, an item with a blank node, and a recoverable delete's summaries
-  past 16 MiB. Timings: MEASURE_PLACEHOLDER
-  Tests: `tests/delete_past_answer.rs` (a delete then a purge, and a purge of a live item, each
-  of 20 comments of 900 KB under the published grants, both failed on 0.28.6; a comment written
-  between two parts is archived). `tests/delete_past_limit.rs`'s stop in a purge's summaries is
+  past 16 MiB. Timings: an ordinary item sends the store the same requests as before (a
+  purge a count where it read the archive, and names where it read the summaries), and costs the
+  same within noise. Release build, median of 15 each in a fresh ledger (`MEASURE_COMMENTS=5,1000
+  cargo test --release --test delete_past_limit -- --ignored --nocapture measure`, which now
+  times a purge too), 0.28.6 and this change run in turns on a shared Linux host: 5 comments,
+  delete 15.9, 12.5 and 12.5 ms before, 12.5, 12.8 and 14.9 ms now; purge 11.7, 12.4 and
+  19.4 ms before, 11.6, 11.5 and 12.0 ms now. 1,000 comments, delete 424 ms before (min 182,
+  a noisy run; 195 ms in a run of its own), 196 ms now; purge 101 ms before, 92 ms now. For an item
+  of 20 comments of 900 KB, refused before, the slowest store request in a debug build is the one
+  read the store refuses (about 1 s), a fifth of the store's 5 s default budget; under a load
+  average near 12 the test once ran past that budget. Tests: `tests/delete_past_answer.rs` (a
+  delete then a purge, and a purge of a live item, each of 20 comments of 900 KB under the
+  published grants, both failed on 0.28.6; a comment written between two parts is archived; one
+  subject past the bound is refused by name, the item whole). `tests/delete_past_limit.rs`'s stop in a purge's summaries is
   now before their one removal.
 - A delete that retries no longer takes another delete's archive with it (ledger #5527). A
   recoverable delete whose commit lost to a write took out of the graveyard what its last
