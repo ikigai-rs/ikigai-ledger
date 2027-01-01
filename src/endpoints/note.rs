@@ -142,8 +142,23 @@ impl NoteEndpoint {
         if let Some(token) = token {
             token.on_item(&item.iri);
         }
-        let text = inv.inline_str("content")?;
-        if text.trim().is_empty() {
+        let choice = inv.optional_str("choice")?;
+        if choice.is_some() && answers.is_none() {
+            return Err(Error::InvalidArgument {
+                name: "choice".to_string(),
+                detail: "a choice needs the question IRI in `answers=`, so nothing was written"
+                    .to_string(),
+            });
+        }
+        // The engine's `sink` with nothing after its target sends `content=""`, so beside a
+        // choice a blank text is no text.
+        let content = if choice.is_some() {
+            inv.optional_str("content")?
+                .filter(|text| !text.trim().is_empty())
+        } else {
+            Some(inv.inline_str("content")?)
+        };
+        if content.is_some_and(|text| text.trim().is_empty()) {
             return Err(Error::InvalidArgument {
                 name: "content".to_string(),
                 detail: "an empty note says nothing and cannot be edited afterwards".to_string(),
@@ -170,9 +185,17 @@ impl NoteEndpoint {
         if !epoch_is_current(&item, epoch) {
             return Err(note_refusal(&item, epoch));
         }
-        if let Some(question) = &answers {
-            check_answer(client, &item, question).await?;
-        }
+        // Resolve the number against the same immutable question we check for an
+        // answer. Even with explicit text, a number must name a choice it offered.
+        let choices = if let Some(question) = &answers {
+            check_answer(client, &item, question).await?
+        } else {
+            Vec::new()
+        };
+        let selected = choice.map(|number| pick(&choices, number)).transpose()?;
+        let text = content
+            .or(selected)
+            .expect("a note requires content or a choice");
         // The recipient is the claim the fence holds at this epoch: the label and principal as
         // read, which a renewal keeps and anything else would have refused the write.
         let holder = item.claimed_by.clone().unwrap_or_default();
@@ -277,9 +300,21 @@ impl NoteEndpoint {
                 .input(item_arg("The item whose holder the note is for."))
                 .input(
                     ArgSpec::new("content")
-                        .summary("The note text — where a pipe's value lands.")
-                        .class(v::ext::XSD_STRING),
+                        .summary("The note text, required unless `choice=` supplies it.")
+                        .class(v::ext::XSD_STRING)
+                        .optional(),
                 )
+                .input(
+                    ArgSpec::new("choice")
+                        .summary(
+                            "With `answers=`, pick a choice by number starting at 1. Its words \
+                             supply the note text unless you send `content=`.",
+                        )
+                        .class(v::ext::XSD_INTEGER)
+                        .needs(["answers"])
+                        .optional(),
+                )
+                .group(ikigai_core::InputGroup::at_least_one(["content", "choice"]))
                 .input(
                     ArgSpec::new("epoch")
                         .summary(
@@ -347,18 +382,38 @@ fn key_answers(found: &model::Comment, key: &str, answers: Option<&str>) -> Resu
     }
 }
 
+fn pick<'a>(choices: &'a [String], number: &str) -> Result<&'a str> {
+    number
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| choices.get(i))
+        .map(String::as_str)
+        .ok_or_else(|| Error::InvalidArgument {
+            name: "choice".to_string(),
+            detail: match choices.len() {
+                0 => "this question takes only a text answer, so nothing was written".to_string(),
+                1 => "this question offers only choice 1, so nothing was written".to_string(),
+                n => format!(
+                    "this question takes a choice number from 1 to {n}, so nothing was written"
+                ),
+            },
+        })
+}
+
 /// Refuse an answer (`note answers=`, ledger #5262) its write would not land: to something that
 /// is not a question on `item`, or to a question that no longer waits because it was answered
 /// or withdrawn. The write's own guard holds the same rules against a change between this read
-/// and it.
-pub(super) async fn check_answer(
+/// and it. Return the choices it offered so a pick needs no second read.
+async fn check_answer(
     client: &StoreClient<'_, '_>,
     item: &Item,
     question: &str,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let short = item.short();
     let comments = model::load_comments(client, &item.iri).await?;
-    let Some(found) = comments.iter().find(|c| c.iri == question) else {
+    let Some(found) = comments.into_iter().find(|c| c.iri == question) else {
         let elsewhere = client
             .ask(&format!(
                 "ASK {{ {} }}",
@@ -385,7 +440,7 @@ pub(super) async fn check_answer(
             detail,
         });
     };
-    let Some(asked) = &found.question else {
+    let Some(asked) = found.question else {
         return Err(Error::InvalidArgument {
             name: "answers".to_string(),
             detail: format!(
@@ -395,7 +450,7 @@ pub(super) async fn check_answer(
         });
     };
     match (asked.state, &asked.answer) {
-        (model::QuestionState::Waiting, _) => Ok(()),
+        (model::QuestionState::Waiting, _) => Ok(asked.choices),
         (model::QuestionState::Answered, answer) => Err(Error::Conflict(format!(
             "{short}'s question {question} was already answered{}, so nothing was written; \
              the first answer stands. Send a note without `answers=` to add to it",

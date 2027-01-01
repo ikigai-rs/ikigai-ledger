@@ -1845,6 +1845,8 @@ fn comment_triples(comment: &str, item: &str, text: &str, who: &Attribution, now
 /// What a comment carries beyond the common write.
 #[derive(Default)]
 pub(crate) struct CommentExtra<'a> {
+    /// Ordered short answers on a question, joined as one RDF literal.
+    choices: &'a [String],
     decision: Option<&'a DecisionInput>,
     /// What a checkpoint adds to the update (ledger #5456): its triples, its per-epoch limit
     /// and the lease end and `supersedes` it reads inside the update.
@@ -1977,6 +1979,15 @@ async fn write_keyed_comment(
         // in the update's own WHERE, so two asks racing cannot both pass the limit. The
         // fence (the holder at `epoch`) and the asker's principal are clauses beside it.
         Handback::Ask { epoch, most } => {
+            // One newline-delimited literal preserves order and duplicates without
+            // multiplying comment rows or introducing list nodes to archive on delete.
+            if !extra.choices.is_empty() {
+                triples.push_str(&format!(
+                    "\n<{comment}> <{}> {} .",
+                    v::QUESTION_CHOICE,
+                    literal(&model::choice_literal(extra.choices))
+                ));
+            }
             triples.push_str(&format!(
                 "\n<{comment}> <{}> true ; <{}> {epoch} ; <{}> ?fenceHolder .",
                 v::QUESTION,
@@ -5863,6 +5874,44 @@ impl Endpoint for CommentEndpoint {
     }
 }
 
+/// Adapters join repeated choices with newlines. Unlike ListSeparator::split,
+/// keep empty entries so a missing answer cannot renumber the ones after it.
+fn question_choices(inv: &Invocation<'_>, asks: bool) -> Result<Vec<String>> {
+    let Some(raw) = inv.optional_str("choice")? else {
+        return Ok(Vec::new());
+    };
+    let refuse = |detail: &str| Error::InvalidArgument {
+        name: "choice".to_string(),
+        detail: detail.to_string(),
+    };
+    if !asks {
+        return Err(refuse(
+            "a comment needs `asks=true` to offer choices, so nothing was written",
+        ));
+    }
+    let mut choices = Vec::new();
+    for value in raw.split('\n') {
+        if choices.len() == 5 {
+            return Err(refuse(
+                "a question takes at most 5 choices, so nothing was written",
+            ));
+        }
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(refuse(
+                "each choice needs some text, so nothing was written",
+            ));
+        }
+        if value.chars().count() > 80 {
+            return Err(refuse(
+                "each choice takes at most 80 characters, so nothing was written",
+            ));
+        }
+        choices.push(value.to_string());
+    }
+    Ok(choices)
+}
+
 impl CommentEndpoint {
     async fn comment(
         &self,
@@ -5890,6 +5939,7 @@ impl CommentEndpoint {
             });
         }
         let asks = !self.decision && parse_flag(inv, "asks")?;
+        let choices = question_choices(inv, asks)?;
         if asks && (handback || rejects) {
             return Err(Error::InvalidArgument {
                 name: "asks".to_string(),
@@ -6066,6 +6116,7 @@ impl CommentEndpoint {
                     said.question = Some(model::Question {
                         epoch,
                         holder: item.claimed_by.clone(),
+                        choices: choices.clone(),
                         state: model::QuestionState::Waiting,
                         answer: None,
                     });
@@ -6102,8 +6153,9 @@ impl CommentEndpoint {
                 "commented"
             };
             Ok(plain(format!(
-                "{action} on {} ({comment}){suffix}\n",
-                item.short()
+                "{action} on {} ({comment}){suffix}\n{}",
+                item.short(),
+                model::choice_lines(&choices)
             )))
         };
         let record = match token {
@@ -6121,6 +6173,7 @@ impl CommentEndpoint {
             &fence_clause(&item.iri, epoch),
             &CommentExtra {
                 decision: decision.as_ref(),
+                choices: &choices,
                 checkpoint: None,
                 note: None,
                 acks: &acks,
@@ -6375,6 +6428,17 @@ impl CommentEndpoint {
                             .class(v::ext::XSD_BOOLEAN)
                             .one_of(["true", "false"])
                             .default_value("false")
+                            .optional(),
+                    )
+                    .input(
+                        ArgSpec::new("choice")
+                            .summary(
+                                "With `asks=true`, offer up to 5 short answers of 1 to 80 \
+                                 characters each. Repeat in order, one per line. A note picks \
+                                 one by number, starting at 1.",
+                            )
+                            .class(v::ext::XSD_STRING)
+                            .list(ListSeparator::Newline)
                             .optional(),
                     )
                     .input(
@@ -6643,9 +6707,14 @@ async fn existing_comment(
         return Ok(json_repr(json::render(&answer)?));
     }
     Ok(plain(format!(
-        "commented on {} ({}) existing\n",
+        "commented on {} ({}) existing\n{}",
         item.short(),
-        found.iri
+        found.iri,
+        found
+            .question
+            .as_ref()
+            .map(|q| model::choice_lines(&q.choices))
+            .unwrap_or_default()
     )))
 }
 

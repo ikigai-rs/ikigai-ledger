@@ -989,6 +989,31 @@ asked a question on acme#12 (urn:iki:ledger:acme:comment:01m4…) awaiting-perso
   own end, and renewing, taking over, releasing and claiming accept and refuse what they did. A
   cached `next`, `stalled` or doctor answer expires when the grace ends.
 
+### Offering short answers
+
+Repeat `choice=` on a question to offer up to five answers in order (ledger #5266).
+Each takes 1 to 80 characters after trimming. Spaces and commas inside an answer are
+part of its text. Adapters join repeats with a newline, so each answer occupies one line.
+
+```text
+sink urn:iki:ledger:acme:comment item=12 epoch=1 asks=true content="What should we do?" choice="rename it" choice="keep the column" choice="drop it"
+asked a question on acme#12 (urn:iki:ledger:acme:comment:01m4…) awaiting-person
+    choice 1: rename it
+    choice 2: keep the column
+    choice 3: drop it
+
+sink urn:iki:ledger:acme:note item=12 epoch=1 answers=urn:iki:ledger:acme:comment:01m4… choice=2
+```
+
+The worker receives a note saying `keep the column`. A person can still send `content=`
+alone. With both arguments, the number must be valid and the supplied text becomes the
+answer; blank text counts as none. A number outside the list writes nothing.
+
+JSON carries the words in `choices` and the numbered lines in `choice_lines`. Turtle
+carries the words in one `ledger:questionChoice` string, one choice per line: a line's
+place is its number. Questions without choices omit these fields. A reader that understands
+questions but predates choices sees an ordinary question and can answer in text.
+
 ### Answering a question
 
 Since 0.28.2 (ledger #5262, step 2 of the design) a person answers with a dispatch note that

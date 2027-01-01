@@ -2482,6 +2482,7 @@ impl AcknowledgmentEndpoint {
             Handback::Unchanged,
             &guard,
             &CommentExtra {
+                choices: &[],
                 decision: None,
                 checkpoint: None,
                 note: None,

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- A question can offer up to five answers of 1 to 80 characters each (ledger #5266).
+  Repeat `choice=` with `comment asks=true`. The question lists them in order, numbered
+  from 1. With `note answers=<question> choice=2`, the second answer's words become the
+  note text unless the sender supplies `content=`. Text answers still work. The optional
+  `ledger:questionChoice` needs no store migration. A question-aware older reader sees an
+  ordinary question. Tests are in `tests/question.rs`.
+- **Upgrade every host that serves the ledger before any worker asks.** A host at 0.28.1
+  or older shows the raw IRI, reports the item in `next` as handed back and clears the
+  question on any dispatcher comment.
+
 ### Changed
 
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of

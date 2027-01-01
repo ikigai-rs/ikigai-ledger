@@ -2577,3 +2577,370 @@ fn upgrade_a_wait_an_older_host_ended_says_only_what_the_ledger_proves() {
     );
     assert_eq!(comment_count(&kernel), before);
 }
+
+// ------------------------------------------------- step 6: choices (ledger #5266)
+
+fn turtle_choices(turtle: &str) -> Vec<String> {
+    oxrdfio::RdfParser::from_format(oxrdfio::RdfFormat::Turtle)
+        .for_reader(turtle.as_bytes())
+        .map(|quad| quad.expect("valid Turtle"))
+        .filter(|quad| quad.predicate.as_str() == ikigai_ledger::vocabulary::QUESTION_CHOICE)
+        .map(|quad| match quad.object {
+            oxrdf::Term::Literal(value) => value.value().to_string(),
+            other => panic!("expected a list of choices in one literal, got {other}"),
+        })
+        .collect()
+}
+
+fn invalid_choice(result: Result<String, Error>, expected: &str) {
+    match result {
+        Err(Error::InvalidArgument { name, detail }) => {
+            assert_eq!(name, "choice");
+            assert_eq!(detail, expected);
+        }
+        other => panic!("expected an invalid choice, got {other:?}"),
+    }
+}
+
+fn pick(kernel: &Kernel, question: &str, number: &str) -> Result<String, Error> {
+    try_as(
+        kernel,
+        &dispatcher(),
+        Verb::Sink,
+        &at("note"),
+        &[
+            ("item", "1"),
+            ("epoch", "1"),
+            ("answers", question),
+            ("choice", number),
+        ],
+    )
+}
+
+fn sink_contract(resource: &str) -> ikigai_core::ActionSpec {
+    let space = ikigai_ledger::space();
+    let request = Request::new(Verb::Meta, Iri::parse(at(resource)).unwrap());
+    let Resolution::Hit(resolved) = space.resolve(&request, &Scope::empty()) else {
+        panic!("{resource} did not resolve");
+    };
+    resolved
+        .endpoint
+        .describe()
+        .action_specs()
+        .into_iter()
+        .find(|a| a.verb == Verb::Sink)
+        .unwrap()
+}
+
+#[test]
+fn a_choice_is_one_answer() {
+    let kernel = claimed();
+    let choices = ["rename it", "keep the column", "drop it"];
+    // Use the same contract as adapters. The kernel takes one value per name.
+    let joined = sink_contract("comment")
+        .join_repeats(&ikigai_core::ProposedArgs::parse(
+            "choice=rename it&choice=keep the column&choice=drop it",
+        ))
+        .unwrap();
+    let receipt = comment(
+        &kernel,
+        &worker(A),
+        &[
+            ("content", "Which?"),
+            ("asks", "true"),
+            ("epoch", "1"),
+            ("choice", joined.get("choice").unwrap()),
+        ],
+    )
+    .unwrap();
+    let lines = [
+        "choice 1: rename it",
+        "choice 2: keep the column",
+        "choice 3: drop it",
+    ];
+    let block = format!("    {}\n", lines.join("\n    "));
+    assert!(receipt.ends_with(&block), "{receipt}");
+    for (resource, args) in [("item:1", vec![]), ("comment", vec![("item", "1")])] {
+        let plain = source(&kernel, &at(resource), &args);
+        assert!(plain.contains(&format!("    Which?\n{block}")), "{plain}");
+        let mut turtle_args = args;
+        turtle_args.push(("as", "text/turtle"));
+        assert_eq!(
+            turtle_choices(&source(&kernel, &at(resource), &turtle_args)),
+            [choices.join("\n")]
+        );
+    }
+    let page = json_of(&kernel, &at("comment"), &[("item", "1")]);
+    let listing = json_of(&kernel, &at("items"), &[("comments", "last")]);
+    let all = json_of(&kernel, &at("items"), &[]);
+    for question in [
+        &questions(&kernel)[0],
+        &page["comments"][0],
+        &listing["items"][0]["comments"][0],
+        &all["items"][0]["comments"][0],
+    ] {
+        assert_eq!(question["choices"], serde_json::json!(choices));
+        assert_eq!(question["choice_lines"], serde_json::json!(lines));
+    }
+
+    let q = &question_iris(&kernel)[0];
+    let before = item_json(&kernel);
+    for number in ["4", "0", "-1", "two", "", "18446744073709551616"] {
+        invalid_choice(
+            pick(&kernel, q, number),
+            "this question takes a choice number from 1 to 3, so nothing was written",
+        );
+    }
+    assert_eq!(item_json(&kernel), before);
+    assert_eq!(feed_kinds(&kernel), ["filed", "claimed", "asked"]);
+    pick(&kernel, q, "2").unwrap();
+    assert_eq!(answers(&kernel)[0]["text"], choices[1]);
+    assert_eq!(answers(&kernel)[0]["answers"], *q);
+    assert_eq!(questions(&kernel)[0]["choices"], serde_json::json!(choices));
+    assert!(awaiting(&kernel).is_null());
+    conflict(pick(&kernel, q, "1"), "already answered");
+    assert_eq!(answers(&kernel).len(), 1);
+    assert_eq!(
+        feed_kinds(&kernel),
+        ["filed", "claimed", "asked", "answered"]
+    );
+    let notes = try_as(
+        &kernel,
+        &worker(A),
+        Verb::Source,
+        &at("item:1:notes"),
+        &[("epoch", "1")],
+    )
+    .unwrap();
+    assert!(notes.contains("    keep the column\n"), "{notes}");
+}
+
+fn offer(kernel: &Kernel, choices: &str) -> Result<String, Error> {
+    comment(
+        kernel,
+        &worker(A),
+        &[
+            ("content", "Which?"),
+            ("asks", "true"),
+            ("epoch", "1"),
+            ("choice", choices),
+            ("as", "application/json"),
+        ],
+    )
+}
+
+#[test]
+fn invalid_choices_write_nothing() {
+    let kernel = claimed();
+    let before = item_json(&kernel);
+    invalid_choice(
+        offer(&kernel, "1\n2\n3\n4\n5\n6"),
+        "a question takes at most 5 choices, so nothing was written",
+    );
+    for empty in ["", " ", "a\n", "a\n \nb", "\nb"] {
+        invalid_choice(
+            offer(&kernel, empty),
+            "each choice needs some text, so nothing was written",
+        );
+    }
+    invalid_choice(
+        offer(&kernel, &"é".repeat(81)),
+        "each choice takes at most 80 characters, so nothing was written",
+    );
+    invalid_choice(
+        comment(
+            &kernel,
+            &worker(A),
+            &[("content", "Which?"), ("choice", "one")],
+        ),
+        "a comment needs `asks=true` to offer choices, so nothing was written",
+    );
+    invalid_choice(
+        try_as(
+            &kernel,
+            &dispatcher(),
+            Verb::Sink,
+            &at("note"),
+            &[("item", "1"), ("epoch", "1"), ("choice", "1")],
+        ),
+        "a choice needs the question IRI in `answers=`, so nothing was written",
+    );
+    assert_eq!(item_json(&kernel), before);
+    assert_eq!(feed_kinds(&kernel), ["filed", "claimed"]);
+}
+
+#[test]
+fn choices_are_data_on_every_face() {
+    let kernel = claimed();
+    let text = "keep \"it\", \\ <urn:x>\t\u{1b}[31m\u{202e}end";
+    let long = "é".repeat(80);
+    let choices = [text, "same", "same", "four", &long];
+    let receipt: serde_json::Value =
+        serde_json::from_str(&offer(&kernel, &choices.join("\n")).unwrap()).unwrap();
+    let question = &questions(&kernel)[0];
+    let line = r#"choice 1: keep "it", \ <urn:x>\t\u{1b}[31m\u{202e}end"#;
+    for q in [question, &receipt["comment"]] {
+        assert_eq!(q["choices"], serde_json::json!(choices));
+        assert_eq!(q["choice_lines"][0], line);
+    }
+    let plain = source(&kernel, &at("item:1"), &[]);
+    assert!(plain.contains(&format!("    {line}\n")), "{plain:?}");
+    assert!(!plain.contains(['\u{1b}', '\u{202e}']));
+    let turtle = source(&kernel, &at("item:1"), &[("as", "text/turtle")]);
+    assert_eq!(turtle_choices(&turtle), [choices.join("\n")]);
+    pick(&kernel, question["id"].as_str().unwrap(), "5").unwrap();
+    assert_eq!(answers(&kernel)[0]["text"], long);
+}
+
+#[test]
+fn a_question_without_choices_keeps_its_faces() {
+    let kernel = claimed();
+    let receipt = ask(&kernel, &worker(A), "1", "Which?").unwrap();
+    let q = &question_iris(&kernel)[0];
+    assert_eq!(
+        receipt,
+        format!("asked a question on acme#1 ({q}) awaiting-person\n")
+    );
+    let plain = source(&kernel, &at("item:1"), &[]);
+    assert!(
+        plain.ends_with(
+            "    question from worker-1 at epoch 1, waiting for an answer\n    Which?\n"
+        ),
+        "{plain}"
+    );
+    let question = &questions(&kernel)[0];
+    assert!(question.get("choices").is_none());
+    assert!(question.get("choice_lines").is_none());
+    assert!(turtle_choices(&source(&kernel, &at("item:1"), &[("as", "text/turtle")])).is_empty());
+    invalid_choice(
+        pick(&kernel, q, "1"),
+        "this question takes only a text answer, so nothing was written",
+    );
+    answer(&kernel, &dispatcher(), "1", q, "Neither").unwrap();
+    assert_eq!(answers(&kernel)[0]["text"], "Neither");
+}
+
+#[test]
+fn upgrade_a_text_client_can_answer_a_question_with_choices() {
+    let kernel = claimed();
+    offer(&kernel, "keep it").unwrap();
+    let q = &question_iris(&kernel)[0];
+    // A question-aware client that predates choices reads the fields it knows.
+    #[derive(serde::Deserialize)]
+    struct OldQuestion {
+        id: String,
+        kind: String,
+        state: String,
+        text: String,
+        epoch: u64,
+    }
+    let old: OldQuestion = serde_json::from_value(questions(&kernel).remove(0)).unwrap();
+    assert_eq!(old.id, *q);
+    assert_eq!(old.kind, "question");
+    assert_eq!(old.state, "waiting");
+    assert_eq!(old.text, "Which?");
+    invalid_choice(
+        pick(&kernel, q, "2"),
+        "this question offers only choice 1, so nothing was written",
+    );
+    answer(
+        &kernel,
+        &dispatcher(),
+        &old.epoch.to_string(),
+        &old.id,
+        "Ask again tomorrow",
+    )
+    .unwrap();
+    assert_eq!(answers(&kernel)[0]["text"], "Ask again tomorrow");
+
+    offer(&kernel, "keep it\ndrop it").unwrap();
+    let second = &question_iris(&kernel)[1];
+    try_as(
+        &kernel,
+        &dispatcher(),
+        Verb::Sink,
+        &at("note"),
+        &[
+            ("item", "1"),
+            ("epoch", "1"),
+            ("answers", second),
+            ("choice", "1"),
+            ("content", "Keep it until June"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(answers(&kernel)[1]["text"], "Keep it until June");
+}
+
+#[test]
+fn a_choice_survives_a_keyed_retry() {
+    let kernel = claimed();
+    let args = [
+        ("content", "Which?"),
+        ("asks", "true"),
+        ("epoch", "1"),
+        ("choice", "keep\ndrop"),
+        ("key", "ask"),
+        ("as", "application/json"),
+    ];
+    let send = || -> serde_json::Value {
+        serde_json::from_str(&comment(&kernel, &worker(A), &args).unwrap()).unwrap()
+    };
+    let asked = send();
+    let again = send();
+    assert_eq!(asked["comment"], again["comment"]);
+    assert_eq!(
+        again["comment"]["choices"],
+        serde_json::json!(["keep", "drop"])
+    );
+    let question = asked["comment"]["id"].as_str().unwrap();
+    let note = [
+        ("item", "1"),
+        ("epoch", "1"),
+        ("choice", "1"),
+        ("answers", question),
+        ("key", "answer"),
+        ("as", "application/json"),
+    ];
+    let contract = sink_contract("note");
+    assert!(contract
+        .check(&ikigai_core::ProposedArgs::from_pairs(note))
+        .is_empty());
+    assert!(!contract
+        .check(&ikigai_core::ProposedArgs::parse("item=1&epoch=1"))
+        .is_empty());
+    for _ in 0..2 {
+        let receipt = try_as(&kernel, &dispatcher(), Verb::Sink, &at("note"), &note).unwrap();
+        let body: serde_json::Value = serde_json::from_str(&receipt).unwrap();
+        assert_eq!(body["comment"]["text"], "keep");
+    }
+    assert_eq!(
+        feed_kinds(&kernel),
+        ["filed", "claimed", "asked", "answered"]
+    );
+}
+
+/// The engine's `sink … choice=2` with nothing after it sends `content=""` beside the number.
+#[test]
+fn a_pick_with_blank_text_takes_the_choices_words() {
+    let kernel = claimed();
+    for (i, blank) in ["", " \n"].into_iter().enumerate() {
+        offer(&kernel, "keep it\ndrop it").unwrap();
+        let q = &question_iris(&kernel)[i];
+        try_as(
+            &kernel,
+            &dispatcher(),
+            Verb::Sink,
+            &at("note"),
+            &[
+                ("item", "1"),
+                ("epoch", "1"),
+                ("answers", q),
+                ("choice", "2"),
+                ("content", blank),
+            ],
+        )
+        .unwrap();
+        assert_eq!(answers(&kernel)[i]["text"], "drop it");
+    }
+}

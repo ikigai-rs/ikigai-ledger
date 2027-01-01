@@ -278,6 +278,12 @@ pub struct Comment {
     /// The holder label of the claim that asked a question. Missing on any other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<String>,
+    /// Short answers in the order offered, numbered from one. Absent without choices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
+    /// Numbered lines for display, with control characters escaped as on the plain face.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choice_lines: Vec<String>,
     /// Where a question stands: `waiting`, `answered`, `withdrawn` or `ended`. Missing on any
     /// other comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1437,6 +1443,16 @@ pub(crate) fn comment(comment: &model::Comment) -> Comment {
             .or(comment.question.as_ref().map(|question| question.epoch)),
         grant: comment.note.as_ref().map(|note| note.grant.clone()),
         holder: comment.question.as_ref().and_then(|q| q.holder.clone()),
+        choices: comment
+            .question
+            .as_ref()
+            .map(|q| q.choices.clone())
+            .unwrap_or_default(),
+        choice_lines: comment
+            .question
+            .iter()
+            .flat_map(|q| model::display_choices(&q.choices))
+            .collect(),
         state: comment
             .question
             .as_ref()
