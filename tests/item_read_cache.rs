@@ -1,7 +1,8 @@
 //! Ledger #5458 (build item 3 of `docs/design/checkpoints.md`): the item read and the history
 //! read hang on their ledger's own graph thread, not on `urn:iki:store:graph-update`, which
 //! every scoped write to ANY graph cuts. A write to another ledger leaves both cached; a
-//! write to this ledger cuts each.
+//! write to this ledger cuts each. The JSON item read also looks up the number of an item it
+//! links to in another ledger, so a write to THAT ledger still recomputes it.
 //!
 //! The design's third read, a cached resume answer, waits for build item 2: resume is not on
 //! main, so its part of this test is left out until it lands.
@@ -135,4 +136,91 @@ fn a_write_to_the_ledger_itself_cuts_the_item_and_history_reads() {
         assert!(!hit, "{iri} {args:?} must recompute after a write to alpha");
         assert_ne!(after, bytes, "{iri} {args:?} served the pre-write answer");
     }
+}
+
+#[test]
+fn a_linked_ledger_still_recomputes_the_json_item_read() {
+    let kernel = two_ledgers();
+    sink(
+        &kernel,
+        "urn:iki:ledger:gamma:append",
+        &[("content", "Nothing links here")],
+    );
+    let far = source(
+        &kernel,
+        "urn:iki:ledger:beta:item:1",
+        &[("as", "application/json")],
+    );
+    let far: serde_json::Value = serde_json::from_str(&far).unwrap();
+    sink(
+        &kernel,
+        "urn:iki:ledger:alpha:link",
+        &[
+            ("item", "1"),
+            ("content", far["item"]["iri"].as_str().unwrap()),
+            ("type", "related"),
+        ],
+    );
+    let item = "urn:iki:ledger:alpha:item:1";
+    let json = [("as", "application/json")];
+    let target = |bytes: &[u8]| {
+        let doc: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        doc["item"]["links"][0]["target"].clone()
+    };
+    let before = warm(&kernel, "alpha");
+    assert_eq!(target(&before[1])["display"], "beta#1");
+
+    // A ledger it does not link to: still cached.
+    sink(
+        &kernel,
+        "urn:iki:ledger:gamma:comment",
+        &[("item", "1"), ("content", "noise elsewhere")],
+    );
+    assert!(read(&kernel, item, &json).1);
+
+    // The ledger it links to: recomputed, and the other reads are not.
+    delete(&kernel, "urn:iki:ledger:beta:item:1", &[]);
+    for (at, (iri, args)) in reads("alpha").into_iter().enumerate() {
+        let (after, hit, _) = read(&kernel, &iri, &args);
+        if at == 1 {
+            assert!(
+                !hit,
+                "the linked item is gone, so its number must be read again"
+            );
+            assert!(target(&after)["number"].is_null(), "{}", target(&after));
+        } else {
+            assert!(hit, "{iri} {args:?} reads only alpha");
+            assert_eq!(after, before[at]);
+        }
+    }
+}
+
+#[test]
+fn exists_stays_cached_across_ledgers_and_a_broad_update_cuts_it() {
+    let kernel = two_ledgers();
+    let exists = |expected: &str| {
+        let trace = Arc::new(Trace::default());
+        let repr = futures::executor::block_on(kernel.issue_traced(
+            Request::new(
+                Verb::Exists,
+                Iri::parse("urn:iki:ledger:alpha:item:1").unwrap(),
+            ),
+            &Capability::root(),
+            trace.clone(),
+        ))
+        .unwrap();
+        assert_eq!(repr.bytes, expected.as_bytes());
+        let events = trace.0.lock().unwrap();
+        events.len() == 1 && events[0].cache_hit
+    };
+    exists("true\n");
+    assert!(exists("true\n"));
+    sink(
+        &kernel,
+        "urn:iki:ledger:beta:comment",
+        &[("item", "1"), ("content", "noise elsewhere")],
+    );
+    assert!(exists("true\n"), "a write to beta must leave it cached");
+    sink(&kernel, "urn:iki:store:update", &[("content", "CLEAR ALL")]);
+    assert!(!exists("false\n"), "a broad update must cut it");
 }

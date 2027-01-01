@@ -973,7 +973,10 @@ fn json_face(bytes: Vec<u8>) -> Representation {
     cached(json_repr(bytes))
 }
 
-/// [`json_face`] for a read confined to ONE ledger's graph ([`cached_in`]).
+/// [`json_face`] for a read of ONE ledger ([`cached_in`]). ⚠ The item read also looks up the
+/// number of an item it links to in another ledger (`json::foreign_numbers`). That graph's
+/// thread reaches the answer through the store sub-request, so a write there recomputes it
+/// (`a_linked_ledger_still_recomputes_the_json_item_read` in `tests/item_read_cache.rs`).
 fn json_face_in(bytes: Vec<u8>, ledger_graph: &str) -> Representation {
     cached_in(json_repr(bytes), ledger_graph)
 }
@@ -984,8 +987,9 @@ fn face(item_text: String, graph: Option<Graph>, want: &str) -> Result<Represent
     Ok(cached(uncached_face(item_text, graph, want)?))
 }
 
-/// [`face`] for a read confined to ONE ledger's graph, hung from that graph's own thread
-/// ([`cached_in`]): the item read and the history read (ledger #5458).
+/// [`face`] for a read of ONE ledger, hung from that graph's own thread ([`cached_in`]): the
+/// item read and the history read (ledger #5458). An item named by an alias also reads the
+/// aliases graph, whose thread arrives through that store sub-request.
 fn face_in(
     item_text: String,
     graph: Option<Graph>,
