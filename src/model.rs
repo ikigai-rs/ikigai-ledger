@@ -4501,7 +4501,7 @@ const LOAD_CHARS: u64 = 2 * 1024 * 1024;
 
 /// Whether `error` is the store's refusal of an answer over its bound (`too_large`, which
 /// names `query`, an argument a page's caller never sent).
-fn answer_too_large(error: &Error) -> bool {
+pub(crate) fn answer_too_large(error: &Error) -> bool {
     matches!(error, Error::InvalidArgument { name, .. } if name == "query")
 }
 

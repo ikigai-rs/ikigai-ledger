@@ -1793,8 +1793,9 @@ live graph.
 ⚠ **"Exactly those quads" is the fix for a real loss.** Until 0.2.1 the removal re-ran the
 selector, so a comment that landed between the read and the removal was removed without
 ever being archived — a recoverable delete that destroyed an acknowledged write, every time
-the two raced. Removing the rows that were read makes what was archived, what was removed,
-and what the tombstone hashes and counts one set. And that removal commits only while
+the two raced. Removing the rows that were read makes what the last attempt archived, what
+was removed, and what the tombstone hashes and counts one set. (The graveyard may hold more:
+rows an earlier attempt archived stay there until a purge, ledger #5527.) And that removal commits only while
 nothing beyond those quads matches the item (ledger #2780): a write that lands between the
 read and the commit makes the commit match nothing, and the delete reads, archives and
 commits again, so the write is archived with the item. Through 0.14.1 it was kept in the live
@@ -1915,6 +1916,16 @@ that finds a purge's mark after it archived removes what it archived. It cannot 
 another delete still owes as recoverable: the mark is written only by a purge of that item, after
 every delete that could commit, and that purge was asked to destroy exactly that archive and
 clears the graveyard itself.
+
+★ **A retry keeps its last attempt's archive too** (ledger #5527). A delete whose commit lost
+to a write reads the item again and archives what it read. Through 0.28.6 it first took out of
+the graveyard what its last attempt archived and its new read no longer held, a write decided
+by that read: if the item was edited back to those quads and another delete archived them,
+committed and answered "recoverable" in between, the removal then lost them from both graphs
+(the item's old title, in the forced order of `tests/guarded_delete_archive.rs`). Now a retry
+adds to the archive and takes nothing back, as a guarded delete that misses does, so the
+graveyard may hold quads the item had before the racing write, beside what the tombstone
+counts. A purge of the item leaves none of them.
 
 ⚠ **A delete therefore needs write authority over two graphs** — the ledger's and its
 graveyard's — and a purge needs to READ the graveyard too, because it finds and counts what
@@ -2907,11 +2918,28 @@ is refused with a sentence naming its bound:
   1 MiB: an item with more than about 340 events, or about 1 MiB of comments, could not be deleted.
   Now the archive is written in batches and the commit carries a digest instead of the quads, so
   what bounds a delete is the list of the item's dependents in its commit (10,000 fit, 14,000 were
-  refused), and the store's 16 MiB bound on an answer to any caller but root: an item with 20
-  comments of 900 KB is refused, by a delete and by a purge, and stays whole. A purge inlines no text, and took an item of 5,000 events in a graph inside the copy bound.
+  refused). A purge inlines no text, and took an item of 5,000 events in a graph inside the copy bound.
+- **An item past the store's 16 MiB answer is deleted and purged, read in parts** (ledger #5527).
+  Through 0.28.6 a delete and a purge read every quad of the item in one answer, and the store
+  refuses one over 16 MiB to any caller without `urn:cap:store:answer:*`: an item with 20 comments
+  of 900 KB could be neither deleted nor purged under the published grants, a pasted secret
+  included. Now, when that one read is refused, the item is read in parts of about 3 MiB of text,
+  by ranges of its subjects in a fixed order; a write between two parts makes the commit's count
+  and digest differ, and the delete reads again. A purge counts what the graveyard holds instead
+  of reading it, and removes the item's session summaries by name. No grant is asked for. What
+  remains:
+  - one subject (the item itself, one comment, one event) whose quads alone pass 16 MiB is
+    refused by name. This crate writes none: each write is under the store's 1 MiB bound;
+  - the sizes read has a row per subject, so past 100,000 subjects (the store's row bound) it is
+    refused; the list of dependents in the commit refuses far sooner (14,000);
+  - an item with a blank node among its quads (never written by this crate) reads in one answer,
+    as before, and is refused past 16 MiB;
+  - a recoverable delete still reads the item's session summaries' text in one answer, to archive
+    them: summaries of one item past 16 MiB refuse its delete, after the item left the live graph,
+    and a purge then destroys them. A purge reads none of their text.
 - **An item with somewhere between 5,000 and 7,500 events cannot show its history.** The answer
   passes the store's 16 MiB bound for an ordinary caller. A query with `LIMIT` still reads them. At
-  30,000 events on one item, a delete and a purge refuse on the same bound.
+  30,000 events on one item, a delete and a purge refuse, on the list of its dependents.
 
 ### Evidence on a close
 

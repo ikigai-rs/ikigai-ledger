@@ -37,6 +37,11 @@ enum Before {
     GuardedCommit,
     /// The next removal of data from the deleted graph.
     DeletedRemoval,
+    /// The next write of any kind to the deleted graph.
+    DeletedWrite,
+    /// An unguarded delete's commit: a live-graph update that compares the item's digest and
+    /// holds no marker.
+    UnguardedCommit,
 }
 
 impl Before {
@@ -44,6 +49,12 @@ impl Before {
         match self {
             Before::GuardedCommit => graph == LIVE && update.contains("conditionHeld"),
             Before::DeletedRemoval => graph == DELETED && update.contains("DELETE DATA"),
+            Before::DeletedWrite => graph == DELETED,
+            Before::UnguardedCommit => {
+                graph == LIVE
+                    && update.contains("deleteDigest")
+                    && !update.contains("conditionHeld")
+            }
         }
     }
 }
@@ -97,16 +108,22 @@ impl Endpoint for Held {
             if Before::DeletedRemoval.matches(&graph, &update) {
                 *self.schedule.removals.lock().unwrap() += 1;
             }
-            let step = {
+            // Every step at the front that runs before this update, in order: a run of steps
+            // with the same `Before` runs at one point.
+            let due: Vec<(Before, Request)> = {
                 let mut steps = self.schedule.steps.lock().unwrap();
-                match steps.front() {
-                    Some((before, _)) if before.matches(&graph, &update) => steps.pop_front(),
-                    _ => None,
+                let mut due = Vec::new();
+                while let Some((before, _)) = steps.front() {
+                    if !before.matches(&graph, &update) {
+                        break;
+                    }
+                    due.extend(steps.pop_front());
                 }
+                due
             };
-            if let Some((before, request)) = step {
+            for (_, request) in due {
                 let kernel = self.kernel.get().expect("the kernel is set");
-                if matches!(before, Before::DeletedRemoval) {
+                if request.verb == Verb::Delete {
                     let item = self.schedule.item.lock().unwrap().clone();
                     let rows = quads(kernel, LIVE, &item).await;
                     *self.schedule.live_before_second.lock().unwrap() = Some(rows);
@@ -374,4 +391,125 @@ fn a_missed_guarded_delete_leaves_a_live_item_that_reads_whole() {
         .any(|row| row.contains("the title before")));
     let answer = delete(kernel, ITEM, &[]);
     assert!(answer.starts_with("deleted #1 "), "{answer}");
+}
+
+/// Every row of `item` in any graph the ledger has (live, deleted, session), and any row that
+/// holds `text` as a literal, whoever it belongs to.
+fn rows_anywhere(kernel: &Kernel, item: &str, text: &str) -> String {
+    select(
+        kernel,
+        &format!(
+            "SELECT ?g ?s ?p ?o WHERE {{ GRAPH ?g {{ ?s ?p ?o FILTER(?s = <{item}> || \
+             EXISTS {{ ?s <{NS}onItem> <{item}> }} || EXISTS {{ ?s <{NS}sessionItem> <{item}> }} \
+             || (isLiteral(?o) && CONTAINS(STR(?o), \"{text}\"))) }} }}"
+        ),
+    )
+}
+
+/// ★ Ledger #5527, deliverable 8: a guarded delete misses while the item stays live, which
+/// leaves its archive in the deleted graph (ledger #5526); a purge of the live item then
+/// leaves no row of it in any graph, the archive of the version edited away included. The
+/// README says so under "A guarded delete that misses".
+#[test]
+fn a_purge_of_a_live_item_after_a_missed_guarded_delete_leaves_no_row_anywhere() {
+    let (cell, schedule) = scheduled();
+    let kernel = cell.get().unwrap();
+    let item = append_iri(kernel, "the title before", &[]);
+    sink(
+        kernel,
+        "urn:iki:ledger:comment",
+        &[("item", "#1"), ("content", "a comment on it")],
+    );
+    let guard = digest(kernel);
+    *schedule.steps.lock().unwrap() = VecDeque::from([(
+        Before::GuardedCommit,
+        request(Verb::Sink, ITEM, &[("content", "the title after")]),
+    )]);
+    let guarded = try_verb(kernel, Verb::Delete, ITEM, &[("if_digest", &guard)]);
+    assert!(matches!(&guarded, Err(Error::Conflict(_))), "{guarded:?}");
+    assert!(source(kernel, ITEM, &[]).contains("the title after"));
+    assert!(block_on(quads(kernel, DELETED, &item))
+        .iter()
+        .any(|row| row.contains("the title before")));
+
+    let answer = delete(
+        kernel,
+        "urn:iki:ledger:purge",
+        &[("content", "#1"), ("reason", "a pasted secret")],
+    );
+    assert!(answer.starts_with("purged #1 "), "{answer}");
+    assert!(answer.contains("archived by an earlier delete"), "{answer}");
+    for text in ["the title before", "the title after", "a comment on it"] {
+        let left = rows_anywhere(kernel, &item, text);
+        assert!(
+            !left.contains("\"value\""),
+            "a row of the purged item is left ({text}): {left}"
+        );
+    }
+}
+
+/// ★ Ledger #5527, deliverable 9: a retry's removal of what its last attempt archived, decided
+/// by its new read. Delete A archives the item and an edit makes its commit match nothing; A
+/// reads again and is about to write to the deleted graph: through 0.28.6 its first write
+/// there took the rows edited away out of it, and now it archives what it read. Just then
+/// the item is edited back to those rows and delete B archives, commits and answers
+/// "recoverable". Through 0.28.6, and after ledger #5526, A's removal then ran and took B's
+/// archived title out of the deleted graph: a recoverable delete lost a row from both graphs.
+/// Now a retry leaves what its last attempt archived, as a missed guarded delete does.
+#[test]
+fn a_retry_keeps_what_another_delete_archived_after_an_edit_back() {
+    let (cell, schedule) = scheduled();
+    let kernel = cell.get().unwrap();
+    let item = append_iri(kernel, "the title before", &[]);
+    *schedule.item.lock().unwrap() = item.clone();
+    sink(
+        kernel,
+        "urn:iki:ledger:comment",
+        &[("item", "#1"), ("content", "a comment on it")],
+    );
+    *schedule.steps.lock().unwrap() = VecDeque::from([
+        (
+            Before::UnguardedCommit,
+            request(Verb::Sink, ITEM, &[("content", "the title after")]),
+        ),
+        (
+            Before::DeletedWrite,
+            request(Verb::Sink, ITEM, &[("content", "the title before")]),
+        ),
+        (
+            Before::DeletedWrite,
+            request(Verb::Delete, ITEM, &[("reason", "second")]),
+        ),
+    ]);
+    let first = try_verb(kernel, Verb::Delete, ITEM, &[("reason", "first")]);
+    let answers = schedule.answers.lock().unwrap().clone();
+    let removals = *schedule.removals.lock().unwrap();
+    assert!(
+        schedule.steps.lock().unwrap().is_empty(),
+        "every step ran inside the first delete"
+    );
+    assert!(answers[1].starts_with("updated #1"), "{answers:?}");
+    let second = answers
+        .iter()
+        .find(|a| a.starts_with("deleted #1 "))
+        .cloned()
+        .unwrap_or_else(|| panic!("the second delete answered: {answers:?} (first: {first:?})"));
+    assert!(second.contains("recoverable"), "{second}");
+    let moved = schedule
+        .live_before_second
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the rows B moved");
+    assert!(moved.iter().any(|row| row.contains("the title before")));
+    let archived = block_on(quads(kernel, DELETED, &item));
+    let lost: Vec<&String> = moved.difference(&archived).collect();
+    assert!(
+        lost.is_empty(),
+        "{} of the {} rows the second delete moved are not in the deleted graph (first \
+         answered {first:?}, {removals} removal(s) asked): {lost:#?}",
+        lost.len(),
+        moved.len()
+    );
+    assert!(block_on(quads(kernel, LIVE, &item)).is_empty());
 }
