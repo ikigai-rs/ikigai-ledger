@@ -279,6 +279,24 @@ fn a_claim_racing_a_close_does_not_land() {
 fn a_hand_back_racing_a_close_does_not_land() {
     let kernel = race_kernel(HANDBACK);
     sink(kernel, &at("append"), &[("content", "Fix the widget")]);
+    // Only the claim's holder, or its last holder, hands back (ledger #5704). Released first,
+    // so the close writes no release record of its own.
+    try_as(
+        kernel,
+        &worker(),
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "1"), ("content", "worker-1")],
+    )
+    .unwrap();
+    try_as(
+        kernel,
+        &worker(),
+        Verb::Delete,
+        &at("claim"),
+        &[("item", "1")],
+    )
+    .unwrap();
     let before = comments(kernel);
     ARMED[HANDBACK].store(true, Ordering::SeqCst);
     let answer = try_as(
@@ -309,6 +327,24 @@ fn a_hand_back_racing_a_close_does_not_land() {
 fn a_keyed_hand_back_racing_a_close_does_not_land() {
     let kernel = race_kernel(KEYED_HANDBACK);
     sink(kernel, &at("append"), &[("content", "Fix the widget")]);
+    // Only the claim's holder, or its last holder, hands back (ledger #5704). Released first,
+    // so the close writes no release record of its own.
+    try_as(
+        kernel,
+        &worker(),
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "1"), ("content", "worker-1")],
+    )
+    .unwrap();
+    try_as(
+        kernel,
+        &worker(),
+        Verb::Delete,
+        &at("claim"),
+        &[("item", "1")],
+    )
+    .unwrap();
     let before = comments(kernel);
     ARMED[KEYED_HANDBACK].store(true, Ordering::SeqCst);
     let answer = try_as(
