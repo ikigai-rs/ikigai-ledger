@@ -191,19 +191,22 @@ fn digest(kernel: &Kernel) -> String {
     face["item"]["digest"].as_str().unwrap().to_string()
 }
 
+/// What [`race`] answers.
+struct Race {
+    cell: Arc<OnceLock<Kernel>>,
+    item: String,
+    guarded: std::result::Result<Representation, Error>,
+    second: String,
+    moved: BTreeSet<String>,
+    removals: usize,
+}
+
 /// The guarded delete A reads the item and archives it; an edit lands before A's commit, so
 /// that commit matches nothing; then, just before A takes anything out of the deleted graph,
 /// the unguarded delete B runs whole and answers "recoverable". Sets up and runs that order,
 /// and answers the kernel, the item, A's result, B's answer, the rows B saw live and how
 /// many removals from the deleted graph the store was asked for.
-fn race() -> (
-    Arc<OnceLock<Kernel>>,
-    String,
-    std::result::Result<Representation, Error>,
-    String,
-    BTreeSet<String>,
-    usize,
-) {
+fn race() -> Race {
     let (cell, schedule) = scheduled();
     let kernel = cell.get().unwrap();
     let item = append_iri(kernel, "the title before", &[]);
@@ -254,7 +257,14 @@ fn race() -> (
     let second = answers[1].clone();
     let live = schedule.live_before_second.lock().unwrap().take().unwrap();
     drop(answers);
-    (cell, item, guarded, second, live, removals)
+    Race {
+        cell,
+        item,
+        guarded,
+        second,
+        moved: live,
+        removals,
+    }
 }
 
 /// ★ Deliverable 1: every row the unguarded delete said was recoverable is in the deleted
@@ -262,7 +272,14 @@ fn race() -> (
 /// rows both deletes archived, the comment among them.
 #[test]
 fn a_guarded_delete_that_misses_keeps_what_another_delete_archived() {
-    let (cell, item, guarded, second, moved, removals) = race();
+    let Race {
+        cell,
+        item,
+        guarded,
+        second,
+        moved,
+        removals,
+    } = race();
     let kernel = cell.get().unwrap();
     // It missed: a conflict, or no item, since the other delete committed first.
     assert!(
@@ -307,7 +324,7 @@ fn a_guarded_delete_that_misses_keeps_what_another_delete_archived() {
 /// of the item leaves none of it.
 #[test]
 fn rows_edited_away_stay_in_the_deleted_graph_until_a_purge() {
-    let (cell, item, _, _, _, _) = race();
+    let Race { cell, item, .. } = race();
     let kernel = cell.get().unwrap();
     let archived = block_on(quads(kernel, DELETED, &item));
     assert!(
