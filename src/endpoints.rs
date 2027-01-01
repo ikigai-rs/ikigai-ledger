@@ -6112,6 +6112,8 @@ impl CommentEndpoint {
         // hand-backs a clearing comment rejected are known after it, and only the store can say
         // them; the record is settled with them once they are read.
         let comment = client.ledger().comment(&mint_id(client.ledger(), now)?);
+        // Whether another's hand-back stays on the item after a worker takes off its own.
+        let mut another_stands = false;
         let (own, rejects_by) = if dispatcher {
             (None, None)
         } else if handback {
@@ -6125,13 +6127,9 @@ impl CommentEndpoint {
             )
         } else if let (true, Some(term)) = (rejects, &principal) {
             let lists = model::WaitLists::read(client, &item.iri).await?;
+            another_stands = handback_stands(client, &item.iri, &lists, term, false).await?;
             (
-                Some(own_handback_clause(
-                    &item.iri,
-                    &comment,
-                    term,
-                    &lists.handbacks_values("?ownHandback"),
-                )),
+                Some(own_handback_clause(&item.iri, &comment, term, &lists)),
                 Some(term.clone()),
             )
         } else {
@@ -6151,7 +6149,7 @@ impl CommentEndpoint {
                     ))
                 ))
                 .await?;
-        let clears = item.awaiting.is_some() && !question_waits;
+        let clears = item.awaiting.is_some() && !question_waits && !another_stands;
         let render = |comment: &str, rejects: Vec<String>| -> Result<Representation> {
             if want == JSON {
                 let ledger = client.ledger();
@@ -6195,6 +6193,8 @@ impl CommentEndpoint {
                 // ★ The dispatcher's remark does not end a question (ledger #5261), and the
                 // answer says so, and how to answer it.
                 Handback::Clear if question_waits => QUESTION_STILL_WAITING_PLAIN,
+                // ★ The item still awaits its dispatcher (ledger #5704): never `cleared`.
+                Handback::Clear if another_stands => " own-hand-back-taken-off",
                 Handback::Ask { .. } => " awaiting-person",
                 _ => "",
             };
@@ -6272,10 +6272,21 @@ impl CommentEndpoint {
                     if let Some(epoch) = epoch {
                         check_fence(&now, Some(epoch))?;
                     }
-                    return Err(if handback {
-                        handback_refusal(inv, &now, client.ledger())
-                    } else {
-                        rejects_refusal(inv, &now, client.ledger())
+                    if handback {
+                        return Err(handback_refusal(inv, &now, client.ledger()));
+                    }
+                    let lists = model::WaitLists::read(client, &now.iri).await?;
+                    return Err(match &principal {
+                        Some(term)
+                            if handback_stands(client, &now.iri, &lists, term, true).await? =>
+                        {
+                            Error::Conflict(format!(
+                                "{} was handed back again while this was being written, so \
+                                 nothing was written; read the item and send it again",
+                                now.short()
+                            ))
+                        }
+                        _ => rejects_refusal(inv, &now, client.ledger()),
                     });
                 }
                 if let Some(epoch) = epoch {
@@ -6306,7 +6317,7 @@ impl CommentEndpoint {
             }
         }
         // What it rejected is what the update found, so only the store can say.
-        let rejects = if want == JSON && change == Handback::Clear && clears {
+        let rejects = if want == JSON && change == Handback::Clear && (clears || another_stands) {
             model::load_rejects(client, &comment).await?
         } else {
             Vec::new()
@@ -6529,7 +6540,8 @@ impl CommentEndpoint {
                                  it again. A comment from a caller holding the close grant \
                                  does this without being asked, for every hand-back. Anyone \
                                  else takes off only its own hand-back that still stands, and \
-                                 the item keeps awaiting while another's stands; with none of \
+                                 the item keeps awaiting while another's stands (the answer \
+                                 ends ` own-hand-back-taken-off`); with none of \
                                  its own it is refused (Denied) and nothing is written \
                                  (ledger #5704). The answer ends \
                                  ` cleared-awaiting` when it cleared one (`\"handback\": \
@@ -8075,8 +8087,6 @@ fn same_claimant(recorded: Option<&str>, caller: Option<&str>) -> bool {
     }
 }
 
-/// [`same_claimant`] as a clause of a guarded update, so a claim that changed principals
-/// between the read and the write is not touched. `caller` is the principal as a SPARQL term.
 /// Whether the claim on `item`, as read, is the caller's own: what `release` asks before it
 /// releases for anyone but a dispatcher (ledger #1199), and a hand-back before it hands back
 /// (ledger #5704). A claim taken as a principal is its principal's; a claim with no principal
@@ -8146,14 +8156,22 @@ async fn last_claimant(client: &StoreClient<'_, '_>, item: &str) -> Result<Optio
 /// `principal`, rejected by nothing but `comment`, the rejecting comment being written, while
 /// the item awaits its dispatcher. `comment`'s own rejection stands in for the wait, so the
 /// clause still holds in the operations after the one that rejects and the one that ends the
-/// wait.
-fn own_handback_clause(item: &str, comment: &str, principal: &str, handbacks: &str) -> String {
+/// wait. Until then the lists must be whole ([`model::WaitLists::unchanged`]): a hand-back that
+/// landed since would keep this one from being rejected, and the comment must not land alone.
+fn own_handback_clause(
+    item: &str,
+    comment: &str,
+    principal: &str,
+    lists: &model::WaitLists,
+) -> String {
+    let handbacks = lists.handbacks_values("?ownHandback");
     format!(
         "{handbacks} ?ownHandback <{on}> <{item}> ; <{committer}> {principal} ; <{mark}> true . \
-         {{ <{item}> <{awaiting}> <{dispatcher}> }} UNION \
+         {{ <{item}> <{awaiting}> <{dispatcher}> . {unchanged} }} UNION \
          {{ <{comment}> <{rejects}> ?ownHandback }} \
          FILTER NOT EXISTS {{ {handbacks} ?ownRejected <{rejects}> ?ownHandback \
          FILTER(?ownRejected != <{comment}>) }}",
+        unchanged = lists.unchanged(),
         awaiting = v::AWAITING,
         dispatcher = v::iri::AWAITING_DISPATCHER,
         on = v::ON_ITEM,
@@ -8161,6 +8179,32 @@ fn own_handback_clause(item: &str, comment: &str, principal: &str, handbacks: &s
         mark = v::HAND_BACK,
         rejects = v::REJECTS,
     )
+}
+
+/// Whether a hand-back of `item` stands that `principal` (a SPARQL term) made, or, with `own`
+/// false, one that somebody else made.
+async fn handback_stands(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    lists: &model::WaitLists,
+    principal: &str,
+    own: bool,
+) -> Result<bool> {
+    let not = if own { "" } else { "NOT " };
+    client
+        .ask(&format!(
+            "ASK {{ {} }}",
+            client.in_graph(&format!(
+                "{} ?stands <{on}> <{item}> . \
+                 FILTER {not}EXISTS {{ ?stands <{committer}> {principal} }} \
+                 FILTER NOT EXISTS {{ ?rejected <{rejects}> ?stands }}",
+                lists.handbacks_values("?stands"),
+                on = v::ON_ITEM,
+                committer = v::COMMITTER,
+                rejects = v::REJECTS,
+            ))
+        ))
+        .await
 }
 
 /// The refusal of a hand-back from a caller that is not the dispatcher and does not hold
@@ -8212,6 +8256,8 @@ fn caller_display(inv: &Invocation<'_>) -> String {
         .map_or("no principal".to_string(), |p| format!("`{p}`"))
 }
 
+/// [`same_claimant`] as a clause of a guarded update, so a claim that changed principals
+/// between the read and the write is not touched. `caller` is the principal as a SPARQL term.
 fn same_claimant_clause(item: &str, caller: Option<&str>) -> String {
     match caller {
         Some(term) => format!(

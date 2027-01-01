@@ -357,6 +357,8 @@ fn only_the_maker_or_a_dispatcher_takes_a_hand_back_off() {
         let answer: Value = serde_json::from_str(&json).unwrap();
         let rejected = answer["comment"]["rejects"].as_array().expect("rejects");
         assert_eq!(rejected.len(), 1, "{json}");
+        // The item still awaits its dispatcher, so the answer never says it was cleared.
+        assert!(answer["handback"].is_null(), "{json}");
         assert_eq!(
             awaiting(&kernel, ledger),
             "dispatcher",
@@ -368,8 +370,23 @@ fn only_the_maker_or_a_dispatcher_takes_a_hand_back_off() {
             .collect();
         assert_eq!(standing.len(), 1);
         assert_ne!(rejected[0], standing[0]["id"], "{json}");
-        reject(&kernel, ledger, &worker(ledger, B)).expect("B takes its own off");
+        let answer = reject(&kernel, ledger, &worker(ledger, B)).expect("B takes its own off");
+        assert!(answer.trim_end().ends_with(" cleared-awaiting"), "{answer}");
         assert!(awaiting(&kernel, ledger).is_null());
+
+        // The same in plain words.
+        let kernel = with_item(self::kernel(), ledger);
+        claim(&kernel, ledger, A, "worker-1", "1h");
+        hand_back(&kernel, ledger, &worker(ledger, A)).unwrap();
+        release(&kernel, ledger, A);
+        claim(&kernel, ledger, B, "worker-2", "1h");
+        hand_back(&kernel, ledger, &worker(ledger, B)).unwrap();
+        let answer = reject(&kernel, ledger, &worker(ledger, A)).expect("A takes its own off");
+        assert!(
+            answer.trim_end().ends_with(" own-hand-back-taken-off"),
+            "{answer}"
+        );
+        assert_eq!(awaiting(&kernel, ledger), "dispatcher");
 
         // A dispatcher clears any, with rejects=true or with any comment.
         let kernel = with_item(self::kernel(), ledger);
@@ -394,6 +411,7 @@ fn only_the_maker_or_a_dispatcher_takes_a_hand_back_off() {
 
 /// Wraps the store so that, right before the hand-back's update reaches it, B takes the item
 /// over: the interleaving two concurrent requests produce, forced.
+/// For a `rejects=true`, B hands back in its place.
 struct Interleave {
     store: Arc<dyn Space>,
     kernel: Arc<OnceLock<Kernel>>,
@@ -435,14 +453,44 @@ impl Endpoint for BeforeTheHandback {
         let the_handback = inv.request.target.as_str() == "urn:iki:store:graph-update"
             && inv
                 .inline_str("content")
-                .map(|u| u.contains("handBack> true"))
+                .map(|u| u.contains("handBack> true") || u.contains("Not this one"))
                 .unwrap_or(false);
         let ledger = if the_handback {
             self.armed.lock().unwrap().take()
         } else {
             None
         };
-        if let Some(ledger) = ledger {
+        let rejecting = inv
+            .inline_str("content")
+            .map(|u| u.contains("Not this one"))
+            .unwrap_or(false);
+        if let (Some(ledger), true) = (&ledger, rejecting) {
+            let kernel = self.kernel.get().expect("the race kernel");
+            kernel
+                .issue(
+                    request(
+                        Verb::Sink,
+                        &at(ledger, "comment"),
+                        &[("item", "1"), ("content", "B's work"), ("handback", "true")],
+                    ),
+                    &worker(ledger, B),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("B hands back between the read and the write: {e}"));
+        } else if let Some(ledger) = ledger.as_deref().and_then(|l| l.strip_prefix("gone ")) {
+            // B claims and releases: nobody holds the item, and A is not its last holder.
+            let kernel = self.kernel.get().expect("the race kernel");
+            let claim = at(ledger, "claim");
+            for (verb, args) in [
+                (Verb::Sink, vec![("item", "1"), ("content", "worker-2")]),
+                (Verb::Delete, vec![("item", "1")]),
+            ] {
+                kernel
+                    .issue(request(verb, &claim, &args), &worker(ledger, B))
+                    .await
+                    .unwrap_or_else(|e| panic!("B between the read and the write: {e}"));
+            }
+        } else if let Some(ledger) = ledger {
             let kernel = self.kernel.get().expect("the race kernel");
             kernel
                 .issue(
@@ -521,6 +569,59 @@ fn a_takeover_racing_a_hand_back_wins() {
             .iter()
             .all(|c| c["text"] != "PR is up, CI green"));
         assert!(comments(kernel, ledger).len() >= before);
+    }
+}
+
+/// ★ A released holder hands back while B claims and releases between the read and the write:
+/// nobody holds the item, and B was the last to, so A's hand-back writes nothing.
+#[test]
+fn a_claim_come_and_gone_ends_the_last_holders_hand_back() {
+    for ledger in LEDGERS {
+        let (cell, armed) = racing(ledger);
+        let kernel = cell.get().unwrap();
+        claim(kernel, ledger, A, "worker-1", "1h");
+        release(kernel, ledger, A);
+        *armed.lock().unwrap() = Some(format!("gone {ledger}"));
+        let said = refused(
+            hand_back(kernel, ledger, &worker(ledger, A)),
+            ledger,
+            CLAIM_INSTEAD,
+        );
+        assert!(armed.lock().unwrap().is_none(), "B's claim ran");
+        assert!(said.contains("was not its last holder"), "{said}");
+        assert!(awaiting(kernel, ledger).is_null());
+        assert!(comments(kernel, ledger)
+            .iter()
+            .all(|c| c["text"] != "PR is up, CI green"));
+    }
+}
+
+/// ★ Another's hand-back that lands between the read and the write of a `rejects=true`: nothing
+/// is written, the comment included, and sent again it takes off only the caller's own.
+#[test]
+fn a_hand_back_racing_a_reject_writes_nothing_and_says_so() {
+    for ledger in LEDGERS {
+        let (cell, armed) = racing(ledger);
+        let kernel = cell.get().unwrap();
+        claim(kernel, ledger, A, "worker-1", "1h");
+        hand_back(kernel, ledger, &worker(ledger, A)).unwrap();
+        release(kernel, ledger, A);
+        claim(kernel, ledger, B, "worker-2", "1h");
+        *armed.lock().unwrap() = Some(ledger.to_string());
+        match reject(kernel, ledger, &worker(ledger, A)) {
+            Err(Error::Conflict(said)) => assert!(said.contains("handed back again"), "{said}"),
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert!(armed.lock().unwrap().is_none(), "B's hand-back ran");
+        assert!(comments(kernel, ledger)
+            .iter()
+            .all(|c| c["text"] != "Not this one"));
+        let answer = reject(kernel, ledger, &worker(ledger, A)).expect("sent again");
+        assert!(
+            answer.trim_end().ends_with(" own-hand-back-taken-off"),
+            "{answer}"
+        );
+        assert_eq!(awaiting(kernel, ledger), "dispatcher");
     }
 }
 

@@ -931,7 +931,8 @@ commented on #12 (urn:iki:ledger:default:comment:01m4…) cleared-awaiting
   speaking on a handed-back item is the answer to it. A worker's ordinary comment leaves it
   standing. Since ledger #5704 a worker's `rejects=true` takes off only a hand-back it made (the
   committer the ledger recorded on it) that still stands, and the item keeps awaiting its
-  dispatcher while another's stands; with none of its own standing it is refused with `Denied`
+  dispatcher while another's stands (the answer ends ` own-hand-back-taken-off`, never
+  ` cleared-awaiting`, and JSON leaves `handback` out); with none of its own standing it is refused with `Denied`
   and nothing is written (`… Comment without `rejects=true``). `handback=true` and
   `rejects=true` together are refused.
 - **Only on open work** (since 0.11.1, ledger #1418): `handback=true` on a closed item is
