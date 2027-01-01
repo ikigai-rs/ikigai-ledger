@@ -6,7 +6,8 @@
 //! filter, `limit=`, face and exclusion mode, the length and FNV-1a hash of the answer 0.27.8
 //! gave, which read every open item. The test asks the same questions under the narrow grants a
 //! worker holds and demands the same bytes. Regenerate with `ORACLE_WRITE=1` ONLY on a build
-//! that reads every open item.
+//! that reads every open item. The `parent` cases used to repeat the unfiltered answer.
+//! Ledger #5179 replaces only those rows with answers from the forced whole-ledger read.
 //!
 //! One behavior changed on purpose: a `blocks` cycle that reaches no admitted item no longer
 //! refuses a narrowed `next` (`a_cycle_no_admitted_item_reaches_does_not_refuse`).
@@ -356,18 +357,6 @@ fn every_face_answers_as_it_did_before_the_filter_was_pushed_down() {
     let _hooks = reading();
     let kernel = corpus(false);
     let got = answers(&kernel);
-    if std::env::var("ORACLE_WRITE").is_ok() {
-        let text: String = got.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
-        std::fs::write(
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/next_narrowed_oracle.txt"
-            ),
-            text,
-        )
-        .unwrap();
-        return;
-    }
     let want: Vec<&str> = FIXTURE.lines().collect();
     assert_eq!(
         want.len(),
@@ -389,6 +378,18 @@ fn the_whole_ledger_read_gives_the_same_answers() {
     ikigai_ledger::select::test_hooks::set_cutoff_for_tests(Some(0));
     let got = answers(&kernel);
     ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
+    if std::env::var("ORACLE_WRITE").is_ok() {
+        let text: String = got.iter().map(|(k, v)| format!("{k}\t{v}\n")).collect();
+        std::fs::write(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/next_narrowed_oracle.txt"
+            ),
+            text,
+        )
+        .unwrap();
+        return;
+    }
     let want: Vec<&str> = FIXTURE.lines().collect();
     assert_eq!(want.len(), got.len());
     for ((key, value), line) in got.iter().zip(want) {
@@ -566,4 +567,59 @@ fn a_read_cut_into_several_lists_answers_as_one_list_does() {
         .collect();
     ikigai_ledger::model::set_values_budget_for_tests(0);
     assert_eq!(whole, cut);
+}
+
+/// Compare the actual bytes, including generated IRIs and timestamps, on one frozen ledger.
+#[test]
+fn parent_matches_the_whole_read_on_every_face() {
+    use ikigai_ledger::select::test_hooks::{filtered_reads_for_tests, set_cutoff_for_tests};
+
+    let _hooks = setting();
+    let (kernel, _) = frozen_kernel();
+    append(&kernel, "Goal", &[]);
+    append(&kernel, "Later", &[("priority", "3")]);
+    append(&kernel, "First", &[("priority", "1")]);
+    append(&kernel, "Blocked", &[]);
+    append(&kernel, "Outside", &[("priority", "0")]);
+    for child in ["#2", "#3", "#4"] {
+        link(&kernel, child, "#1", "parent");
+    }
+    link(&kernel, "#5", "#4", "blocks");
+
+    let answers = |parent: &str| {
+        let mut replies = Vec::new();
+        for face in ["text/plain", "application/json", "text/turtle"] {
+            for excluded in ["all", "count", "none"] {
+                replies.push(
+                    ask(
+                        &kernel,
+                        &[("parent", parent), ("as", face), ("excluded", excluded)],
+                    )
+                    .unwrap(),
+                );
+            }
+        }
+        replies
+    };
+    let (narrow, wide) = filtered_reads_for_tests();
+    let actual = answers("1");
+    assert_eq!(filtered_reads_for_tests(), (narrow + 9, wide));
+    // A different spelling of the same reference avoids the cached answers.
+    set_cutoff_for_tests(Some(0));
+    let expected = answers("#1");
+    set_cutoff_for_tests(None);
+    assert_eq!(filtered_reads_for_tests(), (narrow + 9, wide + 9));
+    assert_eq!(actual, expected);
+    let limited = ask(&kernel, &[("parent", "1"), ("limit", "1")]).unwrap();
+    assert!(
+        limited.contains("First") && !limited.contains("Later"),
+        "{limited}"
+    );
+    assert!(limited.contains("ready: 2   excluded: 1"), "{limited}");
+    assert!(actual[0].find("First").unwrap() < actual[0].find("Later").unwrap());
+    assert!(
+        actual[0].contains("ready: 2   excluded: 1"),
+        "{}",
+        actual[0]
+    );
 }

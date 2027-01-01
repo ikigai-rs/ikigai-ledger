@@ -1243,6 +1243,8 @@ $ source urn:iki:ledger:item:12
   and is subject to `status` like every filter, so `status=all` lists every arc and the default
   lists the open ones. **An unknown parent is not found**, never an empty answer: "no children"
   and "no such item" are different facts. An item of another ledger is refused by name.
+- **`next parent=12`** ranks the open children of #12. It takes the same parent references
+  as `items` on both `urn:iki:ledger:next` and `urn:iki:ledger:{name}:next`.
 - **Every face of an item names its children**, every status: `child:` lines in the plain face
   (only when there are some), `children` in JSON, and in Turtle the `<child> ledger:parent
   <item>` triples themselves, since the vocabulary has no inverse property and one fact should
@@ -1977,6 +1979,20 @@ Two things that were designed in rather than discovered later:
   reasons, and every *exclusion* with its reason. "Do this next" that cannot be interrogated
   gets overridden and then ignored.
 
+### Choosing among a parent's children
+
+`source urn:iki:ledger:next parent=12` asks which open children of #12 are ready.
+Only items linked directly to #12 with `link type=parent` qualify. A blocker outside
+that set still blocks a child. The policy ranks the children as usual.
+
+- `ready` counts all matching children ready to work on, before `limit` cuts the ranking.
+- `excluded` lists or counts only matching open children held back from the ranking.
+  A closed child or an unrelated item contributes to neither count.
+- `drain=triage` further restricts both counts and the ranking to children whose current
+  state drains to triage. Other filters narrow the same set.
+
+### Showing exclusions
+
 The optional `excluded=all|count|none` controls exclusions on both `next` resources.
 `all` is the default and retains the existing answer. `count` groups exclusions by
 `claimed`, `lease-expired`, `awaiting-dispatcher`, `awaiting-person`, `deferred`, `blocked`,
@@ -2013,11 +2029,10 @@ $ source urn:iki:ledger:next drain=triag
 invalid argument `drain`: `triag` is not a drain of the lifecycle `kata-flight` this ledger uses; one of triage, review-gate, ship (see `urn:iki:ledger:lifecycle:kata-flight`)
 ```
 
-- ★ **They apply the way `labels=` does: after blocked items, cycles and leverage are computed over
-  the whole ledger.** A filter chooses which items you are asking about and never changes what ranks
-  them. A blocker in another state still blocks, a candidate is credited for what it unblocks in
-  another state, and a cycle anywhere still refuses. The answer is the unfiltered ranking with the
-  other items taken out (`tests/next_state_filter.rs`).
+- ★ **They apply after readiness and leverage are computed.** A blocker in another state
+  still blocks, and a candidate gets credit for what it unblocks in another state. With
+  only `drain` or `state` set, a cycle anywhere still refuses. The answer is the unfiltered
+  ranking with the other items taken out (`tests/next_state_filter.rs`).
 - **`filed` counts.** An item that holds no `ledger:state` is in `filed`, so `drain=triage` and
   `state=filed` admit it. A state in flight has no drain, so only `state=` asks about one.
 - **A drain may be shared.** It admits every state that names it. Given both, an item must satisfy

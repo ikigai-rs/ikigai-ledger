@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- `next parent=12` ranks the open children of #12 on every face and in named ledgers
+  (ledger #5179). It shares the parent filter with `items`. Ready and excluded counts
+  cover only children matching all filters, including `drain`. The 0.27.9 entry listed
+  `parent` before `next` accepted it.
+
 ### Changed
 
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of

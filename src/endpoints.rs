@@ -2903,17 +2903,7 @@ fn filter_inputs(desc: Description) -> Description {
             .class(v::ext::XSD_ANY_URI)
             .optional(),
     )
-    .input(
-        ArgSpec::new("parent")
-            .summary(
-                "An item (`12`, `#12` or its IRI): only its children, the items \
-                 linked to it with `link type=parent`. Subject to `status` like every \
-                 filter here, so open children by default and `status=all` for every \
-                 child. An unknown item is not found, never an empty answer.",
-            )
-            .class(v::ext::XSD_STRING)
-            .optional(),
-    )
+    .input(parent_arg())
     .input(
         ArgSpec::new("key")
             .summary(
@@ -2991,6 +2981,27 @@ fn filter_inputs(desc: Description) -> Description {
     .input(text_arg()))
 }
 
+/// `parent=`, on `items`, `count` and `next`.
+fn parent_arg() -> ArgSpec {
+    ArgSpec::new("parent")
+        .summary(
+            "An item (`12`, `#12` or its IRI). Only its direct children match, the items \
+             linked to it with `link type=parent`. An unknown item is not found.",
+        )
+        .class(v::ext::XSD_STRING)
+        .optional()
+}
+
+async fn parent_filter(
+    inv: &Invocation<'_>,
+    client: &StoreClient<'_, '_>,
+) -> Result<Option<String>> {
+    match inv.optional_str("parent")?.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(reference) => item_iri(client, reference, "parent").await.map(Some),
+    }
+}
+
 /// `text=`, on `items`, `count` and `next`.
 fn text_arg() -> ArgSpec {
     ArgSpec::new("text")
@@ -3010,11 +3021,7 @@ async fn listing_filter(
     client: &StoreClient<'_, '_>,
     kinds: &condition::Checking,
 ) -> Result<Filter> {
-    // Resolved, so `parent=12`, `parent=#12` and the IRI mean one item, as `item=` does.
-    let parent = match inv.optional_str("parent")?.map(str::trim) {
-        None | Some("") => None,
-        Some(reference) => Some(item_iri(client, reference, "parent").await?),
-    };
+    let parent = parent_filter(inv, client).await?;
     let mut filter = parsed_listing_filter(inv)?;
     filter.parent = parent;
     revisit_filter(inv, &mut filter)?;
@@ -10794,6 +10801,7 @@ impl Endpoint for NextEndpoint {
             about: inv.optional_str("about")?.map(str::to_string),
             text: inv.optional_str("text")?.map(str::to_string),
             search: parsed_search(inv)?,
+            parent: parent_filter(inv, &client).await?,
             ..Filter::default()
         };
         let limit = parse_limit(inv, 3)?;
@@ -10954,6 +10962,7 @@ impl Endpoint for NextEndpoint {
                     .class(v::ext::XSD_ANY_URI)
                     .optional(),
             )
+            .input(parent_arg())
             .input(text_arg());
         let described = search_inputs(described)
             .input(
