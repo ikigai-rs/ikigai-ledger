@@ -1712,6 +1712,7 @@ fn handback_update(
     handback: Handback,
     guard: &str,
     lists: Option<&model::WaitLists>,
+    only: Option<&str>,
     now: u64,
 ) -> String {
     // Keep the latest decision even after clearing: legacy evidence before an answer
@@ -1763,26 +1764,48 @@ fn handback_update(
                 v::iri::AWAITING_DISPATCHER
             )),
         ),
-        Handback::Clear => batch(&[
-            format!(
-                "INSERT {{ {} }} WHERE {{ {} {not_a_question} {guard} }}",
-                client.in_graph(&format!("<{comment}> <{}> ?handback", v::REJECTS)),
-                client.in_graph(&format!(
-                    "<{item}> <{awaiting}> ?awaiting . ?handback <{on}> <{item}> . \
-                     {{ ?handback <{mark}> ?mark }} UNION {{ ?handback <{by}> ?mark }} \
-                     FILTER NOT EXISTS {{ ?rejected <{rejects}> ?handback }}",
-                    awaiting = v::AWAITING,
-                    on = v::ON_ITEM,
-                    mark = v::HAND_BACK,
-                    by = v::HANDED_BACK_BY,
-                    rejects = v::REJECTS,
-                )),
-            ),
-            format!(
-                "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {not_a_question} {guard} }}",
-                client.in_graph(&stamp),
-            ),
-        ]),
+        Handback::Clear => {
+            // ★ A worker's `rejects=true` takes off only the hand-backs it made (ledger #5704),
+            // found by the committer the ledger recorded on each, and the wait ends only when
+            // none remains standing: another's evidence keeps the item with its dispatcher.
+            let (mine, remaining) = match only {
+                Some(term) => (
+                    format!("?handback <{}> {term} .", v::COMMITTER),
+                    client.in_graph(&format!(
+                        "FILTER NOT EXISTS {{ ?standing <{on}> <{item}> . \
+                         {{ ?standing <{mark}> ?standingMark }} UNION \
+                         {{ ?standing <{by}> ?standingMark }} \
+                         FILTER NOT EXISTS {{ ?standingRejected <{rejects}> ?standing }} }}",
+                        on = v::ON_ITEM,
+                        mark = v::HAND_BACK,
+                        by = v::HANDED_BACK_BY,
+                        rejects = v::REJECTS,
+                    )),
+                ),
+                None => (String::new(), String::new()),
+            };
+            batch(&[
+                format!(
+                    "INSERT {{ {} }} WHERE {{ {} {not_a_question} {guard} }}",
+                    client.in_graph(&format!("<{comment}> <{}> ?handback", v::REJECTS)),
+                    client.in_graph(&format!(
+                        "<{item}> <{awaiting}> ?awaiting . ?handback <{on}> <{item}> . {mine} \
+                         {{ ?handback <{mark}> ?mark }} UNION {{ ?handback <{by}> ?mark }} \
+                         FILTER NOT EXISTS {{ ?rejected <{rejects}> ?handback }}",
+                        awaiting = v::AWAITING,
+                        on = v::ON_ITEM,
+                        mark = v::HAND_BACK,
+                        by = v::HANDED_BACK_BY,
+                        rejects = v::REJECTS,
+                    )),
+                ),
+                format!(
+                    "DELETE {{ {was} }} INSERT {{ {} }} WHERE {{ {optional} {not_a_question} \
+                     {remaining} {guard} }}",
+                    client.in_graph(&stamp),
+                ),
+            ])
+        }
     }
 }
 
@@ -1863,6 +1886,13 @@ pub(crate) struct CommentExtra<'a> {
     replay: Option<&'a str>,
     /// The question a dispatch note answers (`note answers=`, ledger #5262).
     answers: Option<&'a str>,
+    /// What a caller that is not the dispatcher must still have when its hand-back or its
+    /// `rejects=true` lands (ledger #5704): a clause over the ledger's graph, carried by every
+    /// operation of the update, so a takeover that lands after the endpoint's read wins.
+    own: Option<String>,
+    /// The committer whose hand-backs alone a `rejects=true` takes off (ledger #5704), as a
+    /// SPARQL term; `None` for the dispatcher, who clears every one.
+    rejects_by: Option<String>,
 }
 
 /// [`write_comment`] with an optional key (ledger #1178): with one, the comment is written
@@ -1953,14 +1983,14 @@ async fn write_keyed_comment(
     }
     // ★ The hand-back is in the SAME update as the comment (ledger #1199), so the evidence
     // and the state it puts the item in land together or not at all.
-    if key.is_none() && handback != Handback::Set && fence.is_empty() {
+    if key.is_none() && handback != Handback::Set && fence.is_empty() && extra.own.is_none() {
         guarded_update(
             client,
             &[item],
             &batch(&[
                 insert_on_live(client, &[item], &triples),
                 touch_dated(client, item, now, who.created, ""),
-                handback_update(client, item, &comment, handback, "", lists, now),
+                handback_update(client, item, &comment, handback, "", lists, None, now),
                 revise(client, item, &comment),
             ]),
         )
@@ -2059,8 +2089,12 @@ async fn write_keyed_comment(
     if extra.checkpoint.is_some() {
         acks_guard.push_str(&client.in_graph(&extra.acker.clause(item)?));
     }
+    let own = match &extra.own {
+        Some(clause) => client.in_graph(clause),
+        None => String::new(),
+    };
     let free = format!(
-        "{} {open} {free}{fence}{acks_guard}",
+        "{} {open} {free}{fence}{acks_guard}{own}",
         client.in_graph(&live(item))
     );
     // ★ A hand-back names the holder label of the claim it finds (ledger #2819), read in the
@@ -2109,7 +2143,16 @@ async fn write_keyed_comment(
                     stamp.filter
                 )),
             ),
-            handback_update(client, item, &comment, handback, &free, lists, now),
+            handback_update(
+                client,
+                item,
+                &comment,
+                handback,
+                &free,
+                lists,
+                extra.rejects_by.as_deref(),
+                now,
+            ),
             format!(
                 "INSERT {{ {} }} WHERE {{ {free} {holder} {note_where} }}",
                 client.in_graph(&triples)
@@ -5971,6 +6014,21 @@ impl CommentEndpoint {
         }
         // A fenced comment or hand-back (ledger #3205) lands only under the claim it names.
         check_fence(&item, epoch)?;
+        // ★ Only the claim's holder or a dispatcher hands back or takes a hand-back off
+        // (ledger #5704). The cheap half here, after a keyed replay has been answered as it
+        // was; the clause in the write is what holds against a takeover in between.
+        let dispatcher = is_dispatcher(inv, client.ledger());
+        let principal = inv
+            .capability
+            .principal()
+            .map(|p| sparql::iri(p, "principal"))
+            .transpose()?;
+        if !dispatcher && handback && item.claimed_by.is_some() && !claim_is_callers(inv, &item) {
+            return Err(handback_refusal(inv, &item, client.ledger()));
+        }
+        if !dispatcher && rejects && principal.is_none() {
+            return Err(rejects_refusal(inv, &item, client.ledger()));
+        }
         // ★ A question (ledger #5261) is the holder's, on a working claim, within the limit.
         if let (true, Some(epoch)) = (asks, epoch) {
             check_ask(inv, client, &item, epoch, self.questions).await?;
@@ -6034,6 +6092,22 @@ impl CommentEndpoint {
         // hand-backs a clearing comment rejected are known after it, and only the store can say
         // them; the record is settled with them once they are read.
         let comment = client.ledger().comment(&mint_id(client.ledger(), now)?);
+        let (own, rejects_by) = if dispatcher {
+            (None, None)
+        } else if handback {
+            (
+                Some(handback_claim_clause(&item.iri, principal.as_deref())),
+                None,
+            )
+        } else if let (true, Some(term)) = (rejects, &principal) {
+            (
+                Some(own_handback_clause(&item.iri, &comment, term)),
+                Some(term.clone()),
+            )
+        } else {
+            (None, None)
+        };
+        let guarded = own.is_some();
         // What a clearing comment ends: a hand-back, never a question really waiting on a
         // person. A wait on a person with no such question (an older host's leftover) clears.
         let question_waits = change == Handback::Clear
@@ -6129,6 +6203,8 @@ impl CommentEndpoint {
                 iri: Some(&comment),
                 replay: record.as_deref(),
                 answers: None,
+                own,
+                rejects_by,
             },
         )
         .await?;
@@ -6136,7 +6212,7 @@ impl CommentEndpoint {
         // write, and neither the comment nor `awaiting` landed. A keyed one whose key a racer
         // took is answered below as that racer's comment, as any taken key is.
         // A fenced one the guard refused found its claim changed, and wrote nothing either.
-        if (change == Handback::Set || epoch.is_some())
+        if (change == Handback::Set || epoch.is_some() || guarded)
             && !comment_written(client, &comment).await?
         {
             let keyed = match &key {
@@ -6159,6 +6235,18 @@ impl CommentEndpoint {
                             now.short()
                         )));
                     }
+                }
+                // ★ The claim moved, or the hand-back was taken off, between the read and the
+                // write (ledger #5704): the one who holds it now wins.
+                if guarded && (now.open || change != Handback::Set) {
+                    if let Some(epoch) = epoch {
+                        check_fence(&now, Some(epoch))?;
+                    }
+                    return Err(if handback {
+                        handback_refusal(inv, &now, client.ledger())
+                    } else {
+                        rejects_refusal(inv, &now, client.ledger())
+                    });
                 }
                 if let Some(epoch) = epoch {
                     if now.open || change != Handback::Set {
@@ -6366,8 +6454,12 @@ impl CommentEndpoint {
                                  comment as the evidence: in the same store update, the item \
                                  is marked `ledger:awaiting <urn:iki:ledger:awaiting:dispatcher>` \
                                  and `next` stops offering it (`why: awaiting-dispatcher`). \
-                                 Needs only the comment grant, and an open item: refused \
-                                 (Conflict) on a closed one. Cleared by close, reopen, a \
+                                 Needs an open item: refused (Conflict) on a closed one. \
+                                 Under the comment grant, only from the claim's holder, or \
+                                 its last holder while nobody else has claimed it since \
+                                 (ledger #5704); a dispatcher (`close` or `write`) on any \
+                                 item. Anyone else is refused (Denied) and nothing is \
+                                 written. Cleared by close, reopen, a \
                                  comment with `rejects=true`, or any comment from a caller \
                                  holding the close grant. The answer ends ` awaiting-dispatcher` \
                                  (`\"handback\": \"set\"` in JSON).",
@@ -6405,7 +6497,11 @@ impl CommentEndpoint {
                                 "`true` when this comment says a hand-back's evidence did not \
                                  hold: the item stops awaiting its dispatcher and `next` offers \
                                  it again. A comment from a caller holding the close grant \
-                                 does this without being asked. The answer ends \
+                                 does this without being asked, for every hand-back. Anyone \
+                                 else takes off only its own hand-back that still stands, and \
+                                 the item keeps awaiting while another's stands; with none of \
+                                 its own it is refused (Denied) and nothing is written \
+                                 (ledger #5704). The answer ends \
                                  ` cleared-awaiting` when it cleared one (`\"handback\": \
                                  \"cleared\"` in JSON), and the comment names each hand-back \
                                  it rejected (`ledger:rejects`, `\"rejects\"` on the comment \
@@ -7951,6 +8047,123 @@ fn same_claimant(recorded: Option<&str>, caller: Option<&str>) -> bool {
 
 /// [`same_claimant`] as a clause of a guarded update, so a claim that changed principals
 /// between the read and the write is not touched. `caller` is the principal as a SPARQL term.
+/// Whether the claim on `item`, as read, is the caller's own: what `release` asks before it
+/// releases for anyone but a dispatcher (ledger #1199), and a hand-back before it hands back
+/// (ledger #5704). A claim taken as a principal is its principal's; a claim with no principal
+/// is anyone's to release, as it always was. [`same_claimant_clause`] is the same rule as a
+/// clause of the write.
+fn claim_is_callers(inv: &Invocation<'_>, item: &Item) -> bool {
+    item.claim_principal
+        .as_deref()
+        .is_none_or(|recorded| inv.capability.acts_as(recorded))
+}
+
+/// The clause, over the ledger's graph, that holds while a caller that is not the dispatcher
+/// may hand `item` back (ledger #5704): `principal` is the caller's, as a SPARQL term, or
+/// `None` when the capability carries none.
+///
+/// ★ **Either the claim is the caller's own**, by [`same_claimant_clause`], the clause a
+/// release carries; **or nobody holds it and the caller was the last to**: the newest claim
+/// event on the item (by its revision, which every claim takes in its own update) is the
+/// caller's, or one with no principal, which [`claim_is_callers`] leaves to anyone. So a
+/// holder whose lease ran out (the claim stays in place until someone takes it over) and one
+/// that released just before reporting may still hand back, until someone else claims: a
+/// claim, a takeover included, writes a newer event. Read from what the ledger recorded,
+/// never from a name the comment gives.
+fn handback_claim_clause(item: &str, principal: Option<&str>) -> String {
+    let last = match principal {
+        Some(term) => format!("FILTER(!BOUND(?lastAs) || ?lastAs = {term})"),
+        None => "FILTER(!BOUND(?lastAs))".to_string(),
+    };
+    format!(
+        "{{ <{item}> <{by}> ?heldNow . {held} }} UNION {{ \
+         FILTER NOT EXISTS {{ <{item}> <{by}> ?anyHolder }} \
+         ?lastClaim <{type_}> <{class}> ; <{on}> <{item}> ; <{rev}> ?lastRev . \
+         OPTIONAL {{ ?lastClaim <{p}> ?lastAs }} {last} \
+         FILTER NOT EXISTS {{ ?laterClaim <{type_}> <{class}> ; <{on}> <{item}> ; \
+         <{rev}> ?laterRev . FILTER(?laterRev > ?lastRev) }} }}",
+        held = same_claimant_clause(item, principal),
+        by = v::CLAIMED_BY,
+        type_ = v::ext::TYPE,
+        class = v::CLAIM_EVENT_CLASS,
+        on = v::ON_ITEM,
+        rev = v::ITEM_REVISION,
+        p = v::CLAIM_PRINCIPAL,
+    )
+}
+
+/// The clause, over the ledger's graph, that holds while `principal` (a SPARQL term) made a
+/// hand-back of `item` that still stands (ledger #5704): the item awaits its dispatcher and
+/// nothing but `comment`, the rejecting comment being written, has rejected it. `comment`'s
+/// own rejection stands in for the wait, so the clause still holds in the operations after the
+/// one that rejects and the one that ends the wait.
+fn own_handback_clause(item: &str, comment: &str, principal: &str) -> String {
+    format!(
+        "?ownHandback <{on}> <{item}> ; <{committer}> {principal} . \
+         {{ ?ownHandback <{mark}> ?ownMark }} UNION {{ ?ownHandback <{by}> ?ownMark }} \
+         {{ <{item}> <{awaiting}> <{dispatcher}> }} UNION \
+         {{ <{comment}> <{rejects}> ?ownHandback }} \
+         FILTER NOT EXISTS {{ ?ownRejected <{rejects}> ?ownHandback \
+         FILTER(?ownRejected != <{comment}>) }}",
+        awaiting = v::AWAITING,
+        dispatcher = v::iri::AWAITING_DISPATCHER,
+        on = v::ON_ITEM,
+        committer = v::COMMITTER,
+        mark = v::HAND_BACK,
+        by = v::HANDED_BACK_BY,
+        rejects = v::REJECTS,
+    )
+}
+
+/// The refusal of a hand-back from a caller that is not the dispatcher and does not hold
+/// `item`'s claim, nor was the last to (ledger #5704). The kind a release of another's claim
+/// gets, and nothing was written.
+fn handback_refusal(inv: &Invocation<'_>, item: &Item, ledger: &Ledger) -> Error {
+    let held = match &item.claimed_by {
+        Some(_) => format!("{} is held by {}", item.short(), holder_display(item)),
+        None => format!(
+            "{} is not claimed, and this capability was not the last to hold it",
+            item.short()
+        ),
+    };
+    Error::Denied(
+        format!(
+            "{held}, and this capability acts as {}: an item is handed back by the holder of \
+             its claim (or the last holder, while nobody else has claimed it since), or by a \
+             dispatcher holding `{}` or `{}`. Nothing was written, the comment included. Claim \
+             the item first, or comment without `handback=true`",
+            caller_display(inv),
+            ledger.cap_close(),
+            ledger.cap_write()
+        )
+        .into(),
+    )
+}
+
+/// The refusal of `rejects=true` from a caller that is not the dispatcher and made no
+/// hand-back of `item` that still stands (ledger #5704). Nothing was written.
+fn rejects_refusal(inv: &Invocation<'_>, item: &Item, ledger: &Ledger) -> Error {
+    Error::Denied(
+        format!(
+            "{} has no hand-back from this capability (which acts as {}) still standing: a \
+             hand-back is taken off by the one who made it, or by a dispatcher holding `{}` or \
+             `{}`. Nothing was written, the comment included. Comment without `rejects=true`",
+            item.short(),
+            caller_display(inv),
+            ledger.cap_close(),
+            ledger.cap_write()
+        )
+        .into(),
+    )
+}
+
+/// The caller's principal in words, for a refusal: `` `urn:…` `` or `no principal`.
+fn caller_display(inv: &Invocation<'_>) -> String {
+    inv.capability
+        .principal()
+        .map_or("no principal".to_string(), |p| format!("`{p}`"))
+}
+
 fn same_claimant_clause(item: &str, caller: Option<&str>) -> String {
     match caller {
         Some(term) => format!(
@@ -8913,8 +9126,8 @@ impl ClaimEndpoint {
                 // ★ HOLDER = PRINCIPAL (ledger #1199). A claim taken as a principal is released
                 // by a capability acting as it, or by the dispatcher's override — never by
                 // another worker spelling the holder's name, with `from=` or without it.
-                if let Some(recorded) = item.claim_principal.as_deref() {
-                    if !dispatcher && !inv.capability.acts_as(recorded) {
+                if item.claim_principal.is_some() {
+                    if !dispatcher && !claim_is_callers(inv, &item) {
                         return Err(Error::Denied(
                             format!(
                                 "{} is held by {}, and this capability acts as {}: a claim taken \
