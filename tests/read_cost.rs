@@ -214,7 +214,8 @@ type Cases = [Cost; 3];
 // Both ledgers and next issue more requests as the number of items grows.
 // The other reads keep their request counts, even when they return more rows.
 // Inventory includes beta, so its write invalidates the listing. Item and
-// history also run again, but their store requests hit the cache.
+// history hang on alpha's graph thread (ledger #5458), so a beta write leaves
+// them cached.
 #[rustfmt::skip]
 const COSTS: &[(&str, Face, Cases, Cases)] = &[
     //                             8 items per ledger              32 items per ledger
@@ -227,10 +228,10 @@ const COSTS: &[(&str, Face, Cases, Cases)] = &[
     ("alpha:items",          Json,  [(10,11), (0,0), (0,0)],       [(10,44),   (0,0), (0,0)]),
     ("alpha:count",          Plain, [(1,1),   (0,0), (0,0)],       [(1,1),     (0,0), (0,0)]),
     ("alpha:count",          Json,  [(1,1),   (0,0), (0,0)],       [(1,1),     (0,0), (0,0)]),
-    ("alpha:item:1",         Plain, [(17,10), (0,0), (17,0)],      [(17,10),   (0,0), (17,0)]),
-    ("alpha:item:1",         Json,  [(19,12), (0,0), (19,0)],      [(19,12),   (0,0), (19,0)]),
-    ("alpha:item:1:history", Plain, [(5,23),  (0,0), (5,0)],       [(5,23),    (0,0), (5,0)]),
-    ("alpha:item:1:history", Json,  [(5,23),  (0,0), (5,0)],       [(5,23),    (0,0), (5,0)]),
+    ("alpha:item:1",         Plain, [(17,10), (0,0), (0,0)],       [(17,10),   (0,0), (0,0)]),
+    ("alpha:item:1",         Json,  [(19,12), (0,0), (0,0)],       [(19,12),   (0,0), (0,0)]),
+    ("alpha:item:1:history", Plain, [(5,23),  (0,0), (0,0)],       [(5,23),    (0,0), (0,0)]),
+    ("alpha:item:1:history", Json,  [(5,23),  (0,0), (0,0)],       [(5,23),    (0,0), (0,0)]),
     ("alpha:doctor",         Plain, [(15,4),  (0,0), (0,0)],       [(15,13),   (0,0), (0,0)]),
     ("alpha:doctor",         Json,  [(15,4),  (0,0), (0,0)],       [(15,13),   (0,0), (0,0)]),
 ];

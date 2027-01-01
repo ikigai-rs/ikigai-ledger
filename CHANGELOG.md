@@ -11,7 +11,10 @@
   load still cuts them. Each read's store queries go to its ledger's graph only (cross-ledger
   links and conditions are read from the mirrors in this graph), and the kernel still unions
   every store sub-request's threads into the answer. What either read answers does not change.
-  Test: `tests/item_read_cache.rs`. The design's cached resume answer is not part of the test:
+  `tests/read_cost.rs`: after a write to another ledger, the item read makes 0 store requests
+  (was 17 plain, 19 JSON) and the history read 0 (was 5); the cold and repeat reads do not
+  change. The read's time before and after was not measured: the worker ran out of time (see
+  the pull request). Test: `tests/item_read_cache.rs`. The design's cached resume answer is not part of the test:
   resume (build item 2) is not on main yet. Nothing persisted changes, and no vocabulary term
   is added.
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of
