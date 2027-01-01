@@ -2491,6 +2491,8 @@ impl AcknowledgmentEndpoint {
                 iri: Some(&comment),
                 replay: Some(&triples),
                 answers: None,
+                own: None,
+                rejects_by: None,
             },
         )
         .await?;

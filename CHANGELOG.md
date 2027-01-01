@@ -4,6 +4,25 @@
 
 ### Changed
 
+- **Only the claim's holder or a dispatcher hands an item back or takes a hand-back off**
+  (ledger #5704). A caller with only the comment grant is now refused `comment handback=true`
+  unless it holds the item's claim (by the rule `release` has: a claim taken as a principal is
+  that principal's, one with no principal is anyone's), or was its last holder while nobody else
+  has claimed it since (a lapsed lease, a release just before reporting; read from the item's
+  newest claim event, never from the comment). It is refused `comment rejects=true` unless it
+  made a hand-back of that item that still stands, and then takes off only its own: the item
+  keeps awaiting its dispatcher while another's stands. A dispatcher (`close:{ledger}` or
+  `write:{ledger}`) does both on any item, as before, and an ordinary comment needs no claim.
+  The refusal is `Denied`, the kind a release of another's claim gets, names the item and who
+  may, and writes nothing, the comment included. **What a refused caller should do**: claim the
+  item before handing it back, or comment without `handback=true`; run a reject under the
+  dispatcher grant, or comment without `rejects=true`. The check is a clause of the comment's own
+  store update, so a takeover between the read and the write wins, and a keyed replay of an
+  accepted hand-back still answers `existing` whoever holds the claim now. **Upgrade**: no stored
+  data changes; hand-backs already in a store stand and are cleared by the same rules. gonk's
+  layer mirror hands back under its own principal, which claims for its takers: see the pull
+  request for the one path it must change. Tests: `tests/handback_holder.rs`, on the default and
+  a named ledger.
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of
   the open items only (ledger #5113, `fill_open_labels`): one SELECT joined to `status open`,
   instead of every `label` in the graph kept for the open items in Rust. What `next` answers does

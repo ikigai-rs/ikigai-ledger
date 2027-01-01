@@ -97,6 +97,15 @@ fn summaries_in(kernel: &Kernel, graph: &str, ns: &str) -> usize {
 fn handed_back(kernel: &Kernel, title: &str) {
     sink(kernel, &at("append"), &[("content", title)]);
     let id = format!("{}", count_items(kernel));
+    // Only the claim's holder hands back (ledger #5704).
+    try_as(
+        kernel,
+        &worker(),
+        Verb::Sink,
+        &at("claim"),
+        &[("item", &id), ("content", "worker-1")],
+    )
+    .expect("a worker claims");
     try_as(
         kernel,
         &worker(),

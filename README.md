@@ -902,6 +902,21 @@ commented on #12 (urn:iki:ledger:default:comment:01m4…) cleared-awaiting
   `ledger:awaiting <urn:iki:ledger:awaiting:dispatcher>` land together or not at all. A keyed
   hand-back replayed writes neither, so a replay cannot re-set a state the dispatcher has since
   cleared.
+- **Only the claim's holder or a dispatcher** (ledger #5704). The comment grant alone no longer
+  hands an item back. A dispatcher (`close:{ledger}` or `write:{ledger}`) may, as before. Anyone
+  else needs the item's claim, by the rule a release has: a claim taken as a principal is that
+  principal's, and a claim with no principal is anyone's. A holder whose lease ran out (the claim
+  stays until someone takes it over), or that released just before reporting, still hands back
+  while nobody else has claimed the item since: the newest claim event the ledger recorded on
+  the item is its own. Someone else's claim, a takeover included, ends that. Anyone else is
+  refused with `Denied`, the kind a release of another's claim gets, naming the item, who may,
+  and what to do instead (`acme#12 is held by worker-1 (this capability acts as `<principal>`):
+  an item is handed back by the holder of its claim (or the last holder, while nobody else has
+  claimed it since), or by a dispatcher holding `urn:cap:ledger:close:acme` or
+  `urn:cap:ledger:write:acme`. Nothing was written, the comment included. Claim the item first,
+  or comment without `handback=true``). The check is a clause of the update, so a takeover that
+  lands between the read and the write wins, and a keyed replay of a hand-back that was accepted
+  answers `existing` as before, whoever holds the claim now. An ordinary comment needs no claim.
 - **`next` does not offer it**: `why: "awaiting-dispatcher"` in JSON, `handed back, awaiting the
   dispatcher` in text. Before this, the worker released the item and `next` offered it to the
   next worker as if nothing had happened (`tests/awaiting.rs` is the reproduction).
@@ -914,7 +929,11 @@ commented on #12 (urn:iki:ledger:default:comment:01m4…) cleared-awaiting
   (the evidence did not hold; the item is ready again), and **any comment from a caller holding
   the close grant** (`close:{ledger}` or `write:{ledger}`, which root holds): the dispatcher
   speaking on a handed-back item is the answer to it. A worker's ordinary comment leaves it
-  standing; a worker clears it only by saying `rejects=true`. `handback=true` and
+  standing. Since ledger #5704 a worker's `rejects=true` takes off only a hand-back it made (the
+  committer the ledger recorded on it) that still stands, and the item keeps awaiting its
+  dispatcher while another's stands (the answer ends ` own-hand-back-taken-off`, never
+  ` cleared-awaiting`, and JSON leaves `handback` out); with none of its own standing it is refused with `Denied`
+  and nothing is written (`… Comment without `rejects=true``). `handback=true` and
   `rejects=true` together are refused.
 - **Only on open work** (since 0.11.1, ledger #1418): `handback=true` on a closed item is
   refused with a `Conflict` naming the item and its state, and writes nothing. Until 0.11.1 it
@@ -927,8 +946,8 @@ commented on #12 (urn:iki:ledger:default:comment:01m4…) cleared-awaiting
   that clears it, so a hand-back posted on top of a worker's cannot shield the worker's. It
   shows as `"rejects": ["<comment iri>", …]` on that comment's JSON (missing on any other), a
   `rejects: <comment iri>` line under its header in text, and the triple in Turtle. Who rejected
-  is that comment's own attribution: under the comment grant anyone may say `rejects=true`, so a
-  reader deciding what to trust reads it. A hand-back is found by `ledger:handBack`, written
+  is that comment's own attribution: a dispatcher, or (since ledger #5704) the worker that made
+  the hand-back, taking off only its own. A hand-back is found by `ledger:handBack`, written
   with it since this change, or by `ledger:handedBackBy`, so one written earlier with a holder is
   found too; an earlier one nobody held cannot be named, and one rejected before this change says
   nothing until a later reject on the item names it. A close or a reopen writes no `rejects`: neither says the evidence did not hold.
@@ -3152,7 +3171,7 @@ worker can be handed the work without the verdict on it:
 | grant | reaches | and nothing else |
 | --- | --- | --- |
 | `urn:cap:ledger:claim:{ledger}` | `claim` Sink (take, renew, take over) and Delete (release) | |
-| `urn:cap:ledger:comment:{ledger}` | `comment` and `decision`, keyed or not | |
+| `urn:cap:ledger:comment:{ledger}` | `comment` and `decision`, keyed or not | `handback=true` only from the claim's holder (or its last holder while nobody else has claimed since), and `rejects=true` only on the caller's own standing hand-back, since ledger #5704; a dispatcher's `close` or `write` does both on any item |
 | `urn:cap:ledger:close:{ledger}` | `close` and `reopen` | |
 | `urn:cap:ledger:about:{ledger}` (0.10.0) | `item:{id}:about` Sink (add) and Delete (remove) | not the item Sink's own `about=`, which is the edit door |
 | `urn:cap:ledger:alias:{ledger}` (0.15.0) | giving one of this ledger's items an alias, in a scheme the caller owns | see "Aliases" |
@@ -3199,7 +3218,8 @@ and its hand-backs are not.
 
 The dispatcher who checks the evidence and closes adds `urn:cap:ledger:close:acme` (or holds
 `write:acme`). The worker hands an item back with `comment handback=true` under its comment
-grant, and the close grant is also what makes the dispatcher's own comment answer a hand-back
+grant while it holds the item's claim, or was the last to (since ledger #5704; a worker that
+never claimed it is refused), and the close grant is also what makes the dispatcher's own comment answer a hand-back
 (see "Handing back"). When the host's door mints a principal for each worker, a worker's claim
 is its own: another worker holding the same lines cannot release it (see "Claims"). `tests/worker_grant.rs` runs exactly the worker lines above: claim, renew,
 comment and release succeed; close, reopen, label, edit, append, defer and delete are each a

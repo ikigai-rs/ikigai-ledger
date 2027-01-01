@@ -1206,6 +1206,12 @@ impl WaitLists {
         }
     }
 
+    /// A `VALUES` block binding `var` to the item's hand-backs as read, so a pattern beside it
+    /// copies those and nothing else (ledger #5704).
+    pub(crate) fn handbacks_values(&self, var: &str) -> String {
+        Self::values(var, &self.handbacks)
+    }
+
     fn values(var: &str, iris: &[String]) -> String {
         let iris: Vec<String> = iris.iter().map(|iri| format!("<{iri}>")).collect();
         format!("VALUES {var} {{ {} }}", iris.join(" "))

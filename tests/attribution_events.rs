@@ -474,10 +474,20 @@ fn the_backfill_recovers_the_holder_from_a_legacy_handback() {
     assert_eq!(recovered(&kernel), "0", "a second run recovers nothing");
 }
 
-/// A hand-back on an item nobody holds names nobody.
+/// A hand-back on an item nobody holds names nobody. Since ledger #5704 the caller must have
+/// been the last to hold it, so it claims and releases first.
 #[test]
 fn a_handback_of_an_unclaimed_item_names_nobody() {
     let kernel = kernel();
+    claim(&kernel, &worker(A), &[("content", "worker-1")]).unwrap();
+    try_as(
+        &kernel,
+        &worker(A),
+        Verb::Delete,
+        &at("claim"),
+        &[("item", "1")],
+    )
+    .unwrap();
     try_as(
         &kernel,
         &worker(A),
