@@ -219,6 +219,15 @@ fn the_handback_is_recorded_on_every_face() {
 #[test]
 fn the_handback_answer_says_so() {
     let kernel = ledger_with_an_item();
+    // Only the claim's holder hands back (ledger #5704).
+    try_as(
+        &kernel,
+        &worker(),
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "1"), ("content", "worker-1")],
+    )
+    .unwrap();
     let plain = comment(
         &kernel,
         &worker(),
@@ -259,9 +268,11 @@ fn a_workers_plain_comment_leaves_it_awaiting() {
 fn a_rejecting_comment_clears_it() {
     let kernel = ledger_with_an_item();
     hand_back(&kernel);
+    // Under the comment grant alone, only the maker of a hand-back takes it off, and this
+    // worker has no principal to have made one as (ledger #5704): the dispatcher says it.
     let answer = comment(
         &kernel,
-        &worker(),
+        &dispatcher(),
         &[("content", "CI is red on main"), ("rejects", "true")],
     )
     .unwrap();
@@ -374,11 +385,20 @@ fn a_replayed_keyed_handback_does_not_reset_a_cleared_state() {
         ("handback", "true"),
         ("key", "worker-1:run-7"),
     ];
+    // Only the claim's holder hands back (ledger #5704).
+    try_as(
+        &kernel,
+        &worker(),
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "1"), ("content", "worker-1")],
+    )
+    .unwrap();
     comment(&kernel, &worker(), &args).unwrap();
     assert_eq!(awaiting(&kernel), "dispatcher");
     comment(
         &kernel,
-        &worker(),
+        &dispatcher(),
         &[("content", "no"), ("rejects", "true")],
     )
     .unwrap();
