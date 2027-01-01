@@ -1900,6 +1900,22 @@ graveyard ends up holding the union of both versions. The tombstone's hash then 
 retry's quads, which is what was actually removed and is the honest answer; the archive is
 a superset of it.
 
+★ **A guarded delete that misses leaves its archive** (ledger #5526). A delete given
+`if_digest` (or another guard) whose commit lost to an edit, and whose guard no longer holds,
+is refused, and what it archived stays in the graveyard, as it does for a delete refused after
+too many tries. No reader shows the graveyard while the item is live. Through 0.28.6 it took
+its archive back, in a write of its own after the read that decided it, so an unguarded delete
+could archive the same quads, commit and answer "recoverable" in between, and then lose most of
+them from both graphs: 12 of 23 quads, a comment among them, in the forced order of
+`tests/guarded_delete_archive.rs`. What stays behind: quads edited away after that archive (an
+old title, say) may remain in the graveyard, beside the item while it is live and beside its
+archive once it is deleted. A purge of the item leaves none of them, live or deleted: it clears
+everything in the graveyard that names the item. The other take-back stays: a recoverable delete
+that finds a purge's mark after it archived removes what it archived. It cannot remove quads
+another delete still owes as recoverable: the mark is written only by a purge of that item, after
+every delete that could commit, and that purge was asked to destroy exactly that archive and
+clears the graveyard itself.
+
 ⚠ **A delete therefore needs write authority over two graphs** — the ledger's and its
 graveyard's — and a purge needs to READ the graveyard too, because it finds and counts what
 an earlier delete archived. The grant table below says so per verb.

@@ -34,6 +34,19 @@
 
 ### Fixed
 
+- A guarded delete that misses no longer takes another delete's archive with it (ledger #5526).
+  Through 0.28.6 a delete with `if_digest` whose commit lost to an edit, and whose guard then no
+  longer held, removed the quads it had archived, in a write after the read that decided it; an
+  unguarded delete that archived and committed in between answered "23 quad(s) moved to … and
+  recoverable" and 12 of them, a comment among them, were in neither graph. Now a guarded delete
+  that misses leaves its archive, as a delete refused after too many tries already did; no reader
+  shows the graveyard while the item is live. Quads edited away after that archive may stay in
+  the graveyard beside the item; a purge of the item leaves none. The take-back when a purge
+  marked the item meanwhile stays: it removes only what that purge was asked to destroy. What is
+  read and answered does not change, and no store request or row changes on any read. Tests:
+  `tests/guarded_delete_archive.rs` (the forced order, fails on 0.28.6; what stays behind and the
+  purge that clears it), and `tests/close_race/guarded.rs`, which now expects the missed
+  delete's archive.
 - An item whose text and comments pass 1 MiB can be deleted (ledger #5513). Through 0.28.6 a
   recoverable delete spelled every quad it moved into one `INSERT DATA` for the graveyard and
   named each one twice more in its commit, so the store refused the delete past its 1 MiB bound

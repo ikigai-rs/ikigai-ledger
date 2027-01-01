@@ -4932,10 +4932,15 @@ async fn delete_item(
         }
         if let Some(g) = guarded {
             let fresh = require_item(client, &item.iri).await?;
+            // ★ A guard that missed leaves the archive where it is (ledger #5526), as a delete
+            // refused after `DELETE_ATTEMPTS` does: no reader shows the graveyard while the
+            // item is live. Taking it back would be a write of its own, after the read that
+            // decided it, so another delete could archive the same rows, commit and answer
+            // "recoverable" in between, and then lose them from both graphs. Through 0.28.6
+            // that lost 12 of 23 such rows, a comment among them. What stays is a superset
+            // of the item's last version (rows since edited away included), which its next
+            // delete adds to and a purge of the item clears.
             if !g.matches(&fresh) {
-                if let Some(data) = &archive {
-                    write_data(client, DataGraph::Deleted, DataOp::Delete, &item.iri, data).await?;
-                }
                 return Err(g.miss(client, &item.iri, "deleted", None, None).await?);
             }
         }
