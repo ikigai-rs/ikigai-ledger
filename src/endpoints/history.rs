@@ -308,12 +308,15 @@ impl Endpoint for HistoryEndpoint {
         let events = read(&client, &item.iri).await?;
         if want == JSON {
             let ledger = client.ledger();
-            return Ok(json_face(json::render(&json::HistoryDocument {
-                schema: json::SCHEMA,
-                ledger: ledger.name().to_string(),
-                item: json::item_ref(ledger, item.number, &item.iri),
-                events,
-            })?));
+            return Ok(json_face_in(
+                json::render(&json::HistoryDocument {
+                    schema: json::SCHEMA,
+                    ledger: ledger.name().to_string(),
+                    item: json::item_ref(ledger, item.number, &item.iri),
+                    events,
+                })?,
+                &ledger.graph(),
+            ));
         }
         let mut text = if events.is_empty() {
             format!("{} has no recorded events\n", item.short())
@@ -323,7 +326,7 @@ impl Endpoint for HistoryEndpoint {
         for event in &events {
             text.push_str(&line(event));
         }
-        face(text, None, PLAIN)
+        face_in(text, None, PLAIN, &client.ledger().graph())
     }
 
     fn name(&self) -> &str {

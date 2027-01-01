@@ -4,6 +4,18 @@
 
 ### Changed
 
+- The item read (`urn:iki:ledger:{ledger}:item:{id}`, every face and `Exists`) and the history
+  read (`…:item:{id}:history`) hang on their ledger graph's own thread, not on
+  `urn:iki:store:graph-update` (ledger #5458, build item 3 of `docs/design/checkpoints.md`). A
+  write to another ledger now leaves them cached; a write to this ledger, a broad update or a
+  load still cuts them. Two reads also depend on a second graph, and a write there still
+  recomputes them: the JSON item read, on each ledger it links to (it looks up the linked
+  item's number), and an item named by an alias, on the aliases graph. What either read answers
+  does not change. `tests/read_cost.rs`: after a write to another ledger, the item read makes 0
+  store requests (was 17 plain, 19 JSON) and the history read 0 (was 5); the cold and repeat
+  reads do not change. After that write, in an unoptimized test build, the item read took 25 µs
+  (was 537 µs plain, 636 µs JSON) and the history read 20 µs (was 230 µs). Test:
+  `tests/item_read_cache.rs`. Nothing persisted changes, and no vocabulary term is added.
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of
   the open items only (ledger #5113, `fill_open_labels`): one SELECT joined to `status open`,
   instead of every `label` in the graph kept for the open items in Rust. What `next` answers does

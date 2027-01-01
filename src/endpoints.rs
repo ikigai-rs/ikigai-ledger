@@ -973,10 +973,33 @@ fn json_face(bytes: Vec<u8>) -> Representation {
     cached(json_repr(bytes))
 }
 
+/// [`json_face`] for a read of ONE ledger ([`cached_in`]). ⚠ The item read also looks up the
+/// number of an item it links to in another ledger (`json::foreign_numbers`). That graph's
+/// thread reaches the answer through the store sub-request, so a write there recomputes it
+/// (`a_linked_ledger_still_recomputes_the_json_item_read` in `tests/item_read_cache.rs`).
+fn json_face_in(bytes: Vec<u8>, ledger_graph: &str) -> Representation {
+    cached_in(json_repr(bytes), ledger_graph)
+}
+
 /// A representation in the face the caller asked for, cacheable under the store's write
 /// threads.
 fn face(item_text: String, graph: Option<Graph>, want: &str) -> Result<Representation> {
     Ok(cached(uncached_face(item_text, graph, want)?))
+}
+
+/// [`face`] for a read of ONE ledger, hung from that graph's own thread ([`cached_in`]): the
+/// item read and the history read (ledger #5458). An item named by an alias also reads the
+/// aliases graph, whose thread arrives through that store sub-request.
+fn face_in(
+    item_text: String,
+    graph: Option<Graph>,
+    want: &str,
+    ledger_graph: &str,
+) -> Result<Representation> {
+    Ok(cached_in(
+        uncached_face(item_text, graph, want)?,
+        ledger_graph,
+    ))
 }
 
 /// [`face`] before it is hung from any thread: for a read that names its own threads.
@@ -3417,7 +3440,7 @@ impl Endpoint for ItemEndpoint {
                             .pop()
                             .expect("one rendered item"),
                     };
-                    return Ok(json_face(json::render(&doc)?));
+                    return Ok(json_face_in(json::render(&doc)?, &client.ledger().graph()));
                 }
                 let comments = model::load_comments(&client, &item.iri).await?;
                 if want == TURTLE {
@@ -3434,7 +3457,7 @@ impl Endpoint for ItemEndpoint {
                     for comment in &comments {
                         comment.triples(&mut graph);
                     }
-                    return face(String::new(), Some(graph), want);
+                    return face_in(String::new(), Some(graph), want, &client.ledger().graph());
                 }
                 let mut text = item.detail();
                 // One labeled line, only for an item that carries a close condition (ledger
@@ -3476,7 +3499,7 @@ impl Endpoint for ItemEndpoint {
                         text.push_str(&comment.render());
                     }
                 }
-                face(text, None, want)
+                face_in(text, None, want, &client.ledger().graph())
             }
             Verb::Exists => {
                 // ⚠ **Only "not found" is `false`.** Until 0.2.1 every failure was — so a
@@ -3488,10 +3511,11 @@ impl Endpoint for ItemEndpoint {
                     Err(Error::NotFound(_)) => false,
                     Err(other) => return Err(other),
                 };
-                face(
+                face_in(
                     if exists { "true\n" } else { "false\n" }.to_string(),
                     None,
                     PLAIN,
+                    &client.ledger().graph(),
                 )
             }
             Verb::Sink => {
