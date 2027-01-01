@@ -20,7 +20,8 @@ except the first in its group links to its predecessor as related. At each size
 I declared conditions on the first 10, then 90 more. Each lacks both a required
 child and an owner's acknowledgment. The host registered no evidence kinds.
 
-Each cell is **cold / warm in milliseconds**, medians of five. Cold means the
+For the trial I inserted the candidate subquery into the generated page and count
+queries in a local build. Each cell is **cold / warm in milliseconds**, medians of five. Cold means the
 first read on each reopened store, excluding open time and retaining the OS file
 cache. Warm means five reads on one handle after a warm-up. The kernel admits no
 cached answers. Both requests use `status=all` and JSON. The page uses the default
@@ -64,6 +65,16 @@ these shapes. Keep using the store's predicate index. A separate maintained
 index would have to track links, labels, closes, reopens, mirrors, acknowledgments,
 withdrawals and host evidence rules. Measure again before extrapolating to
 dense conditions or large party sets.
+
+## Implementation check
+
+I repeated the matrix on fresh stores with the implemented endpoints on the same
+machine (one-minute load 2.16 to 1.62). All totals and page sizes agreed.
+With zero declarations the filtered cold / warm pages took 9.3 / 8.4, 87.7 / 81.3
+and 171.8 / 173.9 ms in increasing size order, versus 50.9 / 48.9, 427.2 / 415.1
+and 905.9 / 897.7 ms unfiltered. The empty count took up to 0.149 ms cold.
+At 20,000 items with 100 declarations the filtered page took 618.9 / 622.3 ms
+and the filtered count took 4.736 / 4.069 ms.
 
 To repeat with a fresh directory, run
 `PROFILE_DIR="$(mktemp -d)" cargo test --release --test listing_profile unmet_condition_profile -- --ignored --nocapture`.

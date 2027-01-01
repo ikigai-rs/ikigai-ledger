@@ -486,3 +486,19 @@ fn a_write_to_the_ledger_itself_is_checked_again() {
         assert_ne!(after, before, "{iri} {args:?} kept the old time");
     }
 }
+
+#[test]
+fn an_empty_unmet_count_reads_only_the_probe_until_a_declaration_lands() {
+    let kernel = two_ledgers();
+    let args = [("condition", "unmet")];
+    let count = || read(&kernel, "urn:iki:ledger:alpha:count", &args);
+    assert_eq!(count(), (b"0\n".to_vec(), false, 1));
+    assert_eq!(count(), (b"0\n".to_vec(), true, 0));
+    sink(
+        &kernel,
+        "urn:iki:ledger:alpha:item:1:condition",
+        &[("content", CHILD_CONDITION)],
+    );
+    assert_eq!(count(), (b"1\n".to_vec(), false, 2));
+    assert_eq!(count(), (b"1\n".to_vec(), true, 0));
+}

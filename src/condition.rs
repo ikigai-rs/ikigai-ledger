@@ -360,6 +360,13 @@ pub(crate) fn open_missing_pattern(
     )
 }
 
+/// One row per item with a gap. The listing applies its own status constraint,
+/// including closed items when requested. Keep gap variables local to this subquery.
+pub(crate) fn unmet_items(graph: &str, kinds: &[EvidenceKind]) -> Result<String> {
+    let missing = bulk_missing_pattern(graph, kinds, false, "ledger:closeWhen", "")?;
+    Ok(format!("{{ SELECT DISTINCT ?item WHERE {{ {missing} }} }}"))
+}
+
 /// Use the same read snapshot and minimum-count subquery for ready and close conditions.
 /// A claim scopes both to its one item, while next checks all open items together.
 pub fn ready_missing_query(

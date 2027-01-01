@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `items` and `count` accept `condition=unmet` to find items whose close condition
+  is waiting or stuck (ledger #4846). Ordinary listings issue the same queries.
+  No migration or new grants are needed. See the [durable store measurements](docs/design/unmet-close-listing.md).
+
 ### Changed
 
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of

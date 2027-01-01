@@ -475,3 +475,32 @@ fn meta_describes_the_inputs() {
         assert!(meta.contains("\"last\""), "{meta}");
     }
 }
+
+#[test]
+fn ordinary_listings_skip_close_checks_even_on_a_conditioned_ledger() {
+    let (kernel, queries) = recorded();
+    append(&kernel, "Parent", &[]);
+    sink(
+        &kernel,
+        "urn:iki:ledger:item:1:condition",
+        &[("content", CHILD_CONDITION)],
+    );
+    for endpoint in ["items", "count"] {
+        for filtered in [false, true] {
+            queries.lock().unwrap().clear();
+            let args = [("condition", "unmet")];
+            source(
+                &kernel,
+                &format!("urn:iki:ledger:{endpoint}"),
+                if filtered { &args } else { &[] },
+            );
+            let reads = queries.lock().unwrap();
+            assert!(!reads.is_empty());
+            assert_eq!(
+                reads.iter().any(|query| query.contains("closeWhen")),
+                filtered,
+                "{endpoint}"
+            );
+        }
+    }
+}

@@ -319,3 +319,23 @@ fn a_close_during_a_sorted_listing_leaves_page_and_total_agreeing() {
 fn a_delete_during_the_default_listing_leaves_page_and_total_agreeing() {
     every_removal_schedule_agrees(request(Verb::Delete, "urn:iki:ledger:item:3", &[]), &[]);
 }
+
+#[test]
+fn a_declaration_removed_after_the_probe_is_absent_from_both_page_and_total() {
+    let shared = gated();
+    let kernel = shared.kernel.get().unwrap();
+    append(kernel, "Parent", &[]);
+    let condition = "urn:iki:ledger:item:1:condition";
+    sink(kernel, condition, &[("content", CHILD_CONDITION)]);
+    shared.after.store(1, Ordering::SeqCst);
+    *shared.armed.lock().unwrap() = Some(request(Verb::Delete, condition, &[]));
+    let answer = source(
+        kernel,
+        "urn:iki:ledger:items",
+        &[("condition", "unmet"), ("as", "application/json")],
+    );
+    assert!(shared.armed.lock().unwrap().is_none());
+    let doc: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(doc["total"], 0);
+    assert!(numbers(&doc).is_empty());
+}

@@ -3104,3 +3104,38 @@ fn the_inventory_counts_the_same_open_stuck_items_as_the_doctor_in_constant_quer
         .iter()
         .any(|event| event.target.as_str() == "urn:iki:store:graph-select"));
 }
+
+#[test]
+fn unmet_listing_tracks_multiple_gaps_evidence_and_reopens_once_per_item() {
+    let kernel = host();
+    release(&kernel);
+    let check = |expected: usize| {
+        let args = [("condition", "unmet"), ("as", "application/json")];
+        let doc: serde_json::Value =
+            serde_json::from_str(&source(&kernel, "urn:iki:ledger:items", &args)).unwrap();
+        assert_eq!(doc["count"], expected);
+        assert_eq!(doc["total"], expected);
+        if expected > 0 {
+            assert_eq!(doc["items"][0]["number"], 1);
+        }
+        assert_eq!(
+            source(&kernel, "urn:iki:ledger:count", &[("condition", "unmet")]),
+            format!("{expected}\n")
+        );
+        assert_eq!(
+            met(&kernel, "1"),
+            if expected == 1 { "false\n" } else { "true\n" }
+        );
+    };
+    check(1);
+    ack(&kernel, &worker(OWNER), &[("requirement", "2")]).unwrap();
+    for child in ["#2", "#3", "#4"] {
+        close_with(&kernel, child, &format!("{PULL} {RUN}"));
+    }
+    check(0);
+    sink(&kernel, "urn:iki:ledger:reopen", &[("item", "#2")]);
+    check(1);
+    close_with(&kernel, "#2", PULL);
+    assert_eq!(stuck(&kernel, "1"), "true\n");
+    check(1);
+}

@@ -1437,6 +1437,24 @@ may not appear after the boundary, the same caveat as for the revision token.
 These filters currently select over the full matching set; they do not yet turn
 the store read into a timestamp range read.
 
+## Find unmet close conditions
+
+`items condition=unmet` lists items whose declared close condition is waiting or
+stuck. An item appears once even when several requirements are missing. Items
+without a close condition and items whose close condition holds are excluded.
+Ready and revisit conditions do not affect this filter.
+
+```text
+source urn:iki:ledger:items condition=unmet labels=release
+source urn:iki:ledger:count condition=unmet labels=release
+```
+
+Both reads default to open items. Use `status=all` to include closed items.
+The check uses current evidence, so the answer can change after a party reopens
+or withdraws an acknowledgment. Read `item:{id}:condition` for the missing parts.
+The filter works with `ledgers=`, sorting and paging. Omitting it adds no condition
+check. See the [measurements](docs/design/unmet-close-listing.md).
+
 ## Filter a listing by priority
 
 `items` and `count` accept `priority=0,1,none`: a comma-separated list of priorities
