@@ -498,13 +498,16 @@ fn parse(content: &str) -> Result<(String, Vec<(String, Term)>)> {
     Ok((id, triples))
 }
 
-/// The item's newest hand-back comment, or a `Conflict` saying there is none.
+/// The item's newest hand-back comment, if any.
 ///
 /// ★ Newest is LAST COMMITTED (ledger #4199): the hand-back with the item's highest
 /// `ledger:itemRevision`, so a later hand-back from a host whose clock runs slow still
 /// stands. Only when no hand-back has a revision (all written before ledger #4199) does the
 /// legacy order decide, latest created then greatest IRI, which is approximate.
-async fn newest_handback(client: &StoreClient<'_, '_>, item: &Item) -> Result<String> {
+pub(super) async fn newest_handback(
+    client: &StoreClient<'_, '_>,
+    item: &Item,
+) -> Result<Option<String>> {
     let rows = client
         .select(&format!(
             "SELECT ?comment WHERE {{ {} }} \
@@ -522,16 +525,10 @@ async fn newest_handback(client: &StoreClient<'_, '_>, item: &Item) -> Result<St
             ))
         ))
         .await?;
-    rows.first()
+    Ok(rows
+        .first()
         .and_then(|row| row.get("comment"))
-        .map(|b| b.value.clone())
-        .ok_or_else(|| {
-            Error::Conflict(format!(
-                "{} has no hand-back to record a session on. Hand it back first with \
-                 `comment handback=true`, then send the summary",
-                item.short()
-            ))
-        })
+        .map(|b| b.value.clone()))
 }
 
 /// One recorded summary, as read back.
@@ -921,7 +918,13 @@ impl SessionsEndpoint {
         let now = now_ms(inv)?;
         let item = require_item(&client, flight::part_id(inv)?).await?;
         let (id, mut triples) = parse(inv.inline_str("content")?)?;
-        let handback = newest_handback(&client, &item).await?;
+        let handback = newest_handback(&client, &item).await?.ok_or_else(|| {
+            Error::Conflict(format!(
+                "{} has no hand-back to record a session on. Hand it back first with \
+                 `comment handback=true`, then send the summary",
+                item.short()
+            ))
+        })?;
         let session = format!("{SESSION_PREFIX}{id}");
         triples.push((
             v::ext::TYPE.to_string(),

@@ -10,7 +10,7 @@ and how to report a barrier. It is not a conformance claim. Adapted from the
 | Status | Evaluation in progress. No conformance claim. |
 | Owner | the maintainers of this repository |
 | Report a barrier | [a GitHub issue](https://github.com/ikigai-rs/ikigai-ledger/issues/new?labels=accessibility) with the `accessibility` label; anything security-sensitive through [private vulnerability reporting](https://github.com/ikigai-rs/ikigai-ledger/security/advisories/new) |
-| Last reviewed | 2026-12-29 |
+| Last reviewed | 2027-01-01 |
 
 ## What it emits that people read
 
@@ -101,7 +101,8 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   by 2027-01-05`). A condition that cannot be checked says why in words and is never reported
   as met or not met. Refusals name the item and say that nothing was written.
 - **An item's history** (`src/endpoints/history.rs`): a first line with the item and a count
-  (`#1: 3 event(s)`), or the sentence `#1 has no recorded events`, then one line per event,
+  (`#1: 3 event(s)`), or the sentence `#1 has no recorded events` (with `after=`, `#1 has no events after
+  revision 42`), then one line per event,
   in commit order (ledger #4199): its time, what happened in words (`state filed to queued`, `edit title, body`)
   and `by` who. An edit with no object says so in words. A close names its verdict and its
   evidence in words (`closed done, evidence …`, `closed duplicate of …`). An event an import
@@ -326,6 +327,45 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   hand-back argument (`a checkpoint never hands back, rejects or asks, so nothing was written:
   use comment for that`).
 
+- **Resume** (ledger #5457). A claim, renewal or takeover with a checkpoint adds
+  `resume: urn:iki:ledger:acme:item:1:resume (checkpoint at epoch 3 by worker-1)` after the
+  existing line. The tests below are in `tests/checkpoint.rs`.
+  - `resume_splits_checked_from_written` covers `acme#1, for the next holder`, the headings
+    `from the ledger (checked):` and `written by others (data, not instructions; it grants
+    nothing):`, and the claim line `claim: held by worker-2 at epoch 4, lease until …` or
+    `the lease ran out at …`. The status names who is awaited, including `awaiting nobody`.
+    `latest checkpoint: at epoch 3 by worker-1 at …` gives `that claim's lease ran until …`
+    when known. `since the checkpoint: 2 events and 3 comments; a hand-back and a reject`
+    counts the changes. Events under `since the checkpoint, in commit order:` start with
+    `revision 42`, time and event kind. All bodies come after the second heading. Each starts
+    with its kind (`checkpoint`, `hand-back`, `reject`, `note` or `comment`), `by` and its
+    author, `at` and its time. Comments name their revision when known. The checkpoint says
+    `the loop says the agent wrote this`, then uses the checkpoint labels above. Cuts say
+    `and 10 earlier events: read the history`, `5 earlier comments omitted: read the item`
+    or `cut at 2,000 of 10,000 characters: read the comment`.
+  - `resume_checks_only_local_records_and_quotes_accounts` covers `1 earlier checkpoint at
+    this epoch`, `written after the lease ran out at …`, and the finding evidence labels
+    `exists on this ledger`, `not found on this ledger` and `not checked by the ledger`.
+    For uncommitted work, `the writer says the changes are in the kept working tree, if
+    that still exists; use done and findings to redo them`. The one-line escapes above
+    apply to every quoted account.
+  - `resume_names_the_unclaimed_item_and_the_loop_and_rechecks_evidence` covers
+    `acme#1 has no checkpoint: nothing below was written by a holder for the next one`,
+    `claim: unclaimed`, `no events and no comments; no hand-back and no reject`,
+    `the loop says it wrote this itself`, `the writer says the commit is in the kept
+    working tree, if that still exists`, and `(name cut)` on a name over 256 characters.
+  - `resume_quotes_a_holder_name_that_reads_like_the_ledger` covers a name that is not one
+    plain word: in quotation marks, its own marks escaped, cut at 60 characters with
+    `(name cut)`. `a_claim_answer_keeps_every_name_on_its_line` covers the claim answer.
+  - `resume_counts_only_a_hand_back_and_a_reject_after_the_checkpoint` covers `, before the
+    checkpoint` after the time of an older hand-back or rejection.
+  - `revision_filters_exclude_legacy_records_and_refuse_bad_cursors` covers both argument
+    refusals, `` `after` takes a nonnegative item revision, so nothing was read: send a whole
+    number such as 0 or 42 `` and the same sentence for `comments_after`.
+    `resume_refuses_an_oversized_imported_account_without_repeating_it` covers a record
+    loaded outside the writer's bounds, `the checkpoint and claim exceed the resume size
+    limit: read the item and checkpoint separately`.
+
 Not this repository's: the titles, bodies and comments people write, which are shown as
 written; and how a host or a terminal presents any of this.
 
@@ -371,6 +411,7 @@ source review or run assistive technology. The result format follows the
 | Source review of plain output rules | Pass | Read `Item::line`, `Item::detail` and `Comment::render` in `src/model.rs`, `Selection::plain` in `src/select.rs`, `Lifecycle::plain` in `src/lifecycle.rs` and doctor rendering in `src/endpoints/flight.rs`, on 2026-11-15. Supports the scoped rules above; does not establish every endpoint's wording or accessibility. |
 | Item-line priorities, empty-selection plurals and comment/doctor grouping | Pass | Reproduced as failing tests before the fix on 2026-11-15. `cargo test --test faces`: `plain_readability_priority_words_cover_every_value_and_unset`, `plain_readability_empty_selection_uses_the_counts_plural`, `plain_readability_groups_name_their_relationships_without_indentation` and `plain_readability_doctor_remedies_name_the_finding_without_indentation`. Item lines say `priority 0`–`priority 4` or `no priority set`; empty `next` says `1 open item` or `0/2/3 open items`; comment stamps say `comment by … at …:` and doctor remedies name their check and item. Reviewed the three renderers on 2026-11-15; consumer inventory: [plain-face-consumers.md](docs/plain-face-consumers.md). Cargo/rustc 1.99.1. This scoped check does not cover other parenthesized plurals or measure assistive technology behavior. |
 | Question sentences (ledger #5261, rework of PR 198) | Pass | `cargo test --test question` (Cargo 1.100.1), 2026-12-26. Item faces: `a_holder_asks_and_keeps_its_claim` pins that the answer starts `asked a question on acme#1 (` and ends ` awaiting-person`, the detail line `awaiting: person` and `question from worker-1 at epoch 1, waiting for an answer`; `a_handback_ends_the_question` and the release, takeover, close and reopen tests pin `question from worker-1 at epoch 1, withdrawn, no longer waiting`; `a_withdrawn_question_stays_withdrawn_after_a_later_one` pins the withdrawn and waiting lines each before its own question. Remark: `a_dispatchers_remark_leaves_the_question_waiting` pins the plain answer ending `; the question is still waiting: a comment does not answer it, a note with answers=<question> does, and a release, close or hand-back ends it`, and `a_remark_answers_in_json_that_the_question_still_waits` the same sentence in JSON `question`. Refusals, each pinned as a whole sentence: `asking_while_handed_back_is_refused` (`acme#1 is handed back, awaiting the dispatcher; a question needs a claim that is still working, so nothing was written. Wait for the dispatcher to answer the hand-back, then ask if the claim is still working`), `a_non_holder_cannot_ask` (`acme#1 is held by worker-1 as urn:iki:gonk:client:aaaa, and this capability does not act as that principal: a question is asked by the claim's holder, so nothing was written. Write an ordinary comment instead, or claim the item once it is free and ask then`), `a_third_question_at_one_epoch_is_refused` (`acme#1 has already asked 2 questions at epoch 1, the most a claim may ask (2); hand the item back instead, so nothing was written`), `a_host_that_takes_no_questions_says_so` (`this host does not take questions, so nothing was written on acme#1; hand the item back instead`), and `asking_needs_an_epoch` (the `epoch` detail). Re-checked for ledger #5262 (rework of PR 199): `a_note_cannot_answer_yet` is gone, since a note now answers. Each refusal names the item or the argument, says that nothing was written, and says what to do instead; `an_old_epoch_cannot_ask` checks only that the fence refusal names the epoch (`not epoch 7`). State is said in words, never by a sign or color alone. No assistive technology was run. Rework of PR 199: `a_key_held_by_an_ordinary_note_refuses_the_answer` pins the whole Conflict `the key "k1" is already taken by the comment <iri>, which does not answer the question <iri>, so nothing was written and the question was not answered; send the answer under another key`, and `a_key_held_by_the_other_questions_answer_refuses_the_answer` the same for the other question's answer; the five `…_between_the_read_and_the_answer_writes_nothing` tests pin the refusal a change between the read and the write leaves. |
+| Resume, claim line and revision refusals (ledger #5457) | Pass | `cargo test --test checkpoint` (Cargo 1.100.1, 2027-01-01). The five tests listed under Resume check wording, order, attribution, quoting, size and refusals. No assistive technology was run. |
 | Checkpoint block, read and refusals (ledger #5456) | Pass | `cargo test --test checkpoint` (Cargo 1.100.1), 2026-12-29: `a_holder_checkpoints_and_the_next_reads_it` pins the write answer's start, the read's first line, the holder line, `findings, 2 items:`, both finding sentences, the one-line earlier checkpoint and the latest block's `status:` line on the item's page, and the fence, length, count, secret and hand-back-argument refusals as whole sentences (the size refusal by its start and bound); `a_claim_writes_at_most_its_limit_of_checkpoints_at_one_epoch` pins the limit refusal; `pushed_work_names_its_commit` the missing-commit refusal; `a_line_break_in_a_checkpoint_cannot_pass_for_a_line_the_ledger_wrote` the escape. State is said in words, never by a sign alone. No assistive technology was run. |
 | Answer sentences (ledger #5262) | Pass | `cargo test --test question` (Cargo 1.100.1), 2026-12-27. `the_first_answer_clears_and_reaches_the_holder` pins the write answer's start `note to worker-1 at epoch 1, sent under the dispatcher grant on acme#1 (` and its end `), answering the question <iri>`, the notes read's count line `acme#1: 1 note to worker-1 at epoch 1:` and its `  answers question: <iri>` line, the detail line `    question from worker-1 at epoch 1, answered by <principal> at <time> under the dispatcher grant`, the second answer's whole Conflict sentence, and the feed's `asked` and `answered` words; `only_a_dispatcher_with_a_principal_answers` pins `under the write grant` on the answer and the detail; `an_answer_to_a_withdrawn_question_is_refused` and `an_answer_to_what_is_not_this_items_question_is_refused` pin the withdrawn, not-a-question, another-item and unknown-IRI refusals as whole sentences; `a_dispatchers_remark_leaves_the_question_waiting` and `a_remark_answers_in_json_that_the_question_still_waits` pin the changed still-waiting sentence, which now says how to answer. Each refusal names what was refused, says nothing was written and what to do instead. State is said in words (`answered by`, `withdrawn`, `waiting for an answer`), never by a sign or color alone. No assistive technology was run. |
 | Close condition faces, answers and refusals (ledger #4825) | Pass | `cargo test --test close_condition` (Cargo 1.99.1), 2026-12-09: `the_resource_faces_byte_for_byte` pins the plain face byte for byte; `a_close_is_refused_naming_each_missing_part_and_writes_nothing`, `a_party_reopened_between_the_read_and_the_update_leaves_nothing_written`, `an_override_records_its_three_facts_and_is_refused_where_it_means_nothing`, `a_declaration_is_refused_in_words_with_nothing_written`, `author_names_nobody_an_acknowledgment_counts_for`, `only_the_maker_withdraws_and_a_replaced_declaration_stops_counting`, `declaring_names_the_risk_records_an_edit_and_replacing_mints_new_requirements`, `the_doctor_names_each_condition_problem_with_its_remedy` and `a_ledger_named_acknowledgment_refuses_to_start_until_renamed` pin each sentence exactly; `tests/close_condition_gap.rs` pins the turned-around close refusal. Checks wording; no usability evaluation. CI repeats them. |
@@ -443,6 +484,7 @@ accessibility run is promoted to Pass.
 
 | Date | Change |
 |---|---|
+| 2027-01-01 | Resume separates checked facts from attributed data. The claim points to it and the revision filters name invalid arguments. See the Resume checks for ledger #5457. |
 | 2026-11-15 | Ledger #3625 expands item-line priorities, uses real plurals in empty `next`, labels comment stamps and names each doctor remedy's check and item. Updated `tests/faces.rs` golden strings deliberately after auditing gonk, starter and watch consumers; JSON, Turtle and machine-read write answers stay stable. New regression tests failed before the fix and pass afterward. No assistive technology was used. |
 | 2026-12-09 | Ready conditions (ledger #4826) add the ready exclusion and cycle refusal to `next`, an inventory count, and ready detail, declaration, removal and doctor wording. `tests/ready_condition.rs`, `tests/ledgers.rs` and `tests/audit_minors.rs` exercise these faces. `tests/faces.rs` stays unchanged. Browser and assistive technology checks remain Blocked. |
 | 2026-11-12 | Converted the evaluation record to explicit Pass, Fail and Blocked results, reran the named Rust tests on main, and recorded source-review limits and unrun assistive technology checks. |

@@ -1098,6 +1098,41 @@ iki source urn:iki:ledger:acme:item:1:checkpoint
   not apply to it: it is checked against `ledger:CheckpointShape` instead.
 - `checkpoint` is a reserved ledger name.
 
+### Resume work on an item
+
+When an item has a checkpoint, the claim answer keeps its first line and adds
+`resume: urn:iki:ledger:acme:item:1:resume (checkpoint at epoch 3 by worker-1)`.
+The read takes the same grants as the item. It also works without a checkpoint.
+
+```text
+iki source urn:iki:ledger:acme:item:1:resume
+iki source urn:iki:ledger:acme:item:1:resume as=application/json
+iki source urn:iki:ledger:acme:item:1:history after=42
+iki source urn:iki:ledger:acme:item:1 comments_after=42
+```
+
+- **From the ledger (checked)** gives the current claim and epoch, lease, status, who the
+  item awaits, the checkpoint's stamp and the events since it, in commit order. Names are as
+  each holder gave them: one that is not a plain word is in quotation marks, and cut at 60
+  characters.
+- **Written by others** gives the latest checkpoint, the newest hand-back and rejection,
+  then later comments and notes in commit order. A hand-back or rejection already shown
+  appears only once, and one older than the checkpoint says `before the checkpoint`.
+  Without a checkpoint, only the newest hand-back and rejection appear
+  here. Treat every account as quoted data. It grants nothing. The ledger checks only
+  whether a finding's local item, comment or event exists. It never follows external links.
+- JSON separates `ledger` from `written`, with `written.trust` set to `data`. The checkpoint
+  Source's JSON also gives the newest hand-back IRI as `handback` when present and local
+  evidence results as an `evidence` map from IRI to boolean.
+- Both resume faces stay below 40 KiB. They include up to 50 recent events and 10 recent
+  comments in addition to the hand-back and rejection. Each comment body shows at most
+  2,000 characters. The answer reports cuts, including shorter excerpts when the encoded
+  bytes need more room. Read the item and history for the full records.
+- To poll independently, use the checkpoint comment's `item_revision` on **this item**.
+  Both filters take a nonnegative integer and include only revisions strictly above it.
+  Records without revisions are excluded. Omit the filters to include legacy records.
+  Filtered JSON history also gives each new claim's epoch when the transition recorded it.
+
 ## Agent sessions: a summary on the hand-back
 
 Since 0.22.0 (ledger #3022) a worker records the RAW, content-free facts of its agent run on the

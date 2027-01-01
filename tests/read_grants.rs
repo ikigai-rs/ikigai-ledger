@@ -131,6 +131,7 @@ fn read_script() -> Vec<(&'static str, Verb, String)> {
         ),
         ("ledger-item-closed", Verb::Exists, at("item:1:closed")),
         ("ledger-item-history", Verb::Source, at("item:1:history")),
+        ("ledger-item-resume", Verb::Source, at("item:1:resume")),
         ("ledger-transition", Verb::Source, at("transition")),
         ("ledger-item-sessions", Verb::Source, at("item:1:sessions")),
         ("ledger-item-notes", Verb::Source, at("item:2:notes")),

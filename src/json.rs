@@ -515,6 +515,8 @@ pub(crate) enum Comments {
     /// Every comment, oldest first: today's rows.
     #[default]
     All,
+    /// Only comments committed after this revision on one item.
+    After(u64),
     /// Only the most recent comment.
     Last,
     /// None, and the comments query is not run.
@@ -1123,7 +1125,8 @@ pub struct HistoryEvent {
     /// A close's reason for overriding its unmet close condition (ledger #4825), in words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_reason: Option<String>,
-    /// The epoch of the claim a `lapse` recorded; absent for a claim taken before epochs.
+    /// The epoch of the claim a `lapse` recorded, or on a filtered history read, the
+    /// transition epoch of a `claim`. Absent for a claim taken before epochs.
     /// Added with lapse events (ledger #3709).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<i64>,
@@ -1703,6 +1706,19 @@ pub(crate) async fn items(
             .into_iter()
             .map(|(iri, (last, more))| (iri, (vec![last], more)))
             .collect(),
+        Comments::After(r) => {
+            let mut found = BTreeMap::new();
+            for iri in iris.iter() {
+                found.insert(
+                    iri.clone(),
+                    (
+                        model::load_comments_after(client, iri, Some(r)).await?,
+                        false,
+                    ),
+                );
+            }
+            found
+        }
         Comments::None => BTreeMap::new(),
     };
     let mut matches = model::matches_for(client, filter, items).await?;

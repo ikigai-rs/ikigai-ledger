@@ -28,3 +28,11 @@ answer. Historical gonk bridges parsed `iri:`, `blocks:` and status tokens, as d
 in `tests/faces.rs`; those fields keep their spelling. JSON and Turtle contracts do not change.
 The exact affected strings in `tests/faces.rs` are updated deliberately, with new regression
 checks for every priority, zero/singular/plural exclusions and groups read without indentation.
+
+## Claim answers with a checkpoint (ledger #5457)
+
+On 2027-01-01, the starter's
+[`parse_claimed` and `CLAIMED`](https://github.com/ikigai-rs/ikigai-gonk-starter/blob/5f3fbd8bebffe35956fbe1db2bc96a5685976886/tools/gonk.py#L1197-L1215)
+use a search for the holder, epoch and lease end. The search ends on the first line.
+Claims, renewals and takeovers keep that line. A second `resume:` line names the read
+when a checkpoint exists. `tests/checkpoint.rs` checks the two lines together.

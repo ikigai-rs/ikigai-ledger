@@ -4226,7 +4226,16 @@ pub async fn find_tombstone(
 /// Either way the order is deterministic, which is what a listing owes its reader.
 /// `load_comments_for` breaks the tie the same way.
 pub async fn load_comments(client: &StoreClient<'_, '_>, item: &str) -> Result<Vec<Comment>> {
-    load_comments_among(client, item, None).await
+    load_comments_after(client, item, None).await
+}
+
+/// Apply the revision cutoff in the store so polling does not transfer earlier bodies.
+pub(crate) async fn load_comments_after(
+    client: &StoreClient<'_, '_>,
+    item: &str,
+    after: Option<u64>,
+) -> Result<Vec<Comment>> {
+    load_comments_among(client, item, None, after).await
 }
 
 /// [`load_comments`], over only the comments `among` names when it is `Some` — a page's
@@ -4236,7 +4245,11 @@ async fn load_comments_among(
     client: &StoreClient<'_, '_>,
     item: &str,
     among: Option<&[String]>,
+    after: Option<u64>,
 ) -> Result<Vec<Comment>> {
+    let cutoff = after
+        .map(|r| format!("FILTER(?itemRevision > {r})"))
+        .unwrap_or_default();
     let values = among
         .map(|among| {
             among
@@ -4249,7 +4262,7 @@ async fn load_comments_among(
     let query = format!(
         "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
         client.in_graph(&format!(
-            "{among}?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
+            "{among}{cutoff} ?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
              OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\
              OPTIONAL {{ ?comment <{rejects}> ?rejects }}\n{note}\n{decision}",
             among = values
@@ -4270,6 +4283,9 @@ async fn load_comments_among(
     );
     let rows = client.select(&query).await?;
     let found = rows.iter().filter_map(|row| {
+        if after.is_some_and(|r| revision_of(row) <= Some(r)) {
+            return None;
+        }
         Some(Comment {
             iri: row.get("comment")?.value.clone(),
             on_item: item.to_string(),
@@ -4444,7 +4460,7 @@ pub async fn comment_page(
             next = comments.last().map(|c| c.iri.clone());
             break;
         }
-        let loaded = match load_comments_among(client, item, Some(&batch)).await {
+        let loaded = match load_comments_among(client, item, Some(&batch), None).await {
             Ok(loaded) => loaded,
             Err(error) if answer_too_large(&error) && batch.len() > 1 => {
                 one_at_a_time = true;
@@ -5205,6 +5221,32 @@ pub fn quoted_line(text: &str) -> String {
         .collect()
 }
 
+/// The most characters of a name shown when it is not one plain word.
+const QUOTED_NAME: usize = 60;
+/// The most characters of any name shown.
+pub(crate) const NAME: usize = 256;
+
+/// A name someone gave, shown where the ledger speaks for itself (ledger #5457). One plain
+/// word, such as `worker-1` or an IRI, is shown as it is. Anything else is put in quotation
+/// marks, with its own marks escaped, and kept short, so a name made of words cannot be read
+/// as the ledger's statement about the claim.
+pub fn quoted_name(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '(' | ')' | ',' | ';'));
+    let limit = if plain { NAME } else { QUOTED_NAME };
+    let (shown, cut) = match name.char_indices().nth(limit) {
+        Some((end, _)) => (&name[..end], " (name cut)"),
+        None => (name, ""),
+    };
+    if plain {
+        return format!("{shown}{cut}");
+    }
+    let marked = shown.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{}\"{cut}", quoted_line(&marked))
+}
+
 /// A character that is invisible or reorders the text around it, so a value could hide words
 /// or show them in another order than they are stored: line and paragraph separators, the
 /// bidirectional embeddings, overrides and isolates, zero-width space, the left-to-right mark
@@ -5265,6 +5307,17 @@ impl Checkpoint {
 
     /// The writer's account after its status, each line indented by `indent`.
     pub fn plain_body(&self, indent: &str) -> String {
+        crate::json::checkpoint("", self).render_body(indent, None)
+    }
+}
+
+impl crate::json::Checkpoint {
+    /// Shared by the item and resume. Only resume supplies evidence checks.
+    pub(crate) fn render_body(
+        &self,
+        indent: &str,
+        checks: Option<&BTreeMap<String, bool>>,
+    ) -> String {
         let mut out = String::new();
         out.push_str(&format!("{indent}next: {}\n", quoted_line(&self.next)));
         let code = |what: &str| match (&self.commit, &self.branch) {
@@ -5291,6 +5344,17 @@ impl Checkpoint {
             other => quoted_line(other),
         };
         out.push_str(&format!("{indent}work: {work}\n"));
+        if checks.is_some() {
+            match self.work.as_str() {
+                "committed" => out.push_str(&format!(
+                    "{indent}the writer says the commit is in the kept working tree, if that still exists\n"
+                )),
+                "uncommitted" => out.push_str(&format!(
+                    "{indent}the writer says the changes are in the kept working tree, if that still exists; use done and findings to redo them\n"
+                )),
+                _ => {}
+            }
+        }
         let list = |out: &mut String, label: &str, values: &[String]| {
             if values.is_empty() {
                 return;
@@ -5309,7 +5373,7 @@ impl Checkpoint {
             let n = self.findings.len();
             out.push_str(&format!("{indent}findings, {n} {}:\n", items_word(n)));
             for finding in &self.findings {
-                let checked = if finding.verified {
+                let checked = if finding.writer_says_verified {
                     "The writer says it checked this."
                 } else {
                     "The writer says it did not check this."
@@ -5317,7 +5381,13 @@ impl Checkpoint {
                 let evidence = finding
                     .evidence
                     .as_deref()
-                    .map(|e| format!(" Evidence: {} (not checked by the ledger)", quoted_line(e)))
+                    .map(|e| {
+                        format!(
+                            " Evidence: {} ({})",
+                            quoted_line(e),
+                            evidence_words(checks.and_then(|m| m.get(e)))
+                        )
+                    })
                     .unwrap_or_default();
                 out.push_str(&format!(
                     "{indent}  finding {} of {n}: {} {checked}{evidence}\n",
@@ -5332,7 +5402,17 @@ impl Checkpoint {
         list(&mut out, "artifacts", &self.artifacts);
         out
     }
+}
 
+pub(crate) fn evidence_words(exists: Option<&bool>) -> &'static str {
+    match exists {
+        Some(true) => "exists on this ledger",
+        Some(false) => "not found on this ledger",
+        None => "not checked by the ledger",
+    }
+}
+
+impl Checkpoint {
     /// The ledger's triples of this checkpoint beyond a comment's, and its findings', for a
     /// Turtle face.
     pub fn triples(&self, subject: &NamedNode, item: &NamedNode, graph: &mut Graph) {
