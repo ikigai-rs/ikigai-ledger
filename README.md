@@ -910,7 +910,7 @@ commented on #12 (urn:iki:ledger:default:comment:01m4…) cleared-awaiting
   while nobody else has claimed the item since: the newest claim event the ledger recorded on
   the item is its own. Someone else's claim, a takeover included, ends that. Anyone else is
   refused with `Denied`, the kind a release of another's claim gets, naming the item, who may,
-  and what to do instead (`acme#12 is held by worker-1, and this capability acts as `<principal>`:
+  and what to do instead (`acme#12 is held by worker-1 (this capability acts as `<principal>`):
   an item is handed back by the holder of its claim (or the last holder, while nobody else has
   claimed it since), or by a dispatcher holding `urn:cap:ledger:close:acme` or
   `urn:cap:ledger:write:acme`. Nothing was written, the comment included. Claim the item first,

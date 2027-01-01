@@ -42,6 +42,25 @@ fn dispatcher() -> Capability {
 fn ledger_with_an_item() -> Kernel {
     let kernel = kernel();
     sink(&kernel, &at("append"), &[("content", "Fix the widget")]);
+    // Only the claim's holder, or its last holder, hands back (ledger #5704): the worker here
+    // carries no principal, so its claim is anyone's, and after the release the item is
+    // unclaimed with that claim the newest.
+    try_as(
+        &kernel,
+        &worker(),
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "1"), ("content", "worker-1")],
+    )
+    .unwrap();
+    try_as(
+        &kernel,
+        &worker(),
+        Verb::Delete,
+        &at("claim"),
+        &[("item", "1")],
+    )
+    .unwrap();
     kernel
 }
 
@@ -154,13 +173,13 @@ fn a_second_reject_names_only_the_handback_since_the_first() {
     let first = hand_back(&kernel, "one");
     let no = said(
         &kernel,
-        &worker(),
+        &dispatcher(),
         &[("content", "no"), ("rejects", "true")],
     );
     let second = hand_back(&kernel, "two");
     let again = said(
         &kernel,
-        &worker(),
+        &dispatcher(),
         &[("content", "no"), ("rejects", "true")],
     );
     assert_eq!(rejects_of(&kernel, &no), Some(json!([first])));
@@ -186,7 +205,7 @@ fn a_comment_that_clears_nothing_records_nothing() {
     let quiet = said(&kernel, &dispatcher(), &[("content", "nothing to answer")]);
     let empty = said(
         &kernel,
-        &worker(),
+        &dispatcher(),
         &[("content", "no"), ("rejects", "true")],
     );
     let handback = hand_back(&kernel, "evidence");
@@ -308,7 +327,7 @@ fn a_reject_names_a_handback_of_an_unclaimed_item() {
     assert!(!holders.contains("\"by\":"), "{holders}");
     let reject = said(
         &kernel,
-        &worker(),
+        &dispatcher(),
         &[("content", "no"), ("rejects", "true")],
     );
     assert_eq!(rejects_of(&kernel, &reject), Some(json!([handback])));

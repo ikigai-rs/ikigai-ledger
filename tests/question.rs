@@ -430,13 +430,16 @@ fn a_dispatchers_remark_leaves_the_question_waiting() {
     assert!(!answer.contains("cleared-awaiting"), "{answer}");
     assert_eq!(awaiting(&kernel), "person");
     assert_eq!(questions(&kernel)[0]["state"], "waiting");
-    // Nor does a worker's `rejects=true`.
-    comment(
+    // Nor does a worker's `rejects=true`: with no hand-back of its own standing it is refused
+    // (ledger #5704), and the question still waits.
+    match comment(
         &kernel,
         &worker(A),
         &[("content", "no"), ("rejects", "true")],
-    )
-    .unwrap();
+    ) {
+        Err(Error::Denied(_)) => {}
+        other => panic!("expected Denied, got {other:?}"),
+    }
     assert_eq!(awaiting(&kernel), "person");
 }
 

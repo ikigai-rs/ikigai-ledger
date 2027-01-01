@@ -1768,21 +1768,20 @@ fn handback_update(
             // ★ A worker's `rejects=true` takes off only the hand-backs it made (ledger #5704),
             // found by the committer the ledger recorded on each, and the wait ends only when
             // none remains standing: another's evidence keeps the item with its dispatcher.
-            let (mine, remaining) = match only {
-                Some(term) => (
+            let (mine, remaining) = match (only, lists) {
+                (Some(term), Some(lists)) => (
                     format!("?handback <{}> {term} .", v::COMMITTER),
                     client.in_graph(&format!(
-                        "FILTER NOT EXISTS {{ ?standing <{on}> <{item}> . \
-                         {{ ?standing <{mark}> ?standingMark }} UNION \
-                         {{ ?standing <{by}> ?standingMark }} \
-                         FILTER NOT EXISTS {{ ?standingRejected <{rejects}> ?standing }} }}",
+                        "FILTER NOT EXISTS {{ {listed} ?standing <{on}> <{item}> ; \
+                         <{mark}> true . \
+                         FILTER NOT EXISTS {{ {listed} ?standingRejected <{rejects}> ?standing }} }}",
+                        listed = lists.handbacks_values("?standing"),
                         on = v::ON_ITEM,
                         mark = v::HAND_BACK,
-                        by = v::HANDED_BACK_BY,
                         rejects = v::REJECTS,
                     )),
                 ),
-                None => (String::new(), String::new()),
+                _ => (String::new(), String::new()),
             };
             batch(&[
                 format!(
@@ -6023,8 +6022,28 @@ impl CommentEndpoint {
             .principal()
             .map(|p| sparql::iri(p, "principal"))
             .transpose()?;
-        if !dispatcher && handback && item.claimed_by.is_some() && !claim_is_callers(inv, &item) {
-            return Err(handback_refusal(inv, &item, client.ledger()));
+        // The epoch at which the caller is the claim's last holder, when it is: the claim is its
+        // own now (a release keeps the epoch), or nobody holds it and the newest claim event is
+        // the caller's (or one with no principal, anyone's).
+        let mut last_at = None;
+        if !dispatcher && handback {
+            if item.claimed_by.is_some() {
+                if !claim_is_callers(inv, &item) {
+                    return Err(handback_refusal(inv, &item, client.ledger()));
+                }
+                last_at = item.claim_epoch;
+            } else {
+                let last = last_claimant(client, &item.iri).await?;
+                let callers = match last {
+                    Some(None) => true,
+                    Some(Some(recorded)) => inv.capability.acts_as(&recorded),
+                    None => false,
+                };
+                match (callers, item.claim_epoch) {
+                    (true, Some(epoch)) => last_at = Some(epoch),
+                    _ => return Err(handback_refusal(inv, &item, client.ledger())),
+                }
+            }
         }
         if !dispatcher && rejects && principal.is_none() {
             return Err(rejects_refusal(inv, &item, client.ledger()));
@@ -6096,12 +6115,22 @@ impl CommentEndpoint {
             (None, None)
         } else if handback {
             (
-                Some(handback_claim_clause(&item.iri, principal.as_deref())),
+                Some(handback_claim_clause(
+                    &item.iri,
+                    principal.as_deref(),
+                    last_at,
+                )),
                 None,
             )
         } else if let (true, Some(term)) = (rejects, &principal) {
+            let lists = model::WaitLists::read(client, &item.iri).await?;
             (
-                Some(own_handback_clause(&item.iri, &comment, term)),
+                Some(own_handback_clause(
+                    &item.iri,
+                    &comment,
+                    term,
+                    &lists.handbacks_values("?ownHandback"),
+                )),
                 Some(term.clone()),
             )
         } else {
@@ -8063,54 +8092,72 @@ fn claim_is_callers(inv: &Invocation<'_>, item: &Item) -> bool {
 /// `None` when the capability carries none.
 ///
 /// ★ **Either the claim is the caller's own**, by [`same_claimant_clause`], the clause a
-/// release carries; **or nobody holds it and the caller was the last to**: the newest claim
-/// event on the item (by its revision, which every claim takes in its own update) is the
-/// caller's, or one with no principal, which [`claim_is_callers`] leaves to anyone. So a
-/// holder whose lease ran out (the claim stays in place until someone takes it over) and one
-/// that released just before reporting may still hand back, until someone else claims: a
-/// claim, a takeover included, writes a newer event. Read from what the ledger recorded,
-/// never from a name the comment gives.
-fn handback_claim_clause(item: &str, principal: Option<&str>) -> String {
-    let last = match principal {
-        Some(term) => format!("FILTER(!BOUND(?lastAs) || ?lastAs = {term})"),
-        None => "FILTER(!BOUND(?lastAs))".to_string(),
-    };
-    format!(
-        "{{ <{item}> <{by}> ?heldNow . {held} }} UNION {{ \
-         FILTER NOT EXISTS {{ <{item}> <{by}> ?anyHolder }} \
-         ?lastClaim <{type_}> <{class}> ; <{on}> <{item}> ; <{rev}> ?lastRev . \
-         OPTIONAL {{ ?lastClaim <{p}> ?lastAs }} {last} \
-         FILTER NOT EXISTS {{ ?laterClaim <{type_}> <{class}> ; <{on}> <{item}> ; \
-         <{rev}> ?laterRev . FILTER(?laterRev > ?lastRev) }} }}",
-        held = same_claimant_clause(item, principal),
-        by = v::CLAIMED_BY,
-        type_ = v::ext::TYPE,
-        class = v::CLAIM_EVENT_CLASS,
-        on = v::ON_ITEM,
-        rev = v::ITEM_REVISION,
-        p = v::CLAIM_PRINCIPAL,
-    )
+/// release carries; **or, when `last_at` is the epoch the endpoint read and found the caller
+/// the claim's last holder** ([`last_claimant`]), nobody holds it and the item is still at that
+/// epoch. Every claim but a renewal (a takeover included) moves the epoch, and a release
+/// keeps it, so a holder whose lease ran out (the claim stays in place until someone takes it
+/// over) and one that released just before reporting still hand back until someone else
+/// claims. Read from what the ledger recorded, never from a name the comment gives. Every
+/// pattern names the item, so the store's scoped door copies the item's own quads only.
+fn handback_claim_clause(item: &str, principal: Option<&str>, last_at: Option<u64>) -> String {
+    let held = format!(
+        "{{ <{item}> <{by}> ?heldNow . {} }}",
+        same_claimant_clause(item, principal),
+        by = v::CLAIMED_BY
+    );
+    match last_at {
+        Some(epoch) => format!(
+            "{held} UNION {{ FILTER NOT EXISTS {{ <{item}> <{by}> ?anyHolder }} \
+             <{item}> <{epoch_p}> {epoch} }}",
+            by = v::CLAIMED_BY,
+            epoch_p = v::CLAIM_EPOCH,
+        ),
+        None => held,
+    }
+}
+
+/// Who the newest claim event on `item` (by its revision) recorded as the principal:
+/// `None` when the item was never claimed, `Some(None)` for a claim with no principal.
+async fn last_claimant(client: &StoreClient<'_, '_>, item: &str) -> Result<Option<Option<String>>> {
+    let query = format!(
+        "SELECT ?as WHERE {{ {} }} ORDER BY DESC(?rev) LIMIT 1",
+        client.in_graph(&format!(
+            "?claim <{on}> <{item}> ; <{type_}> <{class}> ; <{rev}> ?rev . \
+             OPTIONAL {{ ?claim <{p}> ?as }}",
+            on = v::ON_ITEM,
+            type_ = v::ext::TYPE,
+            class = v::CLAIM_EVENT_CLASS,
+            rev = v::ITEM_REVISION,
+            p = v::CLAIM_PRINCIPAL,
+        ))
+    );
+    Ok(client
+        .select(&query)
+        .await?
+        .into_iter()
+        .next()
+        .map(|row| row.get("as").map(|b| b.value.clone())))
 }
 
 /// The clause, over the ledger's graph, that holds while `principal` (a SPARQL term) made a
-/// hand-back of `item` that still stands (ledger #5704): the item awaits its dispatcher and
-/// nothing but `comment`, the rejecting comment being written, has rejected it. `comment`'s
-/// own rejection stands in for the wait, so the clause still holds in the operations after the
-/// one that rejects and the one that ends the wait.
-fn own_handback_clause(item: &str, comment: &str, principal: &str) -> String {
+/// hand-back of `item` that still stands (ledger #5704): one of `handbacks` (the item's own,
+/// as [`model::WaitLists`] read them, so the store copies nothing else), committed by
+/// `principal`, rejected by nothing but `comment`, the rejecting comment being written, while
+/// the item awaits its dispatcher. `comment`'s own rejection stands in for the wait, so the
+/// clause still holds in the operations after the one that rejects and the one that ends the
+/// wait.
+fn own_handback_clause(item: &str, comment: &str, principal: &str, handbacks: &str) -> String {
     format!(
-        "?ownHandback <{on}> <{item}> ; <{committer}> {principal} . \
-         {{ ?ownHandback <{mark}> ?ownMark }} UNION {{ ?ownHandback <{by}> ?ownMark }} \
+        "{handbacks} ?ownHandback <{on}> <{item}> ; <{committer}> {principal} ; <{mark}> true . \
          {{ <{item}> <{awaiting}> <{dispatcher}> }} UNION \
          {{ <{comment}> <{rejects}> ?ownHandback }} \
-         FILTER NOT EXISTS {{ ?ownRejected <{rejects}> ?ownHandback \
+         FILTER NOT EXISTS {{ {handbacks} ?ownRejected <{rejects}> ?ownHandback \
          FILTER(?ownRejected != <{comment}>) }}",
         awaiting = v::AWAITING,
         dispatcher = v::iri::AWAITING_DISPATCHER,
         on = v::ON_ITEM,
         committer = v::COMMITTER,
         mark = v::HAND_BACK,
-        by = v::HANDED_BACK_BY,
         rejects = v::REJECTS,
     )
 }
@@ -8122,13 +8169,13 @@ fn handback_refusal(inv: &Invocation<'_>, item: &Item, ledger: &Ledger) -> Error
     let held = match &item.claimed_by {
         Some(_) => format!("{} is held by {}", item.short(), holder_display(item)),
         None => format!(
-            "{} is not claimed, and this capability was not the last to hold it",
+            "{} is not claimed, and this capability was not its last holder",
             item.short()
         ),
     };
     Error::Denied(
         format!(
-            "{held}, and this capability acts as {}: an item is handed back by the holder of \
+            "{held} (this capability acts as {}): an item is handed back by the holder of \
              its claim (or the last holder, while nobody else has claimed it since), or by a \
              dispatcher holding `{}` or `{}`. Nothing was written, the comment included. Claim \
              the item first, or comment without `handback=true`",

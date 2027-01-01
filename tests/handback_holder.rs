@@ -223,7 +223,10 @@ fn a_holder_hands_back_and_a_stranger_is_refused() {
             CLAIM_INSTEAD,
         );
         assert!(said.contains("is held by worker-1"), "{said}");
-        assert!(said.contains(&format!("acts as `{B}`")), "{said}");
+        assert!(
+            said.contains(&format!("(this capability acts as `{B}`)")),
+            "{said}"
+        );
         assert_eq!(footprint(&kernel, ledger), before);
         assert!(awaiting(&kernel, ledger).is_null());
 
@@ -290,7 +293,7 @@ fn a_lapsed_or_released_holder_hands_back_until_someone_else_claims() {
             ledger,
             CLAIM_INSTEAD,
         );
-        assert!(said.contains("was not the last to hold it"), "{said}");
+        assert!(said.contains("was not its last holder"), "{said}");
         assert_eq!(footprint(&kernel, ledger), before);
         hand_back(&kernel, ledger, &worker(ledger, B)).expect("the last holder");
 

@@ -851,6 +851,17 @@ fn an_unmarked_legacy_evidence_comment_is_not_a_clean_bill() {
 }
 
 fn worker_comment(kernel: &Kernel, args: &[(&str, &str)]) {
+    // Only the claim's holder, or its last holder, hands back (ledger #5704): a claim with no
+    // principal, released, leaves the item unclaimed with anyone as its last holder.
+    if args.contains(&("handback", "true")) {
+        let item = args.iter().find(|(k, _)| *k == "item").expect("an item").1;
+        sink(
+            kernel,
+            "urn:iki:ledger:claim",
+            &[("item", item), ("content", "worker-1")],
+        );
+        delete(kernel, "urn:iki:ledger:claim", &[("item", item)]);
+    }
     let grant = Capability::scoped([
         "urn:cap:ledger:read:default".to_string(),
         "urn:cap:ledger:comment:default".to_string(),
@@ -970,8 +981,11 @@ fn answered_handbacks_do_not_reappear_as_legacy_findings() {
                 );
             }
             "reject" => {
-                worker_comment(
+                // A worker with no principal made no hand-back to take off (ledger #5704):
+                // the dispatcher rejects.
+                sink(
                     &kernel,
+                    "urn:iki:ledger:comment",
                     &[
                         ("item", "1"),
                         ("content", "Evidence: withdrawn"),

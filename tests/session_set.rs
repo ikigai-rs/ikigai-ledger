@@ -58,6 +58,15 @@ fn summary(session: &str, input_tokens: u64) -> String {
 /// Hand item `id` back as the worker and record `session` on that hand-back.
 fn hand_back_and_record(kernel: &Kernel, id: &str, session: &str, input_tokens: u64) {
     let w = worker();
+    // Only the claim's holder hands back (ledger #5704).
+    try_as(
+        kernel,
+        &w,
+        Verb::Sink,
+        &at("claim"),
+        &[("item", id), ("content", "worker-1")],
+    )
+    .expect("a worker claims");
     try_as(
         kernel,
         &w,
@@ -278,7 +287,15 @@ fn an_empty_ledger_says_so() {
 #[test]
 fn each_grant_reaches_only_its_own_door() {
     let kernel = seeded();
-    // Records nothing.
+    // Records nothing. Only the claim's holder hands back (ledger #5704).
+    try_as(
+        &kernel,
+        &worker(),
+        Verb::Sink,
+        &at("claim"),
+        &[("item", "3"), ("content", "worker-1")],
+    )
+    .unwrap();
     try_as(
         &kernel,
         &worker(),
