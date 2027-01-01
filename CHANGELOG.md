@@ -4,6 +4,16 @@
 
 ### Changed
 
+- The item read (`urn:iki:ledger:{ledger}:item:{id}`, every face and `Exists`) and the history
+  read (`…:item:{id}:history`) hang on their ledger graph's own thread, not on
+  `urn:iki:store:graph-update` (ledger #5458, build item 3 of `docs/design/checkpoints.md`). A
+  write to another ledger now leaves them cached; a write to this ledger, a broad update or a
+  load still cuts them. Each read's store queries go to its ledger's graph only (cross-ledger
+  links and conditions are read from the mirrors in this graph), and the kernel still unions
+  every store sub-request's threads into the answer. What either read answers does not change.
+  Test: `tests/item_read_cache.rs`. The design's cached resume answer is not part of the test:
+  resume (build item 2) is not on main yet. Nothing persisted changes, and no vocabulary term
+  is added.
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of
   the open items only (ledger #5113, `fill_open_labels`): one SELECT joined to `status open`,
   instead of every `label` in the graph kept for the open items in Rust. What `next` answers does
