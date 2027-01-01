@@ -1793,8 +1793,9 @@ live graph.
 ⚠ **"Exactly those quads" is the fix for a real loss.** Until 0.2.1 the removal re-ran the
 selector, so a comment that landed between the read and the removal was removed without
 ever being archived — a recoverable delete that destroyed an acknowledged write, every time
-the two raced. Removing the rows that were read makes what was archived, what was removed,
-and what the tombstone hashes and counts one set. And that removal commits only while
+the two raced. Removing the rows that were read makes what the last attempt archived, what
+was removed, and what the tombstone hashes and counts one set. (The graveyard may hold more:
+rows an earlier attempt archived stay there until a purge, ledger #5527.) And that removal commits only while
 nothing beyond those quads matches the item (ledger #2780): a write that lands between the
 read and the commit makes the commit match nothing, and the delete reads, archives and
 commits again, so the write is archived with the item. Through 0.14.1 it was kept in the live

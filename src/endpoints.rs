@@ -4807,7 +4807,8 @@ const DELETE_ATTEMPTS: usize = 16;
 /// 0.2.0 was atomic and had no such window; narrowing the doors opened it.)
 ///
 /// Removing exactly the rows read makes three things the same set by construction: what
-/// was archived, what was removed, and what the tombstone hashes and counts.
+/// the last attempt archived, what was removed, and what the tombstone hashes and counts. The
+/// graveyard may hold more: rows an earlier attempt archived stay there (ledger #5527).
 ///
 /// ★ **And step 3 commits only if nothing raced it** (ledger #2780). Through 0.14.1 a write
 /// that landed between the read and the commit was kept in the live graph beside the
@@ -5291,7 +5292,8 @@ const SUMMARIES_PER_UPDATE: usize = 2_000;
 /// term) are read by name, never by text, and removed by name, so however much they hold,
 /// no answer of the store carries it. Each update names its summaries (`VALUES`), so the
 /// store's scoped door copies their quads only, and a summary recorded after the read is left
-/// alone, as before: its own request takes it back.
+/// alone, as before: its own request takes it back. Each update also asks again that a summary
+/// is this item's: one recorded on another item since the read is that item's, and stays.
 async fn destroy_summaries(client: &StoreClient<'_, '_>, item: &str) -> Result<()> {
     let rows = client
         .select_session(&format!(
@@ -5310,7 +5312,11 @@ async fn destroy_summaries(client: &StoreClient<'_, '_>, item: &str) -> Result<(
             .update_session(&format!(
                 "DELETE {{ {} }} WHERE {{ {} }}",
                 client.in_session_graph("?s ?p ?o"),
-                client.in_session_graph(&format!("VALUES ?s {{ {} }} ?s ?p ?o", part.join(" ")))
+                client.in_session_graph(&format!(
+                    "VALUES ?s {{ {} }} ?s <{}> {item} . ?s ?p ?o",
+                    part.join(" "),
+                    v::SESSION_ITEM
+                ))
             ))
             .await?;
     }

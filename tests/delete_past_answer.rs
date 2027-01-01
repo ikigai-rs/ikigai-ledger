@@ -5,7 +5,7 @@
 //! one `SELECT`, so an item with twenty comments of 900 KB (18 MB) could not be deleted or
 //! purged by a caller holding the grants `README.md` publishes: the read was refused and the
 //! item stayed whole, a pasted secret in it included. Now the rows are read in parts, each
-//! under the bound, in the order of their hashes; and a purge of what a delete archived counts
+//! under the bound, in the order of their subjects; and a purge of what a delete archived counts
 //! the archive instead of reading it.
 //!
 //! Each test here ran under exactly the published grants, and failed before the fix with the
@@ -15,19 +15,30 @@ mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use common::*;
+use futures::executor::block_on;
 use ikigai_core::{
     ArgRef, Capability, Endpoint, Fallback, Invocation, Iri, Kernel, Representation, Request,
     Resolution, Result, Scope, Space, Verb,
 };
-use ikigai_store::DurableStore;
+use ikigai_store::{DurableStore, TimeBudget};
 
 const LEDGER: &str = "default";
 const LIVE: &str = "urn:iki:ledger:graph:default";
 const GRAVEYARD: &str = "urn:iki:ledger:graph:default:deleted";
+const SESSIONS: &str = "urn:iki:ledger:graph:default:session";
 const SECRET: &str = "token ghp_0123456789abcdef pasted by mistake";
+
+/// A store with a minute for one request instead of 5 seconds: a debug build on a busy machine
+/// has gone over 5 seconds on 18 MB, and these tests are about size, not time.
+fn roomy_store() -> DurableStore {
+    DurableStore::in_memory()
+        .expect("an in-memory store")
+        .with_time_budget(TimeBudget::new(Duration::from_secs(60)))
+}
 
 /// The grants `README.md` publishes for one ledger, and nothing else: no
 /// `urn:cap:store:answer:*`, the grant that would lift the store's 16 MiB answer bound.
@@ -116,7 +127,7 @@ fn secret_anywhere(kernel: &ikigai_core::Kernel) -> bool {
 /// comments, under the published grants.
 #[test]
 fn an_item_with_twenty_comments_of_900_kb_is_deleted_then_purged_under_the_published_grants() {
-    let kernel = kernel();
+    let kernel = kernel_over(roomy_store());
     let (number, iri) = item_past_the_answer(&kernel, "Twenty long comments");
     let before = quads_in(&kernel, LIVE, &iri);
     assert!(before > 20, "{before}");
@@ -167,7 +178,7 @@ fn an_item_with_twenty_comments_of_900_kb_is_deleted_then_purged_under_the_publi
 /// grants.
 #[test]
 fn a_live_item_with_twenty_comments_of_900_kb_is_purged_under_the_published_grants() {
-    let kernel = kernel();
+    let kernel = kernel_over(roomy_store());
     append(&kernel, "A neighbor that stays", &[]);
     let (number, iri) = item_past_the_answer(&kernel, "Twenty long comments");
     let before = quads_in(&kernel, LIVE, &iri);
@@ -196,6 +207,7 @@ fn a_live_item_with_twenty_comments_of_900_kb_is_purged_under_the_published_gran
 #[derive(Default)]
 struct Hooks {
     before_part: Mutex<Option<Request>>,
+    before_session_update: Mutex<Option<Request>>,
     commits: AtomicUsize,
 }
 
@@ -240,6 +252,14 @@ impl Endpoint for HookedEndpoint {
                 }
             }
         } else if target == "urn:iki:store:graph-update"
+            && inv.inline_str("graph").unwrap_or_default() == SESSIONS
+        {
+            let step = self.hooks.before_session_update.lock().unwrap().take();
+            if let Some(request) = step {
+                let kernel = self.kernel.get().expect("the kernel is set");
+                kernel.issue(request, &Capability::root()).await?;
+            }
+        } else if target == "urn:iki:store:graph-update"
             && inv.inline_str("graph").unwrap_or_default() == LIVE
             && inv
                 .inline_str("content")
@@ -263,7 +283,7 @@ impl Endpoint for HookedEndpoint {
 fn hooked() -> (Arc<OnceLock<Kernel>>, Arc<Hooks>) {
     let cell = Arc::new(OnceLock::new());
     let hooks = Arc::new(Hooks::default());
-    let store = Arc::new(ikigai_store::space(DurableStore::in_memory().unwrap())) as Arc<dyn Space>;
+    let store = Arc::new(ikigai_store::space(roomy_store())) as Arc<dyn Space>;
     let space = Fallback::new(vec![
         Arc::new(Hooked {
             inner: store,
@@ -342,7 +362,7 @@ fn a_comment_written_between_two_parts_is_archived_not_lost() {
 /// no such subject (each write is under 1 MiB); it is written here through the store's door.
 #[test]
 fn one_subject_past_the_answer_is_refused_by_name_and_the_item_stays_whole() {
-    let kernel = kernel();
+    let kernel = kernel_over(roomy_store());
     let iri = append_iri(&kernel, "An item with one huge comment", &[]);
     let comment = "urn:iki:ledger:default:comment:huge";
     for k in 0..20 {
@@ -381,4 +401,66 @@ fn one_subject_past_the_answer_is_refused_by_name_and_the_item_stays_whole() {
         )
     );
     assert_eq!(quads_in(&kernel, LIVE, &iri), before, "the item is whole");
+}
+
+/// A purge removes the session summaries of its own item only: one recorded on another item
+/// between the read of the names and their removal is that item's by then, and stays whole.
+#[test]
+fn a_summary_recorded_on_another_item_during_a_purge_stays() {
+    let (cell, hooks) = hooked();
+    let kernel = cell.get().unwrap();
+    let one = append_iri(kernel, "The item to purge", &[]);
+    let two = append_iri(kernel, "Another item", &[]);
+    let update = |text: &str| {
+        Request::new(
+            Verb::Sink,
+            Iri::parse("urn:iki:store:graph-update").expect("an IRI"),
+        )
+        .with_arg("graph", ArgRef::Inline(SESSIONS.as_bytes().to_vec()))
+        .with_arg("content", ArgRef::Inline(text.as_bytes().to_vec()))
+    };
+    let ns = "https://ikigai-rs.dev/ns/ledger#";
+    let held = |name: &str, item: &str| {
+        format!(
+            "<urn:iki:ledger:default:session:{name}> <{ns}sessionItem> <{item}> ; <{ns}turns> 1 ."
+        )
+    };
+    block_on(kernel.issue(
+        update(&format!(
+            "INSERT DATA {{ GRAPH <{SESSIONS}> {{ {} {} }} }}",
+            held("moves", &one),
+            held("stays", &one)
+        )),
+        &Capability::root(),
+    ))
+    .expect("two summaries of the first item");
+    let moved = "<urn:iki:ledger:default:session:moves>";
+    *hooks.before_session_update.lock().unwrap() = Some(update(&format!(
+        "DELETE {{ GRAPH <{SESSIONS}> {{ {moved} <{ns}sessionItem> <{one}> }} }} \
+         INSERT {{ GRAPH <{SESSIONS}> {{ {moved} <{ns}sessionItem> <{two}> }} }} WHERE {{ }}"
+    )));
+    try_as(
+        kernel,
+        &published_grants(),
+        Verb::Delete,
+        "urn:iki:ledger:purge",
+        &[("content", "#1")],
+    )
+    .unwrap_or_else(|e| panic!("purge of the first item: {e}"));
+    assert!(
+        hooks.before_session_update.lock().unwrap().is_none(),
+        "the summary moved before the removal"
+    );
+    let left = select(
+        kernel,
+        &format!("SELECT ?s ?p ?o WHERE {{ GRAPH <{SESSIONS}> {{ ?s ?p ?o }} }}"),
+    );
+    let left: serde_json::Value = serde_json::from_str(&left).expect("JSON");
+    let left = left["results"]["bindings"].as_array().expect("rows");
+    assert_eq!(left.len(), 2, "the other item's summary is whole: {left:?}");
+    assert!(
+        left.iter()
+            .all(|row| row["s"]["value"] == "urn:iki:ledger:default:session:moves"),
+        "the purged item's own summary is gone: {left:?}"
+    );
 }
