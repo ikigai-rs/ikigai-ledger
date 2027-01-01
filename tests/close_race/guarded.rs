@@ -87,11 +87,18 @@ fn race(verb: Verb, target: &str, args: &[(&str, &str)], winner: &str, win_args:
     )
     .is_empty());
     if verb == Verb::Delete {
-        assert!(values(
-            k,
-            &format!("SELECT ?v WHERE {{ GRAPH <{LIVE}:deleted> {{ ?v ?p ?o }} }}")
-        )
-        .is_empty());
+        // The loser's archive stays (ledger #5526): taking it back could take another delete's
+        // with it. It holds the version the loser read, which no reader shows while the item
+        // is live.
+        assert_eq!(
+            values(
+                k,
+                &format!(
+                    "SELECT ?v WHERE {{ GRAPH <{LIVE}:deleted> {{ <{item}> <http://purl.org/dc/terms/title> ?v }} }}"
+                )
+            ),
+            ["probe"]
+        );
     }
     if winner == CLOSE {
         assert_eq!(close_events(k, &item).len(), 1);
