@@ -1267,18 +1267,7 @@ pub(crate) fn question_of(row: &sparql::Row) -> Option<Question> {
         holder: row.get("questionHolder").map(|b| b.value.clone()),
         choices: row
             .get("questionChoice")
-            .and_then(|b| {
-                // Reject the whole list on a broken number. Skipping a line would
-                // silently change which answer the next number picks.
-                b.value
-                    .split('\n')
-                    .enumerate()
-                    .map(|(i, line)| {
-                        line.strip_prefix(&format!("choice {}: ", i + 1))
-                            .map(str::to_owned)
-                    })
-                    .collect::<Option<Vec<_>>>()
-            })
+            .map(|b| b.value.split('\n').map(str::to_owned).collect())
             .unwrap_or_default(),
         state: if answer.is_some() {
             QuestionState::Answered
@@ -1386,9 +1375,10 @@ fn numbered_choices(choices: &[String]) -> impl Iterator<Item = String> + '_ {
         .map(|(i, text)| format!("choice {}: {text}", i + 1))
 }
 
-/// The RDF literal keeps the words verbatim. Newlines separate choices on input.
+/// The RDF literal: the words verbatim, one choice per line. A line's place is its number, so
+/// the numbers and the label are left to the faces a person reads.
 pub(crate) fn choice_literal(choices: &[String]) -> String {
-    numbered_choices(choices).collect::<Vec<_>>().join("\n")
+    choices.join("\n")
 }
 
 /// One labeled line per choice, with writer-controlled text confined to that line.

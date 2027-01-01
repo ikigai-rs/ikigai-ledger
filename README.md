@@ -1007,11 +1007,11 @@ sink urn:iki:ledger:acme:note item=12 epoch=1 answers=urn:iki:ledger:acme:commen
 
 The worker receives a note saying `keep the column`. A person can still send `content=`
 alone. With both arguments, the number must be valid and the supplied text becomes the
-answer. A number outside the list writes nothing.
+answer; blank text counts as none. A number outside the list writes nothing.
 
 JSON carries the words in `choices` and the numbered lines in `choice_lines`. Turtle
-carries the numbered lines in one `ledger:questionChoice` string, preserving order and
-duplicates. Questions without choices omit these fields. A reader that understands
+carries the words in one `ledger:questionChoice` string, one choice per line: a line's
+place is its number. Questions without choices omit these fields. A reader that understands
 questions but predates choices sees an ordinary question and can answer in text.
 
 ### Answering a question

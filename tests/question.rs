@@ -2667,7 +2667,7 @@ fn a_choice_is_one_answer() {
         turtle_args.push(("as", "text/turtle"));
         assert_eq!(
             turtle_choices(&source(&kernel, &at(resource), &turtle_args)),
-            [lines.join("\n")]
+            [choices.join("\n")]
         );
     }
     let page = json_of(&kernel, &at("comment"), &[("item", "1")]);
@@ -2787,12 +2787,7 @@ fn choices_are_data_on_every_face() {
     assert!(plain.contains(&format!("    {line}\n")), "{plain:?}");
     assert!(!plain.contains(['\u{1b}', '\u{202e}']));
     let turtle = source(&kernel, &at("item:1"), &[("as", "text/turtle")]);
-    assert_eq!(
-        turtle_choices(&turtle),
-        [format!(
-            "choice 1: {text}\nchoice 2: same\nchoice 3: same\nchoice 4: four\nchoice 5: {long}"
-        )]
-    );
+    assert_eq!(turtle_choices(&turtle), [choices.join("\n")]);
     pick(&kernel, question["id"].as_str().unwrap(), "5").unwrap();
     assert_eq!(answers(&kernel)[0]["text"], long);
 }
@@ -2923,4 +2918,29 @@ fn a_choice_survives_a_keyed_retry() {
         feed_kinds(&kernel),
         ["filed", "claimed", "asked", "answered"]
     );
+}
+
+/// The engine's `sink … choice=2` with nothing after it sends `content=""` beside the number.
+#[test]
+fn a_pick_with_blank_text_takes_the_choices_words() {
+    let kernel = claimed();
+    for (i, blank) in ["", " \n"].into_iter().enumerate() {
+        offer(&kernel, "keep it\ndrop it").unwrap();
+        let q = &question_iris(&kernel)[i];
+        try_as(
+            &kernel,
+            &dispatcher(),
+            Verb::Sink,
+            &at("note"),
+            &[
+                ("item", "1"),
+                ("epoch", "1"),
+                ("answers", q),
+                ("choice", "2"),
+                ("content", blank),
+            ],
+        )
+        .unwrap();
+        assert_eq!(answers(&kernel)[i]["text"], "drop it");
+    }
 }

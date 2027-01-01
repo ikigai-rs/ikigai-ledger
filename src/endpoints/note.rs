@@ -150,8 +150,11 @@ impl NoteEndpoint {
                     .to_string(),
             });
         }
+        // The engine's `sink` with nothing after its target sends `content=""`, so beside a
+        // choice a blank text is no text.
         let content = if choice.is_some() {
             inv.optional_str("content")?
+                .filter(|text| !text.trim().is_empty())
         } else {
             Some(inv.inline_str("content")?)
         };

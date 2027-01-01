@@ -812,7 +812,7 @@ ledger:questionChoice a rdf:Property ;
     rdfs:domain ledger:Comment ;
     rdfs:range xsd:string ;
     rdfs:label "question choice" ;
-    rdfs:comment "On a question, one string listing up to five short answers in order, one per line separated by LF, each prefixed with its number (choice 1: keep the column). Each answer has 1 to 80 characters after the prefix. A note may pick one by number or answer in its own words. Absent when the question offers no choices." .
+    rdfs:comment "On a question, one string listing up to five short answers in the order offered, one per line separated by LF. Each has 1 to 80 characters, and a line's place, from 1, is its number. A note may pick one by number (note choice=2) or answer in its own words. Absent when the question offers no choices." .
 
 ledger:answers a rdf:Property ;
     rdfs:domain ledger:DispatchNote ;

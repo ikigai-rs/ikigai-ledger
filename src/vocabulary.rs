@@ -166,7 +166,7 @@ term! {
     QUESTION_EPOCH => "questionEpoch";
     /// `ledger:questionHolder` — on a question, the holder label of the claim that asked it.
     QUESTION_HOLDER => "questionHolder";
-    /// `ledger:questionChoice` — a question's numbered choices in order, one per line.
+    /// `ledger:questionChoice` — the short answers a question offers, in order, one per line.
     QUESTION_CHOICE => "questionChoice";
     /// `ledger:answers` — on a dispatch note, the question it answers (ledger #5262).
     ANSWERS => "answers";
