@@ -973,12 +973,17 @@ pub(crate) fn note_optional(var: &str) -> String {
     )
 }
 
+/// Project these together on keyed reads, item details, listings and comment pages.
+const QUESTION_COLUMNS: &str = "?questionEpoch ?questionHolder ?questionChoice ?questionWaiting \
+    ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers";
+
 /// The OPTIONAL that reads a comment's question facts (ledger #5261) over `var`, and whether
 /// the question still waits ([`question_waiting`]).
 pub(crate) fn question_optional(var: &str) -> String {
     format!(
         "OPTIONAL {{ {var} <{question}> true ; <{epoch}> ?questionEpoch ; <{on}> ?questionItem . \
          OPTIONAL {{ {var} <{holder}> ?questionHolder }} \
+         OPTIONAL {{ {var} <{choice}> ?questionChoice }} \
          OPTIONAL {{ {waiting} BIND(true AS ?questionWaiting) }} \
          OPTIONAL {{ {ended} BIND(true AS ?questionEnded) }} \
          OPTIONAL {{ ?answerNote <{answers}> {var} ; <{grant}> ?answerGrant ; \
@@ -990,6 +995,7 @@ pub(crate) fn question_optional(var: &str) -> String {
         epoch = v::QUESTION_EPOCH,
         on = v::ON_ITEM,
         holder = v::QUESTION_HOLDER,
+        choice = v::QUESTION_CHOICE,
         answers = v::ANSWERS,
         grant = v::NOTE_GRANT,
         created = v::ext::CREATED,
@@ -1259,6 +1265,21 @@ pub(crate) fn question_of(row: &sparql::Row) -> Option<Question> {
     Some(Question {
         epoch: row.get("questionEpoch")?.value.parse().ok()?,
         holder: row.get("questionHolder").map(|b| b.value.clone()),
+        choices: row
+            .get("questionChoice")
+            .and_then(|b| {
+                // Reject the whole list on a broken number. Skipping a line would
+                // silently change which answer the next number picks.
+                b.value
+                    .split('\n')
+                    .enumerate()
+                    .map(|(i, line)| {
+                        line.strip_prefix(&format!("choice {}: ", i + 1))
+                            .map(str::to_owned)
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_default(),
         state: if answer.is_some() {
             QuestionState::Answered
         } else if row.contains_key("questionWaiting") {
@@ -1286,6 +1307,8 @@ pub struct Question {
     pub epoch: u64,
     /// The holder label of the claim that asked it.
     pub holder: Option<String>,
+    /// In the order offered. An older question has none.
+    pub choices: Vec<String>,
     /// Whether it still waits.
     pub state: QuestionState,
     /// The note that answered it, when one did (ledger #5262).
@@ -1353,6 +1376,30 @@ impl QuestionState {
             Self::Ended => "ended",
         }
     }
+}
+
+/// Number each choice once, in the order the holder offered it.
+fn numbered_choices(choices: &[String]) -> impl Iterator<Item = String> + '_ {
+    choices
+        .iter()
+        .enumerate()
+        .map(|(i, text)| format!("choice {}: {text}", i + 1))
+}
+
+/// The RDF literal keeps the words verbatim. Newlines separate choices on input.
+pub(crate) fn choice_literal(choices: &[String]) -> String {
+    numbered_choices(choices).collect::<Vec<_>>().join("\n")
+}
+
+/// One labeled line per choice, with writer-controlled text confined to that line.
+pub(crate) fn display_choices(choices: &[String]) -> impl Iterator<Item = String> + '_ {
+    numbered_choices(choices).map(|line| quoted_line(&line))
+}
+
+pub(crate) fn choice_lines(choices: &[String]) -> String {
+    display_choices(choices)
+        .map(|line| format!("    {line}\n"))
+        .collect()
 }
 
 impl Question {
@@ -1424,6 +1471,11 @@ impl Comment {
             .as_ref()
             .map(|note| format!("    {}\n", note.line()))
             .unwrap_or_default();
+        let choices = self
+            .question
+            .as_ref()
+            .map(|q| choice_lines(&q.choices))
+            .unwrap_or_default();
         let question = self
             .question
             .as_ref()
@@ -1477,7 +1529,7 @@ impl Comment {
             );
         }
         format!(
-            "  comment by {author}{committer} at {}{}:\n{rejects}{note}{decision}{}\n",
+            "  comment by {author}{committer} at {}{}:\n{rejects}{note}{decision}{}\n{choices}",
             sparql::iso8601(self.created),
             claimed_date(self.created_claimed),
             self.body
@@ -1546,6 +1598,12 @@ impl Comment {
                 v::QUESTION_EPOCH,
                 typed(&question.epoch.to_string(), v::ext::XSD_INTEGER),
             );
+            if !question.choices.is_empty() {
+                push(
+                    v::QUESTION_CHOICE,
+                    plain(&choice_literal(&question.choices)),
+                );
+            }
             if let Some(holder) = &question.holder {
                 push(v::QUESTION_HOLDER, plain(holder));
             }
@@ -3736,7 +3794,7 @@ pub async fn find_comment_by_key(
     key: &str,
 ) -> Result<Option<Comment>> {
     let query = format!(
-        "SELECT ?c ?item ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?c LIMIT 1",
+        "SELECT ?c ?item ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?noteEpoch ?noteHolder ?noteTo ?noteGrant {QUESTION_COLUMNS} {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?c LIMIT 1",
         client.in_graph(&format!(
             "?c <{key_p}> {key} ; <{type_}> <{class}> ; <{on}> ?item ; <{body}> ?body ; \
              <{created}> ?created .\nOPTIONAL {{ ?c <{author}> ?author }}\n{provenance}\n\
@@ -3896,7 +3954,7 @@ pub async fn load_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks {QUESTION_COLUMNS} {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
             client.in_graph(&format!(
                 "VALUES ?item {{ {values} }}\n\
                  ?comment <{on_item}> ?item ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
@@ -3986,7 +4044,7 @@ pub async fn load_last_comments_for(
     let mut rows = Vec::new();
     for values in values_lists(items)? {
         let query = format!(
-            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers ?count ?isCheckpoint {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
+            "SELECT ?item ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks {QUESTION_COLUMNS} ?count ?isCheckpoint {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY ?item ?comment",
             client.in_graph(&format!(
                 "{{ SELECT ?item ?count ?top (MAX(STR(?atLatest)) AS ?latest) WHERE {{\n\
                  {{ SELECT ?item (MAX(?stamp) AS ?created) (MAX(?revision) AS ?top) \
@@ -4247,7 +4305,7 @@ async fn load_comments_among(
         })
         .transpose()?;
     let query = format!(
-        "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks ?questionEpoch ?questionHolder ?questionWaiting ?questionEnded ?answerNote ?answeredBy ?answeredAt ?answerGrant ?answers {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
+        "SELECT ?comment ?body ?author ?created ?authorSource ?committer ?committedAt ?createdSource ?itemRevision ?rejects ?noteEpoch ?noteHolder ?noteTo ?noteGrant ?acks {QUESTION_COLUMNS} {DECISION_COLUMNS} WHERE {{ {} }} ORDER BY {order}",
         client.in_graph(&format!(
             "{among}?comment <{on_item}> {subject} ;\n  <{body}> ?body ;\n  <{created}> ?created .\n\
              OPTIONAL {{ ?comment <{author}> ?author }}\n{provenance}\n\

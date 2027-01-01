@@ -810,8 +810,9 @@ ledger:questionHolder a rdf:Property ;
 
 ledger:questionChoice a rdf:Property ;
     rdfs:domain ledger:Comment ;
+    rdfs:range xsd:string ;
     rdfs:label "question choice" ;
-    rdfs:comment "Reserved: an ordered list of short answers a person may pick from. Not written by this version." .
+    rdfs:comment "On a question, one string listing up to five short answers in order, one per line separated by LF, each prefixed with its number (choice 1: keep the column). Each answer has 1 to 80 characters after the prefix. A note may pick one by number or answer in its own words. Absent when the question offers no choices." .
 
 ledger:answers a rdf:Property ;
     rdfs:domain ledger:DispatchNote ;

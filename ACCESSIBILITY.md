@@ -56,6 +56,24 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   that leaves a question waiting now says how to answer it: `; the question is still waiting: a
   comment does not answer it, a note with answers=<question> does, and a release, close or
   hand-back ends it`.
+- **Question choices** (ledger #5266). The question and its write receipt list one
+  answer per line in order, such as `choice 1: keep the column`. The worker receives the
+  chosen words as an ordinary note. The waiting and answered states still appear in words.
+  The tests below are in `tests/question.rs`.
+
+  | Sentence or display check | Test |
+  |---|---|
+  | Numbered choices and the holder's note | `a_choice_is_one_answer` |
+  | Escaped controls in numbered lines | `choices_are_data_on_every_face` |
+  | `a question takes at most 5 choices, so nothing was written` | `invalid_choices_write_nothing` |
+  | `each choice needs some text, so nothing was written` | `invalid_choices_write_nothing` |
+  | `each choice takes at most 80 characters, so nothing was written` | `invalid_choices_write_nothing` |
+  | `` a comment needs `asks=true` to offer choices, so nothing was written `` | `invalid_choices_write_nothing` |
+  | `` a choice needs the question IRI in `answers=`, so nothing was written `` | `invalid_choices_write_nothing` |
+  | `this question takes only a text answer, so nothing was written` | `a_question_without_choices_keeps_its_faces` |
+  | `this question offers only choice 1, so nothing was written` | `upgrade_a_text_client_can_answer_a_question_with_choices` |
+  | `this question takes a choice number from 1 to 3, so nothing was written` | `a_choice_is_one_answer` |
+
 - **Waiting on a person** (ledger #5263): `next` says why it left out a question's item in
   words, `acme#1 waiting on a person to answer a question from worker-1`
   (`tests/question.rs::a_question_is_listed_not_stalled`). The doctor's `question-stale`
@@ -389,6 +407,7 @@ source review or run assistive technology. The result format follows the
 | Guard refusals | Pass | `cargo test --test guarded_edits` (Cargo and rustc 1.100.1), 2026-12-21. `mismatches_leave_every_graph_unchanged_and_report_both_values` pins the whole sentence and JSON fields for all four actions. `two_titles_have_no_digest_and_cannot_be_guarded` checks for “multiple values” and a null item digest. |
 | Comment page plain face and refusals (ledger #5496) | Pass | `cargo test --test comment_page` (Cargo 1.100.1), 2026-12-30: `the_plain_and_turtle_faces` pins the first line of a page, of the page after it and of an empty item, and the `older comments remain: read the next page with before=<iri>` and `no older comments` last lines; `a_before_of_another_item_or_of_nothing_is_refused` checks each refusal names its argument (`before`, `limit`, `max-bytes`); `the_item_read_takes_comments_as_items_does` checks `comments=` is refused on the plain and Turtle faces naming `comments`. Count, order and what follows are said in words. `tests/faces.rs` passes unchanged. No assistive technology was run. |
 | A delete past 1 MiB answers as any delete (ledger #5513) | Pass | `cargo test --test delete_past_limit` (Cargo 1.100.1), 2026-12-31: an item with five comments of 900 KB, or 10,000 comments, is answered with the ordinary `deleted #1 <iri>` sentence (`an_item_with_five_comments_of_900_kb_is_deleted_whole` asserts it) where 0.28.6 answered `InvalidArgument` naming `content`, an argument the caller never sent. No sentence was added or reworded: the write answers in `tests/faces.rs` are unchanged and pass. No assistive technology was run. |
+| Question choices (ledger #5266) | Pass | Cargo 1.100.1, `cargo test --test question choice`, 2027-01-01. The five tests listed above check numbered lines, escaped display text, refusal sentences, text answers and unchanged questions without choices. `a_choice_survives_a_keyed_retry` checks repeated receipts. No assistive technology was run. |
 | Browser presentation, zoom, reflow, contrast and themes | Blocked | No browser evaluation run. This library emits text, JSON and Turtle rather than a page; evaluation requires a host's rendered interface. No browser or version to report. |
 | Manual keyboard | Blocked | No person performed a keyboard pass in a host or terminal for this review. Library tests do not establish keyboard usability. |
 | Automated accessibility checker | Blocked | No axe or other accessibility checker run; no rendered host interface was evaluated. Rust tests are not an accessibility checker. |
