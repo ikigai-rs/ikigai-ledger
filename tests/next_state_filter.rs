@@ -577,6 +577,7 @@ fn input(space: &dyn Space, name: &str) -> ArgSpec {
 #[test]
 fn the_arguments_are_declared() {
     let built_in = ikigai_ledger::space();
+    assert!(!input(&built_in, "parent").required);
     let drain = input(&built_in, "drain");
     assert!(!drain.required);
     assert_eq!(drain.one_of, ["triage", "review-gate", "ship"]);
@@ -603,4 +604,31 @@ fn the_arguments_are_declared() {
         input(&configured, "drain").one_of,
         ["triage", "review-gate", "ship", "gate"]
     );
+}
+
+#[test]
+fn a_named_drain_counts_only_matching_children() {
+    let kernel = two_lifecycles();
+    for title in ["Goal", "At gate", "At ship", "Held at gate", "Unrelated"] {
+        sink(&kernel, "urn:iki:ledger:acme:append", &[("content", title)]);
+    }
+    for child in ["2", "3", "4"] {
+        sink(
+            &kernel,
+            "urn:iki:ledger:acme:link",
+            &[("item", child), ("type", "parent"), ("content", "1")],
+        );
+    }
+    move_to(&kernel, "urn:iki:ledger:acme:item:3", "filed", "second");
+    for item in ["4", "5"] {
+        sink(&kernel, "urn:iki:ledger:acme:defer", &[("item", item)]);
+    }
+    let next = next_json(
+        &kernel,
+        "urn:iki:ledger:acme:next",
+        &[("parent", "1"), ("drain", "gate"), ("excluded", "count")],
+    );
+    assert_eq!(next["ready"], 1);
+    assert_eq!(numbers(&next["ranking"]), vec![2]);
+    assert_eq!(next["excluded_counts"], serde_json::json!({"deferred": 1}));
 }

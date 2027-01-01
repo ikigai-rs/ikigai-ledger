@@ -104,9 +104,16 @@ fn items_and_count_list_the_children_of_an_item() {
 #[test]
 fn an_unknown_or_foreign_parent_is_refused() {
     let (kernel, _) = ledger();
-    for iri in ["urn:iki:ledger:items", "urn:iki:ledger:count"] {
+    for iri in [
+        "urn:iki:ledger:items",
+        "urn:iki:ledger:count",
+        "urn:iki:ledger:next",
+    ] {
         let missing = try_verb(&kernel, Verb::Source, iri, &[("parent", "99")]);
-        assert!(matches!(missing, Err(Error::NotFound(_))), "{missing:?}");
+        assert!(
+            matches!(&missing, Err(Error::NotFound(detail)) if detail == "no ledger item #99"),
+            "{missing:?}"
+        );
         let foreign = try_verb(
             &kernel,
             Verb::Source,
@@ -214,4 +221,17 @@ fn parent_edges(turtle: &str) -> Vec<(String, String)> {
             (subject, object)
         })
         .collect()
+}
+
+#[test]
+fn next_ranks_only_open_children() {
+    let (kernel, iris) = ledger();
+    for parent in ["1", "#1", iris[0].as_str()] {
+        let next = json(&kernel, "urn:iki:ledger:next", &[("parent", parent)]);
+        assert_eq!(next["ready"], 1, "{next}");
+        assert_eq!(next["ranking"][0]["item"]["number"], 2);
+        assert_eq!(next["excluded"].as_array().unwrap().len(), 1);
+        assert_eq!(next["excluded"][0]["item"]["number"], 5);
+        assert_eq!(next["excluded"][0]["reason"], "blocked by #4");
+    }
 }

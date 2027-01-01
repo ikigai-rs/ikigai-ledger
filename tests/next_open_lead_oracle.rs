@@ -15,6 +15,9 @@
 //! label read. The fixture's lines for that seed were written with `ORACLE_WRITE=1`, which
 //! forces the old label read (`LabelRead::Scan`, every label in the graph); the lines for seed
 //! 5112 did not change.
+//!
+//! Ledger #5179 replaces only the `parent` rows for both seeds with the forced whole-ledger
+//! read. The undeclared argument previously left those answers unfiltered.
 
 mod common;
 
@@ -467,9 +470,11 @@ fn every_face_answers_as_the_read_of_every_item_did() {
         let kernel = corpus(seed);
         if std::env::var("ORACLE_WRITE").is_ok() {
             // The fixture is the old read's: every label in the graph, kept for the open items.
+            ikigai_ledger::select::test_hooks::set_cutoff_for_tests(Some(0));
             set_label_read_for_tests(Some(LabelRead::Scan));
             got.extend(answers(&kernel, seed, false));
             set_label_read_for_tests(None);
+            ikigai_ledger::select::test_hooks::set_cutoff_for_tests(None);
             continue;
         }
         got.extend(answers(&kernel, seed, false));

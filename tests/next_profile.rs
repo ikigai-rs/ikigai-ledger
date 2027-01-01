@@ -1415,3 +1415,58 @@ fn next_label_read() {
         set_label_read_for_tests(None);
     }
 }
+
+/// Ledger #5179. Compare cold plain reads of the same ten children among 10,000 open items.
+#[test]
+#[ignore]
+fn next_by_parent() {
+    use ikigai_ledger::select::test_hooks::filtered_reads_for_tests;
+
+    let path = std::env::temp_dir().join(format!("next-parent-{}", std::process::id()));
+    let store = ikigai_store::DurableStore::open(&path).unwrap();
+    let kernel = kernel_over(store);
+    fill(
+        &kernel,
+        &Shape {
+            closed_per_open: 0,
+            ..Shape::queue(10_000)
+        },
+    );
+    let links: String = (2..=11)
+        .map(|k| format!("<{}> <{NS}parent> <{}> .\n", item(k), item(1)))
+        .collect();
+    sink(
+        &kernel,
+        "urn:iki:store:graph-update",
+        &[
+            ("graph", G),
+            (
+                "content",
+                &format!("INSERT DATA {{ GRAPH <{G}> {{ {links} }} }}"),
+            ),
+        ],
+    );
+    assert_eq!(
+        source(&kernel, "urn:iki:ledger:count", &[("parent", "1")]),
+        "10\n"
+    );
+
+    let (narrow, wide) = filtered_reads_for_tests();
+    let mut times = [Vec::new(), Vec::new()];
+    let endpoints = ["urn:iki:ledger:next", "urn:iki:ledger:items"];
+    for run in 0..9 {
+        for i in [run % 2, 1 - run % 2] {
+            touch(&kernel, run * 2 + i);
+            let start = Instant::now();
+            source(&kernel, endpoints[i], &[("parent", "1"), ("limit", "0")]);
+            times[i].push(start.elapsed());
+        }
+    }
+    assert_eq!(filtered_reads_for_tests(), (narrow + 9, wide));
+    for (endpoint, mut samples) in endpoints.into_iter().zip(times) {
+        samples.sort();
+        println!("{endpoint} parent=1 limit=0 median {:?}", samples[4]);
+    }
+    drop(kernel);
+    std::fs::remove_dir_all(path).unwrap();
+}
