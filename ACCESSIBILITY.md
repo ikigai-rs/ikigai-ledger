@@ -101,7 +101,8 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
   by 2027-01-05`). A condition that cannot be checked says why in words and is never reported
   as met or not met. Refusals name the item and say that nothing was written.
 - **An item's history** (`src/endpoints/history.rs`): a first line with the item and a count
-  (`#1: 3 event(s)`), or the sentence `#1 has no recorded events`, then one line per event,
+  (`#1: 3 event(s)`), or the sentence `#1 has no recorded events` (with `after=`, `#1 has no events after
+  revision 42`), then one line per event,
   in commit order (ledger #4199): its time, what happened in words (`state filed to queued`, `edit title, body`)
   and `by` who. An edit with no object says so in words. A close names its verdict and its
   evidence in words (`closed done, evidence …`, `closed duplicate of …`). An event an import
@@ -353,6 +354,11 @@ that people read in a terminal, and it also answers JSON (`as=application/json`)
     `claim: unclaimed`, `no events and no comments; no hand-back and no reject`,
     `the loop says it wrote this itself`, `the writer says the commit is in the kept
     working tree, if that still exists`, and `(name cut)` on a name over 256 characters.
+  - `resume_quotes_a_holder_name_that_reads_like_the_ledger` covers a name that is not one
+    plain word: in quotation marks, its own marks escaped, cut at 60 characters with
+    `(name cut)`. `a_claim_answer_keeps_every_name_on_its_line` covers the claim answer.
+  - `resume_counts_only_a_hand_back_and_a_reject_after_the_checkpoint` covers `, before the
+    checkpoint` after the time of an older hand-back or rejection.
   - `revision_filters_exclude_legacy_records_and_refuse_bad_cursors` covers both argument
     refusals, `` `after` takes a nonnegative item revision, so nothing was read: send a whole
     number such as 0 or 42 `` and the same sentence for `comments_after`.

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- `item:{id}:resume` (ledger #5457) combines checked claim, lease, status and event facts
+  with a separate, attributed account of the checkpoint, newest hand-back and rejection,
+  and comments since the checkpoint. Both plain text and JSON stay below 40 KiB and report
+  what was cut. The claim answer adds a `resume:` line when a checkpoint exists.
+  `item:{id}:history after=R` and `item:{id} comments_after=R` select only revisions above R.
+  The checkpoint JSON read adds the newest hand-back IRI and local evidence existence
+  results when available. No new vocabulary or migration. Tests in `tests/checkpoint.rs`
+  include `resume_splits_checked_from_written`. A holder's name that is not one plain word is
+  shown in quotation marks and cut at 60 characters in resume and the `resume:` line. The claim
+  answer writes a line break or another control character in a name as its escape, so its
+  first line stays one line; every other name is written as before.
+
 ### Changed
 
 - A cold `next` with no filter, or a filter admitting more than 500 items, reads the labels of
@@ -87,15 +101,6 @@
 ## 0.28.6
 
 ### Added
-
-- `item:{id}:resume` (ledger #5457) combines checked claim, lease, status and event facts
-  with a separate, attributed account of the checkpoint, newest hand-back and rejection,
-  and comments since the checkpoint. Both plain text and JSON stay below 40 KiB and report
-  what was cut. The claim answer adds a `resume:` line when a checkpoint exists.
-  `item:{id}:history after=R` and `item:{id} comments_after=R` select only revisions above R.
-  The checkpoint JSON read adds the newest hand-back IRI and local evidence existence
-  results when available. No new vocabulary or migration. Tests in `tests/checkpoint.rs`
-  include `resume_splits_checked_from_written`.
 
 - A page of one item's comments (ledger #5496): `comment` answers Source with `item`, `limit`
   (1 to 250, default 50), `before` (a comment's IRI) and `max-bytes` (1 to 16777216, default 1048576, each

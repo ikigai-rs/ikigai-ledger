@@ -8856,10 +8856,10 @@ impl Endpoint for ClaimEndpoint {
                     return Err(Error::Conflict(format!(
                         "{} was claimed by {} first",
                         item.short(),
-                        after
-                            .claimed_by
-                            .as_deref()
-                            .unwrap_or("someone who has since released it")
+                        after.claimed_by.as_deref().map_or_else(
+                            || "someone who has since released it".to_string(),
+                            model::quoted_line
+                        )
                     )));
                 }
                 // ★ The epoch the holder fences its writes with (ledger #3205), as the update
@@ -8872,11 +8872,14 @@ impl Endpoint for ClaimEndpoint {
                     .as_ref()
                     .map(|l| format!(" until {}", sparql::iso8601(now + l.millis)))
                     .unwrap_or_default();
+                // One line for the claim, whatever the names hold: the next line is the
+                // checkpoint's (ledger #5457).
+                let holder = model::quoted_line(&holder);
                 let mut answer = if takeover {
                     format!(
                         "{} taken over from {} by {holder}{at}{until}\n",
                         item.short(),
-                        previous.unwrap_or_default()
+                        model::quoted_line(&previous.unwrap_or_default())
                     )
                 } else if renew {
                     // ★ The heartbeat says when to look (ledger #3718): the notes to this

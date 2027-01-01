@@ -1100,7 +1100,7 @@ pub(super) async fn resume_line(client: &StoreClient<'_, '_>, item: &Item) -> Re
     Ok(format!(
         "resume: {}:resume (checkpoint at epoch {epoch} by {})\n",
         client.ledger().item(&item.number.to_string()),
-        model::quoted_line(holder)
+        model::quoted_name(holder)
     ))
 }
 

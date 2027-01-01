@@ -352,10 +352,10 @@ impl Endpoint for HistoryEndpoint {
                 events,
             })?));
         }
-        let mut text = if events.is_empty() {
-            format!("{} has no recorded events\n", item.short())
-        } else {
-            format!("{}: {} event(s)\n", item.short(), events.len())
+        let mut text = match (events.len(), after) {
+            (0, None) => format!("{} has no recorded events\n", item.short()),
+            (0, Some(r)) => format!("{} has no events after revision {r}\n", item.short()),
+            (n, _) => format!("{}: {n} event(s)\n", item.short()),
         };
         for event in &events {
             text.push_str(&line(event));

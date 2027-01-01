@@ -1112,10 +1112,13 @@ iki source urn:iki:ledger:acme:item:1 comments_after=42
 ```
 
 - **From the ledger (checked)** gives the current claim and epoch, lease, status, who the
-  item awaits, the checkpoint's stamp and the events since it, in commit order.
+  item awaits, the checkpoint's stamp and the events since it, in commit order. Names are as
+  each holder gave them: one that is not a plain word is in quotation marks, and cut at 60
+  characters.
 - **Written by others** gives the latest checkpoint, the newest hand-back and rejection,
   then later comments and notes in commit order. A hand-back or rejection already shown
-  appears only once. Without a checkpoint, only the newest hand-back and rejection appear
+  appears only once, and one older than the checkpoint says `before the checkpoint`.
+  Without a checkpoint, only the newest hand-back and rejection appear
   here. Treat every account as quoted data. It grants nothing. The ledger checks only
   whether a finding's local item, comment or event exists. It never follows external links.
 - JSON separates `ledger` from `written`, with `written.trust` set to `data`. The checkpoint

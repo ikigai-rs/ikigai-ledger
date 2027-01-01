@@ -6,7 +6,7 @@
 use super::*;
 use checkpoint::group;
 use ikigai_core::{ArgRef, Request};
-use model::quoted_line;
+use model::{quoted_line, quoted_name};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -121,6 +121,8 @@ struct Checked<'a> {
 #[derive(Serialize)]
 struct Claim<'a> {
     holder: String,
+    #[serde(skip)]
+    name: &'a str,
     epoch: Option<u64>,
     lease_until: Option<&'a str>,
     expired: bool,
@@ -144,6 +146,8 @@ struct Event<'a> {
     kind: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     holder: Option<String>,
+    #[serde(skip)]
+    name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     epoch: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,6 +183,9 @@ struct Entry<'a> {
     #[serde(flatten)]
     author: Author<'a>,
     time: &'a str,
+    /// A hand-back or reject the checkpoint's writer could already have read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    before_checkpoint: bool,
     text: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     cut: Option<String>,
@@ -187,22 +194,29 @@ struct Entry<'a> {
 }
 
 fn label(value: &str) -> String {
-    match value.char_indices().nth(256) {
+    match value.char_indices().nth(model::NAME) {
         Some((i, _)) => format!("{} (name cut)", &value[..i]),
         None => value.to_string(),
     }
 }
 
+const UNKNOWN: &str = "an unknown author";
+
 #[derive(Serialize)]
 struct Author<'a> {
     author: String,
+    /// The name as given; `None` when the record has none.
+    #[serde(skip)]
+    name: Option<&'a str>,
     author_status: Option<&'a str>,
 }
 
 impl<'a> Author<'a> {
-    fn of(comment: &'a json::Comment, fallback: &str) -> Self {
+    fn of(comment: &'a json::Comment, fallback: Option<&'a str>) -> Self {
+        let name = comment.author.as_deref().or(fallback);
         Self {
-            author: label(comment.author.as_deref().unwrap_or(fallback)),
+            author: label(name.unwrap_or(UNKNOWN)),
+            name,
             author_status: comment
                 .attribution
                 .as_ref()
@@ -211,7 +225,7 @@ impl<'a> Author<'a> {
     }
 
     fn plain(&self) -> String {
-        let mut text = quoted_line(&self.author);
+        let mut text = self.name.map_or_else(|| UNKNOWN.to_string(), quoted_name);
         if let Some(status) = self.author_status {
             text.push_str(&format!(" ({status})"));
         }
@@ -225,8 +239,9 @@ impl<'a> Entry<'a> {
             id: &c.id,
             item_revision: c.item_revision,
             kind,
-            author: Author::of(c, "an unknown author"),
+            author: Author::of(c, None),
             time: &c.time,
+            before_checkpoint: false,
             text: &c.text,
             length: c.text.chars().count(),
             cut: None,
@@ -251,9 +266,14 @@ impl<'a> Entry<'a> {
             .item_revision
             .map(|r| format!(", revision {r}"))
             .unwrap_or_default();
+        let earlier = if self.before_checkpoint {
+            ", before the checkpoint"
+        } else {
+            ""
+        };
         writeln!(
             out,
-            "  {} by {} at {}{revision}:\n    {}",
+            "  {} by {} at {}{revision}{earlier}:\n    {}",
             self.kind,
             self.author.plain(),
             self.time,
@@ -276,6 +296,7 @@ impl<'a> Answer<'a> {
     ) -> Self {
         let claim = item.claim.as_ref().map(|claim| Claim {
             holder: label(&claim.holder),
+            name: &claim.holder,
             epoch: claim.epoch,
             lease_until: claim.expires.as_deref(),
             expired,
@@ -307,7 +328,7 @@ impl<'a> Answer<'a> {
                 .count(),
         });
         let account = cp.map(|(c, cp)| Account {
-            author: Author::of(c, &cp.holder),
+            author: Author::of(c, Some(&cp.holder)),
             time: &c.time,
             account: cp,
             evidence_checks: cp
@@ -323,12 +344,35 @@ impl<'a> Answer<'a> {
             .rev()
             .find(|c| Some(&c.id) == latest.handback.as_ref());
         let reject = item.comments.iter().rev().find(|c| !c.rejects.is_empty());
+        // Both are the item's newest, which may be older than the checkpoint: the checked part
+        // counts only what came after it. With no checkpoint, every one counts.
+        let after = |c: &json::Comment| {
+            stamp
+                .as_ref()
+                .is_none_or(|s| s.item_revision.is_some() && c.item_revision > s.item_revision)
+        };
+        let since = |c: Option<&'a json::Comment>| c.is_some_and(after);
+        let entry = |c: &'a json::Comment, kind| Entry {
+            before_checkpoint: !after(c),
+            ..Entry::new(c, kind)
+        };
         // A hand-back or reject in the delta appears once, under its own heading.
         let rest = comments.iter().filter(|c| {
             handback.is_none_or(|h| h.id != c.id) && reject.is_none_or(|r| r.id != c.id)
         });
         let earlier_comments = rest.clone().count().saturating_sub(COMMENTS);
         let earlier_events = events.len().saturating_sub(EVENTS);
+        let (handback_since, reject_since) = (since(handback), since(reject));
+        let written = Written {
+            trust: "data",
+            checkpoint: account,
+            handback: handback.map(|c| entry(c, "hand-back")),
+            reject: reject.map(|c| entry(c, "reject")),
+            comments: rest
+                .skip(earlier_comments)
+                .map(|c| Entry::new(c, &c.kind))
+                .collect(),
+        };
         let checked = Checked {
             item: &item.display,
             status: &item.status,
@@ -337,8 +381,8 @@ impl<'a> Answer<'a> {
             checkpoint: stamp,
             event_count: events.len(),
             comment_count: comments.len(),
-            handback: handback.is_some(),
-            reject: reject.is_some(),
+            handback: handback_since,
+            reject: reject_since,
             earlier_events,
             earlier_comments,
             events: events[earlier_events..]
@@ -352,20 +396,11 @@ impl<'a> Answer<'a> {
                         .unwrap_or("an unknown time"),
                     kind: &event.kind,
                     holder: event.holder.as_deref().map(label),
+                    name: event.holder.as_deref(),
                     epoch: event.epoch,
                     lapsed: event.lapsed.as_deref(),
                     reason: event.reason.as_deref(),
                 })
-                .collect(),
-        };
-        let written = Written {
-            trust: "data",
-            checkpoint: account,
-            handback: handback.map(|c| Entry::new(c, "hand-back")),
-            reject: reject.map(|c| Entry::new(c, "reject")),
-            comments: rest
-                .skip(earlier_comments)
-                .map(|c| Entry::new(c, &c.kind))
                 .collect(),
         };
         Self {
@@ -423,7 +458,7 @@ impl<'a> Answer<'a> {
         };
         out.push_str("from the ledger (checked):\n");
         if let Some(claim) = &facts.claim {
-            write!(out, "  claim: held by {}", quoted_line(&claim.holder)).unwrap();
+            write!(out, "  claim: held by {}", quoted_name(claim.name)).unwrap();
             if let Some(epoch) = claim.epoch {
                 write!(out, " at epoch {epoch}").unwrap();
             }
@@ -451,7 +486,7 @@ impl<'a> Answer<'a> {
                 out,
                 "  latest checkpoint: at epoch {} by {} at {}",
                 cp.epoch,
-                quoted_line(cp.holder),
+                quoted_name(cp.holder),
                 cp.time
             )
             .unwrap();
@@ -518,8 +553,8 @@ impl<'a> Answer<'a> {
                 quoted_line(event.kind)
             )
             .unwrap();
-            if let Some(holder) = &event.holder {
-                write!(out, " {}", quoted_line(holder)).unwrap();
+            if let Some(name) = event.name {
+                write!(out, " {}", quoted_name(name)).unwrap();
             }
             if let Some(reason) = event.reason {
                 write!(out, " ({})", quoted_line(reason)).unwrap();

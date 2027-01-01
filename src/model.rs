@@ -5221,6 +5221,32 @@ pub fn quoted_line(text: &str) -> String {
         .collect()
 }
 
+/// The most characters of a name shown when it is not one plain word.
+const QUOTED_NAME: usize = 60;
+/// The most characters of any name shown.
+pub(crate) const NAME: usize = 256;
+
+/// A name someone gave, shown where the ledger speaks for itself (ledger #5457). One plain
+/// word, such as `worker-1` or an IRI, is shown as it is. Anything else is put in quotation
+/// marks, with its own marks escaped, and kept short, so a name made of words cannot be read
+/// as the ledger's statement about the claim.
+pub fn quoted_name(name: &str) -> String {
+    let plain = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\\' | '(' | ')' | ',' | ';'));
+    let limit = if plain { NAME } else { QUOTED_NAME };
+    let (shown, cut) = match name.char_indices().nth(limit) {
+        Some((end, _)) => (&name[..end], " (name cut)"),
+        None => (name, ""),
+    };
+    if plain {
+        return format!("{shown}{cut}");
+    }
+    let marked = shown.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{}\"{cut}", quoted_line(&marked))
+}
+
 /// A character that is invisible or reorders the text around it, so a value could hide words
 /// or show them in another order than they are stored: line and paragraph separators, the
 /// bidirectional embeddings, overrides and isolates, zero-width space, the left-to-right mark
