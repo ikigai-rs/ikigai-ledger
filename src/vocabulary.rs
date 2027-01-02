@@ -146,6 +146,18 @@ term! {
     RELEASE_EVENT_CLASS => "ReleaseEvent";
     /// `ledger:EditEvent` — an edit that creates no node, and who made it (ledger #2819).
     EDIT_EVENT_CLASS => "EditEvent";
+    /// `ledger:EarlierText` — an item's title and body just before one edit (ledger #5754).
+    EARLIER_TEXT_CLASS => "EarlierText";
+    /// `ledger:earlierTitle` — on a `ledger:EarlierText`, the title the edit replaced.
+    EARLIER_TITLE => "earlierTitle";
+    /// `ledger:earlierBody` — on a `ledger:EarlierText`, the body the edit replaced.
+    EARLIER_BODY => "earlierBody";
+    /// `ledger:replacedBy` — on a `ledger:EarlierText`, the edit event that replaced it.
+    REPLACED_BY => "replacedBy";
+    /// `ledger:erasedAt` — on a `ledger:EarlierText`, when its text was erased.
+    ERASED_AT => "erasedAt";
+    /// `ledger:erasedBy` — on a `ledger:EarlierText`, who erased its text.
+    ERASED_BY => "erasedBy";
     /// `ledger:LapseEvent` — a lease ran out on an open item not handed back (ledger #3709).
     LAPSE_EVENT_CLASS => "LapseEvent";
     /// `ledger:lapsedAt` — on a lapse event, when the lapsed lease ran out.

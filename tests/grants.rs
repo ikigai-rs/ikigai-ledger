@@ -69,6 +69,9 @@ const IMPORTER: &str = "urn:iki:gonk:client:grants-importer";
 /// literal: this is the same list as `tests/ledgers.rs::grants_for`, deliberately written
 /// out twice rather than shared, because the two files assert opposite things about it and
 /// a shared helper would let one of them quietly widen it for the other.
+/// The version id of the script's retitle of #1: that edit's `ledger:itemRevision`.
+const RETITLE_VERSION: u64 = 1;
+
 fn published_grants(ledger: &str) -> Capability {
     Capability::scoped([
         format!("urn:cap:ledger:read:{ledger}"),
@@ -100,7 +103,8 @@ fn concrete(pattern: &str) -> String {
         .replace("{name}", "leverage")
         .replace("{value}", "filed")
         .replace("{holder}", "none")
-        .replace("{use}", "close");
+        .replace("{use}", "close")
+        .replace("{v}", "1");
     assert!(
         !iri.contains('{'),
         "`{pattern}` has a template variable this test cannot expand; teach `concrete` \
@@ -460,6 +464,37 @@ fn script() -> Vec<Step> {
             "ledger-item-history",
             Verb::Source,
             at("item:1:history"),
+            &[],
+        ),
+        // An item's earlier versions (ledger #5754): #1 was retitled above.
+        step(
+            "ledger-item-versions",
+            Verb::Source,
+            at("item:1:version"),
+            &[],
+        ),
+        step(
+            "ledger-item-version",
+            Verb::Source,
+            at(&format!("item:1:version:id:{}", RETITLE_VERSION)),
+            &[],
+        ),
+        step(
+            "ledger-item-version",
+            Verb::Exists,
+            at(&format!("item:1:version:id:{}", RETITLE_VERSION)),
+            &[],
+        ),
+        step(
+            "ledger-item-version",
+            Verb::Delete,
+            at(&format!("item:1:version:id:{}", RETITLE_VERSION)),
+            &[],
+        ),
+        step(
+            "ledger-item-versions",
+            Verb::Delete,
+            at("item:1:version"),
             &[],
         ),
         importer_step(

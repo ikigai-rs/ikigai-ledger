@@ -414,6 +414,7 @@ mod note;
 mod replay;
 mod session;
 mod transition;
+mod version;
 mod wait;
 
 /// The name [`space`] claims: `urn:iki:space:ledger`.
@@ -761,6 +762,11 @@ pub fn space_with(config: SpaceConfig) -> EndpointSpace {
             },
         )
         .bind(ItemPartGrammar::part("history"), history::HistoryEndpoint)
+        .bind(ItemPartGrammar::part("version"), version::VersionsEndpoint)
+        .bind(
+            ItemPartGrammar::with_value("version:id", "v"),
+            version::VersionEndpoint,
+        )
         .bind(
             ItemPartGrammar::part("revisit"),
             RevisitEndpoint {
@@ -3518,9 +3524,13 @@ impl Endpoint for ItemEndpoint {
                 // impossible without resending the title and body verbatim. A blank title is
                 // refused anyway, so a blank `content` cannot mean a title edit: it means none.
                 let given = inv.optional_str("content")?;
+                let mut earlier = None;
                 if let Some(content) = given.filter(|c| !c.trim().is_empty()) {
                     let (title, body) = split_content(content)?;
                     let (title, body) = (literal(&title), literal(&body));
+                    earlier = Some(version::keep(
+                        &client, &item.iri, &event, &held, &title, &body,
+                    ));
                     updates.push(replace_one_when(
                         &client,
                         &item.iri,
@@ -3599,6 +3609,11 @@ impl Endpoint for ItemEndpoint {
                         &fields,
                     ),
                 );
+                // The earlier text goes after the event and before the replacement, in the
+                // same batch (ledger #5754): it reads the title and body the edit replaces.
+                if let Some(earlier) = earlier {
+                    updates.insert(1, earlier);
+                }
                 updates.insert(0, gate.open_op(&client, &item.iri, &marker, &check));
                 updates.push(touch_dated(&client, &item.iri, now, claimed, &held));
                 updates.push(gate.close_op(&client, &item.iri, &marker));
